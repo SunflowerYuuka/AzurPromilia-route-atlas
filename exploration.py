@@ -1,0 +1,45 @@
+"""Local exploration marks, shared by routes from the same area."""
+import sqlite3
+from contextlib import closing, contextmanager
+
+
+class Exploration:
+    def __init__(self, path):
+        self.path = path
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute('CREATE TABLE IF NOT EXISTS marks (area TEXT, point TEXT, source TEXT, PRIMARY KEY (area, point, source))')
+            self.marked = set(db.execute('SELECT DISTINCT area, point FROM marks'))
+
+    def contains(self, area, point):
+        return (str(area), str(point)) in self.marked
+
+    def mark_many(self, area, points):
+        """Add manual flags for previously unmarked resources in one transaction."""
+        keys = [(str(area), p) for p in dict.fromkeys(map(str, points))]
+        with closing(sqlite3.connect(self.path)) as db, db:
+            result = db.executemany('INSERT INTO marks SELECT ?, ?, \'manual\' '
+                                    'WHERE NOT EXISTS (SELECT 1 FROM marks WHERE area=? AND point=?)',
+                                    [(*key, *key) for key in keys])
+        self.marked.update(keys)
+        return result.rowcount
+
+    def change(self, area, point, value, source='manual'):
+        with self.changing(area, point, value, source):
+            pass
+
+    @contextmanager
+    def changing(self, area, point, value, source):
+        key = (str(area), str(point))
+        with closing(sqlite3.connect(self.path)) as db, db:
+            if value:
+                db.execute('INSERT OR IGNORE INTO marks VALUES (?, ?, ?)', (*key, source))
+            elif source == 'manual':
+                db.execute('DELETE FROM marks WHERE area=? AND point=?', key)
+            else:
+                db.execute('DELETE FROM marks WHERE area=? AND point=? AND source=?', (*key, source))
+            marked = db.execute('SELECT 1 FROM marks WHERE area=? AND point=? LIMIT 1', key).fetchone()
+            yield
+        if marked:
+            self.marked.add(key)
+        else:
+            self.marked.discard(key)

@@ -1,0 +1,461 @@
+"""Windows exploration route planner. All map coordinates are native map pixels."""
+import json
+import math
+import os
+from pathlib import Path
+import tkinter as tk
+from tkinter import ttk, messagebox, filedialog, simpledialog
+from uuid import uuid4
+from PIL import Image, ImageTk
+from routes import Library
+from point_editor import edit_point, preview
+
+BASE = Path(__file__).resolve().parent
+ASSETS = BASE / 'assets'
+DATA = Path(os.environ.get('AZUR_NAV_DATA', Path(os.environ.get('LOCALAPPDATA', Path.home())) / 'AzurPromiliaNavigator'))
+VIDEO = os.environ.get('AZUR_REPLAY_VIDEO')
+KEYS = dict(done='F6', skip='F7', undo='F8', interact='F9', view='F10', hide='F11', close='Ctrl+Shift+Q')
+
+
+def point(name, kind, xy, note='', images=()):
+    return dict(id=uuid4().hex, name=name, type=kind, x=round(xy[0]), y=round(xy[1]), note=note, images=list(images))
+
+
+def nearest(points, start):
+    remaining = points.copy()
+    ordered = []
+    while remaining:
+        item = min(remaining, key=lambda p: math.dist(start, (p['x'], p['y'])))
+        ordered.append(item)
+        remaining.remove(item)
+        start = item['x'], item['y']
+    return ordered
+
+
+class App:
+    def __init__(self, root):
+        self.root = root
+        root.title('蓝色星原 · 探索导航')
+        root.geometry('1160x750')
+        root.minsize(860,580)
+        self.default_map = Image.open(ASSETS / 'map.png').convert('RGB')
+        metadata = json.loads((ASSETS / 'map-source.json').read_text('utf-8'))
+        self.map_info = dict(id=metadata['map_id'],version=metadata['version'],width=self.default_map.width,height=self.default_map.height)
+        from susu_data import areas
+        self.catalog = areas()
+        self.area_by_id = {area['id']: area for area in self.catalog}
+        self.lib = Library(DATA,self.map_info)
+        from exploration import Exploration
+        self.exploration = Exploration(DATA / 'exploration.sqlite')
+        self.lib.installed_maps.extend({key: area[key] for key in ('id','version','width','height')} for area in self.catalog)
+        self.items = self.lib.all()
+        if not self.items:
+            self.items = [dict(id=uuid4().hex,name='沿岸试走 · 示例路线',map=self.map_info.copy(),progress=[],points=[
+                point('示例采集点 · 出发','resource',(560,380),'录屏起点附近。确认采集后手动标记。'),
+                point('示例途经点 · 沿岸','waypoint',(704,345),'沿录屏行进方向向岸边移动。'),
+                point('示例采集点 · 岸边','resource',(883,308),'此处是试走终点。示例标记仅用于验证导航。')])]
+            self.lib.save(self.items[0])
+        self.config_path=DATA/'settings.json'
+        try:
+            self.settings=json.loads(self.config_path.read_text('utf-8'))
+        except (OSError,ValueError):
+            self.settings={}
+        self.nav=None
+        self.route=self.items[0]
+        self.mode='browse'
+        self.zoom=1.0
+        self.pan=[0,0]
+        self.drag=None
+        self.start_xy=None
+        self.img=self.default_map
+        self.filter=tk.StringVar(value='全部点位')
+        self.status=tk.StringVar()
+        self.subtitle=tk.StringVar()
+        self.build()
+        idx=next((i for i,r in enumerate(self.items) if r['id']==self.settings.get('active')),0)
+        self.select(idx)
+        root.protocol('WM_DELETE_WINDOW',self.close)
+
+    def build(self):
+        from theme import NAVY, apply_theme
+        apply_theme(self.root)
+        header=tk.Frame(self.root,bg=NAVY,padx=16,pady=10)
+        header.pack(fill='x')
+        tk.Label(header,text='星原  /  探索导航',bg='#163961',fg='white',font=('Microsoft YaHei UI',16,'bold')).pack(side='left')
+        for label,fn in [('设置',self.configure),('导出 ZIP',self.export),('导入 ZIP',self.import_route),('素素地图 · 查找资源',self.search_catalog)]:
+            ttk.Button(header,text=label,command=fn).pack(side='right',padx=3)
+        main=ttk.Panedwindow(self.root,orient='horizontal')
+        main.pack(fill='both',expand=True)
+        left=ttk.Frame(main,padding=8)
+        side=ttk.Frame(main,padding=10,width=315)
+        main.add(left,weight=3)
+        main.add(side,weight=1)
+        tools=ttk.Frame(left)
+        tools.pack(fill='x',pady=(0,6))
+        for title,mode in [('浏览 / 拖动','browse'),('添加资源','resource'),('段上插点','waypoint'),('设起点','start')]:
+            ttk.Button(tools,text=title,command=lambda m=mode:self.set_mode(m)).pack(side='left',padx=1)
+        ttk.Button(tools,text='全图',width=5,command=self.fit).pack(side='right')
+        self.canvas=tk.Canvas(left,bg='#172e47',highlightthickness=0,width=540,height=420)
+        self.canvas.pack(fill='both',expand=True)
+        for event,fn in [('<Configure>',lambda _:self.draw()),('<ButtonPress-1>',self.press),('<B1-Motion>',self.move),('<ButtonRelease-1>',self.release),('<MouseWheel>',self.wheel)]:
+            self.canvas.bind(event,fn)
+        foot=ttk.Frame(left)
+        foot.pack(fill='x',pady=4)
+        self.source_label = ttk.Label(foot)
+        self.source_label.pack(side='left')
+        filt=ttk.Combobox(foot,textvariable=self.filter,values=['全部点位','仅资源点','仅路径点'],state='readonly',width=9)
+        filt.pack(side='right');filt.bind('<<ComboboxSelected>>',lambda _:self.draw())
+        ttk.Label(side,text='采集路线',font=('Microsoft YaHei UI',14,'bold')).pack(anchor='w')
+        row=ttk.Frame(side);row.pack(fill='x',pady=6)
+        self.combo=ttk.Combobox(row,state='readonly',width=22)
+        self.combo.pack(side='left',fill='x',expand=True)
+        self.combo.bind('<<ComboboxSelected>>',lambda _:self.select(self.combo.current()))
+        ttk.Button(row,text='新建',width=5,command=self.new).pack(side='left',padx=(4,0))
+        ttk.Label(side,textvariable=self.subtitle).pack(anchor='w',pady=4)
+        self.list=tk.Listbox(side,exportselection=False,activestyle='none',width=31,height=11,bd=0,highlightthickness=1,highlightbackground='#aec7df',selectbackground='#245da0',font=('Microsoft YaHei UI',10))
+        self.list.pack(fill='both',expand=True)
+        self.list.bind('<<ListboxSelect>>',lambda _:self.draw())
+        self.list.bind('<Double-Button-1>',lambda _:self.edit())
+        self.list.bind('<ButtonPress-1>',lambda e:setattr(self,'list_drag',self.list.nearest(e.y)))
+        self.list.bind('<ButtonRelease-1>',self.list_drop)
+        for buttons in [[('编辑点位',self.edit),('查看附图',self.view),('移除点位',self.remove)], [('上移',lambda:self.reorder(-1)),('下移',lambda:self.reorder(1)),('最近邻排序',self.sort)], [('完成',lambda:self.progress('done')),('跳过',lambda:self.progress('skip')),('撤销',lambda:self.progress('undo')),('重置',self.reset)]]:
+            row=ttk.Frame(side);row.pack(fill='x',pady=2)
+            for label,fn in buttons:
+                ttk.Button(row,text=label,width=7,command=fn).pack(side='left',fill='x',expand=True,padx=1)
+        self.mark_route_button = ttk.Button(side, text='整条路线标记已探索', command=self.mark_saved_route)
+        self.mark_route_button.pack(fill='x', pady=2)
+        ttk.Button(side,text='用录屏试走',command=lambda:self.navigate(True)).pack(fill='x',pady=(10,2))
+        ttk.Button(side,text='开始游戏导航',style='Accent.TButton',command=lambda:self.navigate(False)).pack(fill='x',pady=2)
+        ttk.Label(self.root,textvariable=self.status,padding=(12,6)).pack(fill='x')
+
+    def save_settings(self):
+        temp=self.config_path.with_suffix('.tmp');temp.write_text(json.dumps(self.settings,ensure_ascii=False,indent=2),'utf-8');temp.replace(self.config_path)
+
+    def select(self,i):
+        self.route=self.items[i]
+        self.combo.configure(values=[r['name'] for r in self.items]);self.combo.current(i)
+        self.settings['active']=self.route['id'];self.save_settings()
+        m=self.route['map'];area=self.area_by_id.get(m['id'])
+        from route_symbols import symbols_for
+        self.route_symbols = symbols_for(self.route, area)
+        if m.get('image'):
+            self.img=Image.open(self.lib.image_path(m['image'])).convert('RGB');label='随包自定义地图'
+        elif area:
+            self.img=Image.open(area['image']).convert('RGB');label=f"{area['name']} · 素素地图 · CC BY-NC 4.0"
+        else:
+            self.img=self.default_map;label='录屏试用区 · 示例点位'
+        self.source_label.configure(text=label+'  /  连线表示访问顺序')
+        self.start_xy=None;self.mode='browse';self.fit();self.refresh();self.set_mode('browse')
+
+    def refresh(self,idx=None):
+        if idx is None:idx=self.index()
+        pts=self.route['points'];prog=self.route['progress'];self.list.delete(0,'end')
+        for i,p in enumerate(pts):
+            mark=('✓' if prog[i]=='done' else '↷') if i<len(prog) else ('◆' if p['type']=='waypoint' else '●')
+            hint = getattr(self, 'route_symbols', {}).get(p['id'], {}).get('level_hint', '')
+            title = ' '.join(part for part in (hint, p['name']) if part)
+            self.list.insert('end',f" {mark}   {i+1:02}   {title}" + (f"  [{len(p['images'])}图]" if p['images'] else ''))
+        if pts and idx is not None:self.list.selection_set(min(idx,len(pts)-1))
+        resources=sum(p['type']=='resource' for p in pts)
+        done=sum(p['type']=='resource' and a=='done' for p,a in zip(pts,prog))
+        self.subtitle.set(f'已采 {done} / {resources}   ·   路径点 {len(pts)-resources}')
+        self.draw()
+
+    def index(self):
+        selected=self.list.curselection();return selected[0] if selected else None
+
+    def save(self,idx=None):
+        self.lib.save(self.route);self.refresh(idx)
+
+    def permit_structure(self):
+        if self.route['progress']:
+            messagebox.showinfo('路线进行中','请先重置本趟进度，再调整路线结构。',parent=self.root);return False
+        return True
+
+    def set_mode(self,mode):
+        if mode in ('waypoint','resource') and not self.permit_structure():return
+        self.mode=mode
+        self.status.set(dict(browse='滚轮缩放，拖动空白处平移；拖动标记可微调位置。',resource='在地图上点击资源位置，再填写名称和说明。',waypoint='点击两点之间的路线段插入路径点，保存后可拖动到实际位置。',start='点击地图指定最近邻排序的出发位置。')[mode])
+
+    def fit(self):
+        self.zoom=1.0;self.pan=[0,0];self.draw()
+
+    def transform(self):
+        w=max(2,self.canvas.winfo_width());h=max(2,self.canvas.winfo_height());s=min(w/self.img.width,h/self.img.height)*self.zoom
+        return s,(w-s*self.img.width)/2+self.pan[0],(h-s*self.img.height)/2+self.pan[1]
+
+    def world(self,x,y):
+        s,l,t=self.transform();return (x-l)/s,(y-t)/s
+
+    def draw(self):
+        c=self.canvas;c.delete('all');w=c.winfo_width();h=c.winfo_height()
+        if w<2 or h<2:return
+        s,l,t=self.transform()
+        self.photo=ImageTk.PhotoImage(self.img.transform((w,h),Image.Transform.AFFINE,(1/s,0,-l/s,0,1/s,-t/s),Image.Resampling.BILINEAR,fillcolor='#172e47'))
+        c.create_image(0,0,image=self.photo,anchor='nw')
+        pts=self.route['points'];coords=[(l+p['x']*s,t+p['y']*s) for p in pts]
+        if len(coords)>1:c.create_line(*[v for xy in coords for v in xy],fill='#ffd471',width=2,dash=(6,3))
+        for i,(p,(x,y)) in enumerate(zip(pts,coords)):
+            is_way=p['type']=='waypoint'
+            if (is_way and self.filter.get()=='仅资源点') or (not is_way and self.filter.get()=='仅路径点'):continue
+            symbol=getattr(self,'route_symbols',{}).get(p['id'])
+            if symbol:
+                from marker_style import MarkerRenderer
+                if not hasattr(self,'symbol_renderer'):
+                    self.symbol_renderer=MarkerRenderer(c)
+                self.symbol_renderer.draw(x,y,symbol,number=i+1,explored=self.is_explored(self.route['map'],symbol))
+                if i==self.index():c.create_oval(x-17,y-17,x+17,y+17,outline='white',width=2)
+                continue
+            color='#a5b6c9' if i<len(self.route['progress']) else ('#ffd482' if is_way else '#95dfff')
+            if i==self.index():c.create_oval(x-14,y-14,x+14,y+14,outline='white',width=2)
+            if is_way:c.create_polygon(x,y-12,x+12,y,x,y+12,x-12,y,fill=color,outline='#19344f')
+            else:c.create_oval(x-10,y-10,x+10,y+10,fill=color,outline='#19344f')
+            c.create_text(x,y,text=str(i+1),fill='#162d4a',font=('Arial',9,'bold'))
+        if self.start_xy:
+            x,y=self.start_xy;c.create_text(l+x*s,t+y*s-15,text='起点',fill='white')
+
+    def wheel(self,e):
+        wx,wy=self.world(e.x,e.y);self.zoom=max(.5,min(8,self.zoom*(1.2 if e.delta>0 else 1/1.2)));s,l,t=self.transform();self.pan[0]+=e.x-l-wx*s;self.pan[1]+=e.y-t-wy*s;self.draw()
+
+    def press(self,e):
+        x,y=self.world(e.x,e.y);pts=self.route['points'];s=self.transform()[0]
+        if self.mode=='browse':
+            near=next((i for i in reversed(range(len(pts))) if math.dist((x,y),(pts[i]['x'],pts[i]['y']))*s<13 and self.filter.get() in ('全部点位','仅路径点' if pts[i]['type']=='waypoint' else '仅资源点')),None)
+            self.drag=(near,e.x,e.y)
+            if near is not None:self.list.selection_clear(0,'end');self.list.selection_set(near);self.draw()
+            return
+        if not (0<=x<self.img.width and 0<=y<self.img.height):return
+        if self.mode=='start':self.start_xy=(x,y);self.set_mode('browse');self.draw();return
+        if not self.permit_structure():return
+        i=len(pts)
+        if self.mode=='waypoint':
+            segments=[]
+            for j,(a,b) in enumerate(zip(pts,pts[1:])):
+                dx=b['x']-a['x'];dy=b['y']-a['y'];k=max(0,min(1,((x-a['x'])*dx+(y-a['y'])*dy)/max(1,dx*dx+dy*dy)));segments.append((math.dist((x,y),(a['x']+k*dx,a['y']+k*dy))*s,j+1))
+            if not segments or min(segments)[0]>20:self.status.set('请点击已有两点之间的虚线附近。');return
+            i=min(segments)[1]
+        p=point('自定义资源' if self.mode=='resource' else '途经点',self.mode,(x,y));self.set_mode('browse')
+        def insert(updated):pts.insert(i,updated);self.save(i)
+        edit_point(self.root,p,self.lib,insert)
+
+    def move(self,e):
+        if not self.drag:return
+        i,oldx,oldy=self.drag
+        if i is None:self.pan[0]+=e.x-oldx;self.pan[1]+=e.y-oldy
+        elif not self.route['progress']:
+            x,y=self.world(e.x,e.y);self.route['points'][i].update(x=max(0,min(self.img.width-1,round(x))),y=max(0,min(self.img.height-1,round(y))))
+        self.drag=(i,e.x,e.y);self.draw()
+
+    def release(self,_):
+        if self.drag and self.drag[0] is not None:self.save(self.drag[0])
+        self.drag=None
+
+    def search_catalog(self):
+        from susu_ui import choose_points
+        home=getattr(self,'home',None)
+        if home is None or not home.winfo_exists():
+            self.home=choose_points(self.root,self.catalog,self.save_home_route,on_navigate=self.navigate_home,on_legacy=self.show_legacy,on_exit=self.close,is_explored=self.is_explored,on_explored=self.mark_explored,on_mark_route=self.mark_route)
+        self.root.withdraw();self.home.deiconify();self.home.lift()
+
+    def is_explored(self, area, point):
+        return self.exploration.contains(area['id'], point['id'])
+
+    def mark_explored(self, area, point, value):
+        self.exploration.change(area['id'], point['id'], value)
+
+    def mark_saved_route(self):
+        from route_symbols import symbols_for
+        area = self.area_by_id.get(self.route['map']['id'])
+        symbols = symbols_for(self.route, area)
+        entries = [symbols.get(p['id']) for p in self.route['points']]
+        self.mark_route(area, self.route['name'], entries, self.root)
+
+    def mark_route(self, area, name, entries, parent):
+        import sqlite3
+        ids = [str(p['id']) for p in entries if p and p.get('type') != 'waypoint' and p.get('id') is not None]
+        unique = set(ids)
+        existing = sum(self.exploration.contains(area['id'], key) for key in unique)
+        new = len(unique) - existing
+        summary = f'新增 {new}，已有 {existing}，重复 {len(ids)-len(unique)}，跳过 {len(entries)-len(ids)} 个自由或未匹配点。'
+        if not new:
+            messagebox.showinfo('整条路线标记已探索', summary, parent=parent)
+            return
+        if not messagebox.askyesno('整条路线标记已探索', f'将「{name}」中的资源标为已探索？\n{summary}\n保留当前路线进度。', parent=parent):
+            return
+        try:
+            added = self.exploration.mark_many(area['id'], unique)
+        except (OSError, sqlite3.Error) as exc:
+            messagebox.showerror('探索标记保存失败', str(exc), parent=parent)
+            return
+        if getattr(self, 'home', None) and self.home.winfo_exists():
+            self.home.refresh_explored()
+        self.draw()
+        msg = f'已新增 {added} 个探索标记'
+        self.status.set(msg)
+        return msg
+
+    def show_legacy(self):
+        if getattr(self,'home',None) and self.home.winfo_exists():self.home.withdraw()
+        self.root.deiconify();self.root.lift()
+
+    def save_home_route(self,area,name,selected):
+        self.create_catalog_route(area,name,selected)
+        self.show_legacy()
+
+    def navigate_home(self,area,name,selected):
+        self.create_catalog_route(area,name,selected)
+        self.home.withdraw()
+        try:
+            self.navigate(False,return_home=True)
+        finally:
+            if self.nav is None:self.search_catalog()
+
+    def create_catalog_route(self,area,name,selected):
+        m={k:area[k] for k in ('id','version','width','height')}
+        points=[]
+        for entry in selected:
+            p=point(entry['name'],'resource',(entry['x'],entry['y']),f"{entry['category']} · 素素地图 #{entry['id']}\n来源：https://lsxy.susudesu.com/ · CC BY-NC 4.0；游戏素材归原权利人。")
+            if entry.get('type')=='waypoint':p.update(type='waypoint',note='自定义路径点')
+            else:p['resource_id']=str(entry['id'])
+            p.update(x=entry['x'], y=entry['y']);points.append(p)
+        route=dict(id=uuid4().hex,name=name,map=m,points=points,progress=[])
+        self.lib.save(route);self.items.append(route);self.select(len(self.items)-1)
+
+    def new(self):
+        name=simpledialog.askstring('新建路线','路线名称',parent=self.root)
+        if name and name.strip():
+            route=dict(id=uuid4().hex,name=name.strip(),map=self.map_info.copy(),points=[],progress=[]);self.lib.save(route);self.items.append(route);self.select(len(self.items)-1);self.set_mode('resource')
+
+    def edit(self):
+        i=self.index()
+        if i is None:return
+        def commit(p):self.route['points'][i]=p;self.save(i)
+        edit_point(self.root,self.route['points'][i],self.lib,commit)
+
+    def view(self):
+        i=self.index()
+        if i is None:return
+        paths=[self.lib.image_path(v) for v in self.route['points'][i]['images']]
+        if paths:preview(self.root,paths)
+        else:self.status.set('此点尚未添加参考图。')
+
+    def remove(self):
+        i=self.index()
+        if i is not None and self.permit_structure() and messagebox.askyesno('移除点位','从本路线移除所选点位？',parent=self.root):self.route['points'].pop(i);self.save(i)
+
+    def list_drop(self,e):
+        start=getattr(self,'list_drag',None);end=self.list.nearest(e.y)
+        if start is not None and start!=end:self.shift(start,end)
+
+    def shift(self,start,end):
+        pts=self.route['points']
+        if 0<=end<len(pts) and self.permit_structure():pts.insert(end,pts.pop(start));self.save(end)
+
+    def reorder(self,delta):
+        i=self.index()
+        if i is not None:self.shift(i,i+delta)
+
+    def sort(self):
+        if not self.permit_structure() or not self.route['points']:return
+        if self.start_xy is None:self.set_mode('start');self.status.set('先在地图上点出发位置，再点击最近邻排序。');return
+        if messagebox.askyesno('重排路线','按距出发位置最近的点依次访问，替换当前顺序？',parent=self.root):self.route['points']=nearest(self.route['points'],self.start_xy);self.save(0)
+
+    def progress(self,action):
+        from contextlib import nullcontext
+        import sqlite3
+        from route_symbols import symbols_for
+        hist = self.route['progress']
+        if action == 'undo' and hist:
+            index, previous, updated = len(hist)-1, hist[-1], hist[:-1]
+        elif action in ('done', 'skip') and len(hist) < len(self.route['points']):
+            index, previous, updated = len(hist), action, hist + [action]
+        else:
+            return
+        p = self.route['points'][index]
+        area = self.area_by_id.get(self.route['map']['id'])
+        symbol = symbols_for(self.route, area).get(p['id']) if previous == 'done' else None
+        transaction = nullcontext()
+        feedback = {'done': '已完成', 'skip': '已跳过', 'undo': '已撤销'}[action]
+        if symbol:
+            transaction = self.exploration.changing(area['id'], symbol['id'], action == 'done', self.route['id']+'/'+p['id'])
+            if action == 'done':
+                feedback = '已完成 · 已探索'
+        saved = False
+        try:
+            with transaction:
+                self.lib.save(dict(self.route, progress=updated))
+                saved = True
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            if saved:  # SQLite commit failed after the route file was replaced.
+                self.lib.save(self.route)
+            feedback = f'保存失败：{exc}'
+            self.status.set(feedback)
+            return feedback
+        self.route['progress'] = updated
+        self.refresh(len(updated))
+        if symbol and getattr(self, 'home', None) and self.home.winfo_exists():
+            self.home.refresh_explored()
+        feedback += ' · ' + p['name']
+        self.status.set(feedback)
+        return feedback
+
+    def reset(self):
+        if messagebox.askyesno('重置进度','重新开始这条路线的采集？',parent=self.root):self.route['progress']=[];self.save(0)
+
+    def export(self):
+        pts=self.route['points'];n=sum(len(p['images']) for p in pts)
+        if not messagebox.askokcancel('分享预览',f"{self.route['name']}\n{len(pts)} 个有序点位，{n} 张关联参考图\n地图包 {self.route['map']['id']} @ {self.route['map']['version']}\n\n请检查附图内的个人信息，并确认具有分享权限。",parent=self.root):return
+        path=filedialog.asksaveasfilename(parent=self.root,defaultextension='.zip',filetypes=[('路线 ZIP','*.zip')])
+        if path:self.lib.export_zip(self.route,path);self.status.set('已导出路线 ZIP。')
+
+    def import_route(self):
+        path=filedialog.askopenfilename(parent=self.root,filetypes=[('路线 ZIP','*.zip')]);
+        if path and messagebox.askokcancel('导入预览',self.lib.preview_zip(path),parent=self.root):
+            route=self.lib.import_zip(path);self.items.append(route);self.select(len(self.items)-1);self.status.set('已导入独立路线，采集进度从零开始。')
+
+    def configure(self):
+        from settings_ui import configure
+        configure(self.root,self.settings,self.save_settings)
+
+    def navigate(self,replay,return_home=False):
+        from overlay import Navigator
+        if not self.route['points']:self.status.set('先添加至少一个点位。');return
+        area=self.area_by_id.get(self.route['map']['id'])
+        if self.route['map'].get('image') or (area is None and self.route['map']['id']!=self.map_info['id']):
+            messagebox.showinfo('导航区域','此自定义地图尚未校准。',parent=self.root);return
+        cfg=dict(self.settings)
+        if area:
+            cfg['susu_area']=area
+            cfg['route_symbols']=self.route_symbols
+        if replay:
+            path=VIDEO if VIDEO and Path(VIDEO).is_file() else filedialog.askopenfilename(parent=self.root,filetypes=[('录屏','*.mp4')])
+            if not path:return
+            cfg['video']=path
+        elif not area and not messagebox.askokcancel('确认游戏区域','请确认角色位于随附地图的沿岸试用区，游戏为 1920×1080 无边框。点击确定后切回游戏。',parent=self.root):return
+        def back():
+            self.nav=None;self.refresh()
+            if return_home:self.search_catalog()
+            else:self.root.deiconify()
+        self.nav=Navigator(self.root,self.route,self.img,self.lib.image_path,self.progress,back,cfg)
+        self.root.withdraw()
+
+    def close(self):
+        if self.nav:self.nav.close()
+        self.root.destroy()
+
+
+def main():
+    import ctypes
+    try: ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
+    except (AttributeError,OSError):pass
+    root=tk.Tk()
+    def error(exc,value,tb):
+        import traceback
+        traceback.print_exception(exc,value,tb);messagebox.showerror('操作未完成',str(value),parent=root)
+    root.report_callback_exception=error
+    root.withdraw()
+    planner=App(root)
+    planner.search_catalog()
+    root.mainloop()
+
+if __name__=='__main__':main()

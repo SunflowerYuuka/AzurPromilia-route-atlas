@@ -1,0 +1,32 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.env
+.env.*
+!.env.example
+.venv/
+Thumbs.db
+.DS_Store
+
+# Private recordings, frame inspections and local measurement output
+*.mp4
+*.mkv
+*.mov
+*.avi
+*.webm
+/recording-inspection.jpg
+/minimap-samples.jpg
+/complex-timeline.jpg
+/scale-inspect.jpg
+/complex-track-check.png
+/assets/roi-check.png
+
+# Local exploration libraries, route exports and video build tools
+*.sqlite
+*.sqlite-journal
+*.sqlite-wal
+*.sqlite-shm
+*.zip
+/promo/.tools/
+/promo/.work/
+/AzurPromiliaNavigator/

@@ -1,0 +1,31 @@
+{
+  "static_window_s": [
+    8,
+    12
+  ],
+  "static_samples": 21,
+  "static_trusted": 21,
+  "max_drift_minimap_px": 1.0,
+  "moving_window_s": "[5,28)",
+  "moving_samples": 115,
+  "moving_trusted": 115,
+  "trusted_fraction": 1.0,
+  "heldout_xy": [
+    883.0,
+    308.0
+  ],
+  "last_trusted_s": 27.8,
+  "last_trusted_xy": [
+    882.0,
+    308.0
+  ],
+  "endpoint_error_map_px": 1.0,
+  "scale": 1.75,
+  "point_at_14_2s": [
+    703.5,
+    344.75
+  ],
+  "reacquired_on_second_sample": true,
+  "occlusion_freeze": true,
+  "passed": true
+}

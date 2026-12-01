@@ -1,0 +1,507 @@
+"""Pick a local 素素地图 resource itinerary in the planner's Tk window."""
+import tkinter as tk
+from tkinter import messagebox, ttk
+import webbrowser
+from uuid import uuid4
+
+from PIL import Image, ImageTk
+
+from marker_style import MarkerRenderer
+
+
+SITE = 'https://lsxy.susudesu.com/'
+
+
+def choose_points(parent, areas, on_create, *, on_navigate=None, on_legacy=None, on_exit=None,
+                  is_explored=None, on_explored=None, on_mark_route=None):
+    """Open a picker; on success pass the area, trimmed name and ordered point dicts."""
+    if not areas:
+        messagebox.showinfo('素素地图', '暂无可用区域。', parent=parent)
+        return None
+    return _Picker(parent, areas, on_create, on_navigate, on_legacy, on_exit, is_explored, on_explored, on_mark_route)
+
+
+def _listbox(parent, height):
+    frame = ttk.Frame(parent)
+    frame.pack(fill='both', expand=True, pady=3)
+    box = tk.Listbox(frame, height=height, width=32, exportselection=False,
+                     background='#f5faff', foreground='#254660', relief='flat',
+                     highlightthickness=1, highlightbackground='#d8e6f2',
+                     highlightcolor='#3d81ba', selectbackground='#cfe9ff',
+                     selectforeground='#123e62', activestyle='dotbox', borderwidth=0)
+    scroll = ttk.Scrollbar(frame, orient='vertical', command=box.yview)
+    box.configure(yscrollcommand=scroll.set)
+    scroll.pack(side='right', fill='y')
+    box.pack(side='left', fill='both', expand=True)
+    return box
+
+
+def _draw_cover(event):
+    """Paint the atlas jacket at the actual window width."""
+    c = event.widget
+    w, h = event.width, event.height
+    c.delete('all')
+    # A pale morning sun, layered peaks and a little airborne sailing ship.
+    sun = w * .69
+    c.create_oval(sun-32, 5, sun+32, 69, fill='#fff4d2', outline='')
+    for color, ridge in [('#c7e1f0', [(0,.89),(.23,.86),(.31,.75),(.38,.81),(.5,.36),(.54,.55),(.6,.29),(.69,.71),(.78,.37),(.87,.63),(.96,.33),(1,.48)]),
+                         ('#a2cbdc', [(0,.96),(.31,.95),(.44,.8),(.55,.89),(.66,.53),(.72,.73),(.82,.44),(.94,.79),(1,.65)]),
+                         ('#7dacbf', [(0,1),(.45,1),(.6,.92),(.68,.81),(.74,.9),(.88,.66),(.93,.78),(1,.56)])]:
+        points = [(x*w, y*h) for x, y in ridge] + [(w,h),(0,h)]
+        c.create_polygon(*points, fill=color, outline='')
+    for x, y, length in [(.37,.26,47),(.49,.63,67),(.71,.47,38),(.89,.21,59)]:
+        c.create_line(w*x,h*y,w*x+length,h*y, fill='#f7fcff', width=2)
+    x, y = .77*w, .27*h
+    c.create_line(x-102,y+8,x-62,y+1,x-34,y+13,x,y, smooth=True, dash=(3,5), fill='#aa893e')
+    c.create_polygon(x-10,y+2,x+13,y,x+7,y+7,x-5,y+8, fill='#426e87', outline='')
+    c.create_polygon(x,y-13,x,y,x-9,y+1, fill='#ffffff', outline='#abc8d8')
+    c.create_polygon(x+2,y-10,x+9,y-2,x+2,y-1, fill='#f2ca7a', outline='')
+    for dx, dy in [(-99,8),(-47,9),(31,-8)]:
+        a, b = x+dx, y+dy
+        c.create_polygon(a,b-4,a+2,b-1,a+5,b,a+2,b+1,a,b+4,a-1,b+1,a-4,b,a-1,b-1,fill='#c7a351',outline='')
+    c.create_line(23,h*.27,46,h*.27,fill='#b78b42',width=2)
+    c.create_text(54,h*.27,anchor='w',text='素素地图',font=('Microsoft YaHei UI',10),fill='#476980')
+    c.create_text(21,h*.66,anchor='w',text='冒险地图手册',font=('Microsoft YaHei UI',22,'bold'),fill='#18466a')
+
+
+class _Picker(tk.Toplevel):
+    def __init__(self, parent, areas, on_create, on_navigate, on_legacy, on_exit, is_explored, on_explored, on_mark_route):
+        super().__init__(parent)
+        self.title('素素地图 · 路线首页')
+        self.on_navigate = on_navigate
+        self.on_mark_route = on_mark_route
+        self.is_explored, self.on_explored = is_explored, on_explored
+        self.explored_ids = set()
+        self.hide_explored = tk.BooleanVar(self)
+        self.category_popup = None
+        self.left_origin = None
+        close = on_exit or self.destroy
+        self.protocol('WM_DELETE_WINDOW', close)
+        self.bind('<Escape>', lambda _: close())
+        self.geometry(f'{min(1060, self.winfo_screenwidth()-40)}x{min(700, self.winfo_screenheight()-100)}')
+        self.areas, self.on_create = areas, on_create
+        self.area = None
+        self.drafts = {}
+        self.chosen = []
+        self.visible = []
+        self.source = self.photo = None
+        self.search_text = tk.StringVar(self)
+        self.route_name = tk.StringVar(self)
+        self.count = tk.StringVar(self)
+        self.route_count = tk.StringVar(self)
+
+        panel = ttk.Frame(self, padding=(14, 10))
+        panel.pack(fill='both', expand=True)
+        panel.columnconfigure(0, weight=1)
+        panel.rowconfigure(1, weight=1)
+        cover = tk.Canvas(panel, height=76, background='#dfeff9', highlightthickness=0)
+        cover.grid(row=0, column=0, columnspan=2, sticky='ew', pady=(0, 10))
+        cover.bind('<Configure>', _draw_cover)
+        self.legacy_button = ttk.Button(cover, text='原规划器', command=on_legacy or self.destroy)
+        self.legacy_button.place(relx=1, x=-16, rely=.5, anchor='e')
+
+        map_panel = ttk.Frame(panel, padding=10, style='Card.TFrame')
+        map_panel.grid(row=1, column=0, sticky='nsew', padx=(0, 10))
+        top = ttk.Frame(map_panel, style='Card.TFrame')
+        top.pack(fill='x', pady=(0, 8))
+        ttk.Label(top, text='区域地图', background='white', font=('Microsoft YaHei UI', 13, 'bold')).pack(side='left')
+        self.area_menu = ttk.Combobox(top, state='readonly', width=20, values=[area['name'] for area in areas])
+        self.area_menu.pack(side='right')
+        self.area_menu.bind('<<ComboboxSelected>>', self._switch)
+        ttk.Label(map_panel, text='单击添加点　·　左 / 右键拖动　·　滚轮缩放', style='Muted.TLabel',
+                  background='white').pack(side='bottom', anchor='w', pady=(6, 0))
+        ttk.Label(map_panel, text='↑ 高处　 ↓ 低处　 ✓ 已探索　 ① 路线顺序', foreground='#245da0',
+                  background='white').pack(side='bottom', anchor='w', pady=(4, 0))
+        self.canvas = tk.Canvas(map_panel, width=240, height=180, bg='#dfeef5', highlightthickness=0)
+        self.canvas.pack(fill='both', expand=True)
+        self.markers = MarkerRenderer(self.canvas)
+        self.pan_redraw = None
+
+        side = ttk.Frame(panel, padding=(10, 8), style='Card.TFrame')
+        side.grid(row=1, column=1, sticky='nsew')
+        side.columnconfigure(0, weight=1)
+        side.rowconfigure(0, weight=1)
+        side.rowconfigure(2, weight=1)
+        self.modes = ttk.Notebook(side)
+        self.modes.grid(row=0, column=0, sticky='nsew')
+        resources, free = ttk.Frame(self.modes, padding=6), ttk.Frame(self.modes, padding=8)
+        self.modes.add(resources, text='资源点连线')
+        self.modes.add(free, text='自由点连线')
+        ttk.Label(free, text='依次点击地图，添加自由点。').pack(anchor='w')
+        self.category_text = tk.StringVar(self)
+        self.category_button = ttk.Button(resources, textvariable=self.category_text, command=self._categories)
+        self.category_button.pack(fill='x')
+        search_bar = ttk.Frame(resources)
+        search_bar.pack(fill='x', pady=(5, 2))
+        ttk.Label(search_bar, text='搜索').pack(side='left', padx=(0, 6))
+        self.search = ttk.Entry(search_bar, textvariable=self.search_text, width=18)
+        self.search.pack(side='left', fill='x', expand=True)
+        result_bar = ttk.Frame(resources)
+        result_bar.pack(side='bottom', fill='x')
+        ttk.Label(result_bar, textvariable=self.count, style='Muted.TLabel').pack(side='left')
+        self.add_button = ttk.Button(result_bar, text='加入路线', command=self._add_result)
+        self.add_button.pack(side='right')
+        explored_bar = ttk.Frame(resources)
+        explored_bar.pack(side='bottom', fill='x', pady=2)
+        self.hide_button = ttk.Checkbutton(explored_bar, text='隐藏已探索', variable=self.hide_explored,
+                                           command=self._filter)
+        self.hide_button.pack(side='left')
+        self.explored_button = ttk.Button(explored_bar, text='标记已探索', command=self._toggle_result)
+        self.explored_button.pack(side='right')
+        self.results = _listbox(resources, 4)
+        self.results.bind('<Double-Button-1>', self._add_result)
+        self.results.bind('<Return>', self._add_result)
+        self.results.bind('<<ListboxSelect>>', self._highlight)
+
+        ttk.Label(side, textvariable=self.route_count, background='white', font=('Microsoft YaHei UI', 12, 'bold')).grid(
+            row=1, column=0, sticky='w', pady=(8, 1))
+        list_panel = ttk.Frame(side, style='Card.TFrame')
+        list_panel.grid(row=2, column=0, sticky='nsew')
+        self.route = _listbox(list_panel, 3)
+        bar = ttk.Frame(side, style='Card.TFrame')
+        bar.grid(row=3, column=0, sticky='ew')
+        self.undo_button = ttk.Button(bar, text='撤销末点', command=lambda: self._remove(-1))
+        self.undo_button.pack(side='left', expand=True, fill='x', padx=(0, 4))
+        self.remove_button = ttk.Button(bar, text='移除选中点', command=self._remove_selected)
+        self.remove_button.pack(side='left', expand=True, fill='x')
+        self.mark_route_button = ttk.Button(bar, text='整条标已探索', command=self._mark_route)
+        self.mark_route_button.pack(side='left', expand=True, fill='x', padx=(4, 0))
+        label_bar = ttk.Frame(side, style='Card.TFrame')
+        label_bar.grid(row=4, column=0, sticky='ew', pady=(8, 6))
+        ttk.Label(label_bar, text='路线名称', background='white').pack(side='left', padx=(0, 6))
+        self.name = ttk.Entry(label_bar, textvariable=self.route_name, width=16)
+        self.name.pack(side='left', fill='x', expand=True)
+        actions = ttk.Frame(side, style='Card.TFrame')
+        actions.grid(row=5, column=0, sticky='ew')
+        self.create_button = ttk.Button(actions, text='创建路线', command=self._create)
+        self.create_button.pack(side='left', expand=True, fill='x', padx=(0, 4))
+        self.navigate_button = ttk.Button(actions, text='开始导航', style='Accent.TButton', command=self._navigate)
+        self.navigate_button.pack(side='left', expand=True, fill='x')
+
+        footer = ttk.Frame(panel)
+        footer.grid(row=2, column=0, columnspan=2, sticky='ew', pady=(6, 0))
+        ttk.Label(footer, text='素素地图 · 站点原创内容 CC BY-NC 4.0 · 游戏素材归原权利人', style='Muted.TLabel').pack(side='left')
+        ttk.Button(footer, text='访问原站 ↗', command=lambda: webbrowser.open(SITE)).pack(side='right')
+        self.canvas.bind('<Configure>', self._draw)
+        self.canvas.bind('<ButtonPress-1>', self._left_start)
+        self.canvas.bind('<B1-Motion>', self._left_move)
+        self.canvas.bind('<ButtonRelease-1>', self._left_release)
+        self.search_text.trace_add('write', self._filter)
+        self.route_name.trace_add('write', self._enable_create)
+        self.modes.bind('<<NotebookTabChanged>>', self._filter)
+        self.canvas.bind('<MouseWheel>', self._zoom)
+        self.canvas.bind('<ButtonPress-3>', self._pan_start)
+        self.canvas.bind('<B3-Motion>', self._pan)
+        self.area_menu.current(0)
+        self._switch()
+
+    def _switch(self, *_):
+        if self.area is not None:
+            self.drafts[self.area['id']] = self.route_name.get(), self.chosen
+        self.area = self.areas[self.area_menu.current()]
+        name, self.chosen = self.drafts.get(self.area['id'], ('', []))
+        self.route_name.set(name)
+        self.photo = self.source = None
+        self.image_error = ''
+        try:
+            with Image.open(self.area['image']) as image:
+                self.source = image.convert('RGB')
+        except (OSError, ValueError) as exc:
+            self.image_error = f'底图读取失败：{exc}'
+        self.category_icons = {}
+        for point in self.area['points']:
+            category = point['category']
+            if category not in self.category_icons or not self.category_icons[category]:
+                self.category_icons[category] = point.get('icon')
+        categories = sorted(self.category_icons)
+        self.zoom = 1.0
+        self.pan_x = self.pan_y = 0
+        self._close_categories()
+        self.category_vars = {category: tk.BooleanVar(self) for category in categories}
+        self.left_origin = None
+        self.results.selection_clear(0, 'end')
+        self.refresh_explored()
+        self.search_text.set('')
+        self._refresh_route()
+
+    def _close_categories(self):
+        if self.category_popup is not None:
+            self.category_popup.destroy()
+            self.category_popup = None
+
+    def _categories(self):
+        if self.category_popup is not None:
+            self._close_categories()
+            return
+        popup = self.category_popup = tk.Toplevel(self)
+        popup.title('资源类别 · 可多选')
+        popup.transient(self)
+        popup.resizable(False, False)
+        popup.protocol('WM_DELETE_WINDOW', self._close_categories)
+        popup.bind('<Escape>', lambda _: self._close_categories())
+        frame = ttk.Frame(popup, padding=6)
+        frame.pack(fill='both', expand=True)
+        ttk.Button(frame, text='完成', command=self._close_categories).pack(side='bottom', fill='x', pady=(6, 0))
+        canvas = tk.Canvas(frame, width=215, height=min(260, max(64, 32 * len(self.category_vars))),
+                           background='white', highlightthickness=0)
+        scroll = ttk.Scrollbar(frame, orient='vertical', command=canvas.yview)
+        scroll.pack(side='right', fill='y')
+        canvas.configure(yscrollcommand=scroll.set)
+        canvas.pack(side='left', fill='both', expand=True)
+        rows = tk.Frame(canvas, background='white')
+        window = canvas.create_window(0, 0, anchor='nw', window=rows)
+        canvas.bind('<Configure>', lambda e: canvas.itemconfigure(window, width=e.width))
+        rows.bind('<Configure>', lambda _: canvas.configure(scrollregion=canvas.bbox('all')))
+        popup.bind('<MouseWheel>', lambda e: canvas.yview_scroll(-1 if e.delta > 0 else 1, 'units'))
+        self.category_checks = {}
+        for name, var in self.category_vars.items():
+            check = tk.Checkbutton(rows, text=name, variable=var, command=self._filter, anchor='w',
+                                   background='white', foreground='#19344f', selectcolor='#dbeaff',
+                                   activebackground='#edf4fd', activeforeground='#163961', padx=8)
+            icon = self.markers.photo(self.category_icons[name], 20)
+            if icon is not None:
+                check.configure(image=icon, compound='left')
+            check.pack(fill='x')
+            self.category_checks[name] = check
+        popup.update_idletasks()
+        anchor = self.category_button
+        x = min(anchor.winfo_rootx(), self.winfo_screenwidth() - popup.winfo_reqwidth() - 10)
+        y = min(anchor.winfo_rooty() + anchor.winfo_height(), self.winfo_screenheight() - popup.winfo_reqheight() - 64)
+        popup.geometry(f'+{max(0, x)}+{max(0, y)}')
+        popup.focus_set()
+
+    def refresh_explored(self):
+        """Reload catalog flags (e.g. after navigation), keeping the current filters."""
+        self.explored_ids = {p['id'] for p in self.area['points'] if self.is_explored
+                             and p.get('id') is not None and self.is_explored(self.area, p)}
+        self._filter()
+
+    def _toggle_result(self):
+        selection = self.results.curselection()
+        if not selection or not self.on_explored:
+            return
+        point = self.visible[selection[0]]
+        try:
+            self.on_explored(self.area, point, point['id'] not in self.explored_ids)
+        except (ValueError, OSError) as exc:
+            messagebox.showerror('探索标记保存失败', str(exc), parent=self)
+        self.refresh_explored()
+
+    def _filter(self, *_):
+        selection = self.results.curselection()
+        keep = self.visible[selection[0]] if selection else None
+        query = self.search_text.get().strip().casefold()
+        selected = {category for category, enabled in self.category_vars.items() if enabled.get()}
+        self.category_text.set(f'资源类别 · 已选 {len(selected)} 项' if selected else '选择资源类别（可多选）')
+        self.visible = [p for p in self.area['points'] if p['category'] in selected
+                        and query in p['name'].casefold()
+                        and not (self.hide_explored.get() and p.get('id') in self.explored_ids)] if self.modes.index('current') == 0 else []
+        self.results.delete(0, 'end')
+        if self.visible:
+            self.results.insert('end', *(('✓ ' if p.get('id') in self.explored_ids else '○ ') + p['name']
+                                         + (f" · {p['level_hint']}" if p.get('level_hint') else '')
+                                         for p in self.visible))
+            if keep in self.visible:
+                index = self.visible.index(keep)
+                self.results.selection_set(index)
+                self.results.see(index)
+        self.count.set(f'匹配 {len(self.visible)} 个标点')
+        self._draw()
+
+    def _xy(self, point):
+        left, top, sx, sy = self.transform
+        return left + point['x'] * sx, top + point['y'] * sy
+
+    def _zoom(self, event):
+        if self.source is None or not event.delta:
+            return
+        old = self.zoom
+        self.zoom = max(0.5, min(12, old * (1.25 if event.delta > 0 else 0.8)))
+        ratio = self.zoom / old
+        dx = event.x - self.canvas.winfo_width()/2
+        dy = event.y - self.canvas.winfo_height()/2
+        self.pan_x = dx - (dx-self.pan_x)*ratio
+        self.pan_y = dy - (dy-self.pan_y)*ratio
+        self._draw()
+
+    def _left_start(self, event):
+        self.left_origin = event.x, event.y
+        self.left_dragging = False
+        self._pan_start(event)
+
+    def _left_move(self, event):
+        if self.left_origin is None:
+            return
+        x, y = self.left_origin
+        if (event.x-x)**2 + (event.y-y)**2 >= 25:
+            self.left_dragging = True
+        if self.left_dragging:
+            self._pan(event)
+
+    def _left_release(self, event):
+        if self.left_origin is None:
+            return
+        self._left_move(event)
+        self.left_origin = None
+        if not self.left_dragging:
+            self._pick(event)
+
+    def _pan_start(self, event):
+        self.drag_at = event.x, event.y
+
+    def _pan(self, event):
+        x, y = self.drag_at
+        self.pan_x += event.x-x
+        self.pan_y += event.y-y
+        self.drag_at = event.x, event.y
+        if self.pan_redraw is None:
+            self.pan_redraw = self.after(16, lambda: self._draw(panning=True))
+
+    def _draw(self, *_, panning=False):
+        if self.pan_redraw is not None:
+            self.after_cancel(self.pan_redraw)
+            self.pan_redraw = None
+        c = self.canvas
+        if not panning or self.source is None:
+            c.delete('all')
+        else:
+            c.delete('basemap')
+        if self.source is None:
+            c.create_text(12, 12, anchor='nw', fill='#345568', width=max(160, c.winfo_width()-24), text=self.image_error)
+            self._highlight()
+            return
+        w, h = c.winfo_width(), c.winfo_height()
+        aw, ah = self.area['width'], self.area['height']
+        scale = min(w/aw, h/ah) * self.zoom
+        iw, ih = max(1, round(aw*scale)), max(1, round(ah*scale))
+        self.pan_x = min(iw/2, max(-iw/2, self.pan_x))
+        self.pan_y = min(ih/2, max(-ih/2, self.pan_y))
+        left, top = round((w-iw)/2+self.pan_x), round((h-ih)/2+self.pan_y)
+        if panning:
+            old_left, old_top, _, _ = self.transform
+            c.move('all', left-old_left, top-old_top)
+        else:
+            self.drawn_pins = set()
+        self.transform = left, top, iw/aw, ih/ah
+        # Render the visible rectangle only, even at maximum magnification.
+        x0, y0 = max(0, left), max(0, top)
+        x1, y1 = min(w, left+iw), min(h, top+ih)
+        if x1 > x0 and y1 > y0:
+            sw, sh = self.source.size
+            box = ((x0-left)*sw/iw, (y0-top)*sh/ih, (x1-left)*sw/iw, (y1-top)*sh/ih)
+            size = (x1-x0, y1-y0)
+            if self.photo is None or self.photo_key != (box, size):
+                tile = self.source.resize(size, Image.Resampling.BILINEAR, box=box)
+                self.photo = ImageTk.PhotoImage(tile, master=self)
+                self.photo_key = box, size
+            c.create_image(x0, y0, anchor='nw', image=self.photo, tags='basemap')
+        coords = [self._xy(p) for p in self.chosen]
+        if panning:
+            c.tag_lower('basemap')
+        if len(coords) > 1 and not panning:
+            c.create_line(*coords, fill='#f2c45d', width=3, tags='route_line')
+        # Cull before touching Tk or decoding icons. Route pins are painted last.
+        chosen_ids = {p.get('id') for p in self.chosen}
+        in_view = set()
+
+        def paint(p, x, y, tag, number=None):
+            if -28 <= x <= w+28 and -28 <= y <= h+28:
+                in_view.add(tag)
+                if tag not in self.drawn_pins:
+                    layer = 'route_pin' if number is not None else 'resource_pin'
+                    self.markers.draw(x, y, p, number=number, explored=p.get('id') in self.explored_ids,
+                                      tags=(tag, layer))
+
+        for i, p in enumerate(self.visible):
+            if p.get('id') not in chosen_ids:
+                paint(p, *self._xy(p), f'resource_{i}')
+        for i, (p, (x, y)) in enumerate(zip(self.chosen, coords), 1):
+            paint(p, x, y, f'chosen_{i}', i)
+        for tag in self.drawn_pins - in_view:
+            c.delete(tag)
+        if panning and in_view - self.drawn_pins:
+            c.tag_raise('route_pin')
+        self.drawn_pins = in_view
+        self._highlight()
+
+    def _highlight(self, *_):
+        self.canvas.delete('highlight_pin')
+        selection = self.results.curselection()
+        point = self.visible[selection[0]] if selection else None
+        editable = point is not None and point.get('id') is not None and self.is_explored and self.on_explored
+        self.explored_button.state(['!disabled' if editable else 'disabled'])
+        self.explored_button.configure(text='取消已探索' if point and point.get('id') in self.explored_ids else '标记已探索')
+        if selection and self.source is not None:
+            x, y = self._xy(self.visible[selection[0]])
+            self.canvas.create_oval(x-12, y-12, x+12, y+12, outline='white', width=2, tags='highlight_pin')
+
+    def _pick(self, event):
+        if self.pan_redraw is not None:
+            self._draw()
+        if self.source is None:
+            return
+        if self.modes.index('current') == 1:
+            left, top, sx, sy = self.transform
+            x, y = (event.x-left)/sx, (event.y-top)/sy
+            if 0 <= x < self.area['width'] and 0 <= y < self.area['height']:
+                self._append(dict(id=uuid4().hex, type='waypoint', category='自由点',
+                                  name=f'自由点 {len(self.chosen)+1}', x=x, y=y))
+            return
+        best, distance = None, 14**2
+        for p in self.visible:
+            x, y = self._xy(p)
+            squared = (x-event.x)**2 + (y-event.y)**2
+            if squared <= distance:
+                best, distance = p, squared
+        if best is not None:
+            self._append(best)
+
+    def _add_result(self, *_):
+        if self.results.curselection():
+            self._append(self.visible[self.results.curselection()[0]])
+
+    def _append(self, point):
+        self.chosen.append(point)
+        self._refresh_route()
+        self.route.see('end')
+
+    def _remove_selected(self):
+        if self.route.curselection():
+            self._remove(self.route.curselection()[0])
+
+    def _remove(self, index):
+        if self.chosen:
+            self.chosen.pop(index)
+            self._refresh_route()
+
+    def _refresh_route(self):
+        self.route.delete(0, 'end')
+        for i, p in enumerate(self.chosen, 1):
+            self.route.insert('end', f"{i:02}   {p['name']}")
+        self.route_count.set(f'访问顺序 · {len(self.chosen)} 点')
+        self._enable_create()
+        self._draw()
+
+    def _enable_create(self, *_):
+        ready = self.chosen and self.route_name.get().strip()
+        self.create_button.state(['!disabled' if ready else 'disabled'])
+        self.navigate_button.state(['!disabled' if self.chosen and self.on_navigate else 'disabled'])
+
+        self.mark_route_button.state(['!disabled' if self.chosen and self.on_mark_route else 'disabled'])
+
+    def _mark_route(self):
+        msg = self.on_mark_route(self.area, self.route_name.get().strip() or '当前路线', self.chosen, self)
+        if msg:
+            self.route_count.set(f'访问顺序 · {len(self.chosen)} 点　{msg}')
+
+    def _navigate(self):
+        try:
+            self.on_navigate(self.area, self.route_name.get().strip() or '临时路线', list(self.chosen))
+        except (ValueError, OSError) as exc:
+            messagebox.showerror('无法开始导航', str(exc), parent=self)
+
+    def _create(self):
+        try:
+            self.on_create(self.area, self.route_name.get().strip(), list(self.chosen))
+        except (ValueError, OSError) as exc:
+            messagebox.showerror('路线创建失败', str(exc), parent=self)

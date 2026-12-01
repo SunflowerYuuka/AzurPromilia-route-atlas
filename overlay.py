@@ -1,0 +1,659 @@
+"""Read-only game minimap navigation. All Tk calls stay on the main thread."""
+import ctypes
+from ctypes import wintypes as wt
+import math
+import os
+import queue
+import threading
+import time
+import tkinter as tk
+from tkinter import ttk
+
+import numpy as np
+from PIL import Image, ImageOps, ImageTk
+
+
+DEFAULT_KEYS = dict(done='F6', skip='F7', undo='F8', interact='F9', view='F10', hide='F11', close='F12')
+EXIT_KEYS = ('F12', 'Ctrl+Shift+Q')
+MODS = {'ALT': 1, 'CTRL': 2, 'SHIFT': 4, 'WIN': 8}
+WINDOWS = os.name == 'nt'
+
+
+def parse_key(text):
+    parts = str(text).strip().upper().split('+')
+    mods = 0
+    for part in parts[:-1]:
+        if part not in MODS or mods & MODS[part]:
+            raise ValueError(f'无效组合键 {text}')
+        mods |= MODS[part]
+    key = parts[-1]
+    if key.startswith('F') and key[1:].isdigit() and 1 <= int(key[1:]) <= 24:
+        return mods, 111 + int(key[1:])
+    if len(key) == 1 and key in 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789':
+        return mods, ord(key)
+    raise ValueError(f'无效按键 {text}')
+
+
+if WINDOWS:
+    USER = ctypes.WinDLL('user32', use_last_error=True)
+    def native(name, result, *args):
+        fn = getattr(USER, name)
+        fn.argtypes, fn.restype = list(args), result
+        return fn
+
+    hwnd_t, uint, ptr = wt.HWND, wt.UINT, ctypes.POINTER
+    foreground = native('GetForegroundWindow', hwnd_t)
+    title_of = native('GetWindowTextW', ctypes.c_int, hwnd_t, wt.LPWSTR, ctypes.c_int)
+    client_rect = native('GetClientRect', wt.BOOL, hwnd_t, ptr(wt.RECT))
+    screen_point = native('ClientToScreen', wt.BOOL, hwnd_t, ptr(wt.POINT))
+    ancestor = native('GetAncestor', hwnd_t, hwnd_t, uint)
+    get_style = native('GetWindowLongW', wt.LONG, hwnd_t, ctypes.c_int)
+    set_style = native('SetWindowLongW', wt.LONG, hwnd_t, ctypes.c_int, wt.LONG)
+    place = native('SetWindowPos', wt.BOOL, hwnd_t, hwnd_t, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, uint)
+    register = native('RegisterHotKey', wt.BOOL, hwnd_t, ctypes.c_int, uint, uint)
+    unregister = native('UnregisterHotKey', wt.BOOL, hwnd_t, ctypes.c_int)
+    async_key_state = native('GetAsyncKeyState', wt.SHORT, ctypes.c_int)
+    peek = native('PeekMessageW', wt.BOOL, ptr(wt.MSG), hwnd_t, uint, uint, uint)
+    window_at = native('WindowFromPoint', hwnd_t, wt.POINT)
+    get_dc = native('GetDC', wt.HDC, hwnd_t)
+    release_dc = native('ReleaseDC', ctypes.c_int, hwnd_t, wt.HDC)
+    GDI = ctypes.WinDLL('gdi32', use_last_error=True)
+    def gdi(name, result, *args):
+        fn = getattr(GDI, name)
+        fn.argtypes, fn.restype = list(args), result
+        return fn
+
+    class BitmapInfo(ctypes.Structure):
+        _fields_ = [('size', wt.DWORD), ('width', wt.LONG), ('height', wt.LONG),
+                    ('planes', wt.WORD), ('bits', wt.WORD), ('compression', wt.DWORD),
+                    ('length', wt.DWORD), ('xppm', wt.LONG), ('yppm', wt.LONG),
+                    ('used', wt.DWORD), ('important', wt.DWORD)]
+
+    make_dc = gdi('CreateCompatibleDC', wt.HDC, wt.HDC)
+    free_dc = gdi('DeleteDC', wt.BOOL, wt.HDC)
+    make_dib = gdi('CreateDIBSection', wt.HANDLE, wt.HDC, ptr(BitmapInfo), uint,
+                   ptr(ctypes.c_void_p), wt.HANDLE, wt.DWORD)
+    select_object = gdi('SelectObject', wt.HANDLE, wt.HDC, wt.HANDLE)
+    free_object = gdi('DeleteObject', wt.BOOL, wt.HANDLE)
+    blit = gdi('BitBlt', wt.BOOL, wt.HDC, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+               ctypes.c_int, wt.HDC, ctypes.c_int, ctypes.c_int, wt.DWORD)
+    flush_gdi = gdi('GdiFlush', wt.BOOL)
+
+
+def _grab_roi(x, y, w, h):
+    screen = get_dc(None)
+    mem = bitmap = original = None
+    try:
+        if not screen:
+            raise OSError('无法访问屏幕')
+        mem = make_dc(screen)
+        info = BitmapInfo(ctypes.sizeof(BitmapInfo), w, -h, 1, 32)
+        bits = ctypes.c_void_p()
+        bitmap = make_dib(screen, ctypes.byref(info), 0, ctypes.byref(bits), None, 0)
+        if not mem or not bitmap or not bits.value:
+            raise OSError('无法创建小地图缓冲区')
+        original = select_object(mem, bitmap)
+        if not original or not blit(mem, 0, 0, w, h, screen, x, y, 0x40CC0020):
+            raise OSError('无法读取小地图画面')
+        flush_gdi()
+        data = (ctypes.c_ubyte * (w*h*4)).from_address(bits.value)
+        return np.ctypeslib.as_array(data).reshape(h, w, 4)[:, :, 2::-1].copy()
+    finally:
+        if original:
+            select_object(mem, original)
+        if bitmap:
+            free_object(bitmap)
+        if mem:
+            free_dc(mem)
+        if screen:
+            release_dc(None, screen)
+
+
+def _keys_worker(keys, stop, actions):
+    bindings, polled, previous, seen = {}, {}, {}, {}
+    exits = {parse_key(key) for key in EXIT_KEYS}
+    configured = [(a, k) for a, k in keys.items() if a in DEFAULT_KEYS]
+    configured.extend(('close', key) for key in EXIT_KEYS)
+    try:
+        for number, (action, key) in enumerate(configured, 1):
+            try:
+                mods, vk = chord = parse_key(key)
+                if action != 'close' and chord in exits:
+                    raise ValueError(f'{key} 已保留用于停止导航')
+                if chord in seen:
+                    if seen[chord] != action:
+                        raise ValueError(f'{key} 与其他导航快捷键重复')
+                    continue
+                seen[chord] = action
+                # Windows reserves F12 for debuggers even without a debugger attached.
+                if vk != 0x7B:
+                    if register(None, number, mods | 0x4000, vk):  # MOD_NOREPEAT
+                        bindings[number] = action
+                        continue
+                    error = ctypes.get_last_error()
+                    if not 0x70 <= vk <= 0x87:
+                        raise ValueError(f'{key} 注册失败（Win32 {error}），请更换快捷键')
+                    actions.put(('error', f'{key} 注册失败（Win32 {error}），已切换为按下检测'))
+                polled.setdefault(vk, {})[mods] = action
+                previous[vk] = bool(async_key_state(vk) & 0x8000)
+            except ValueError as exc:
+                actions.put(('error', str(exc)))
+        msg = wt.MSG()
+        while not stop.wait(.012):
+            while peek(ctypes.byref(msg), None, 0x312, 0x312, 1):
+                if msg.wParam in bindings:
+                    actions.put(('action', bindings[msg.wParam]))
+            for vk, chords in polled.items():
+                pressed = bool(async_key_state(vk) & 0x8000)
+                if pressed and not previous[vk]:
+                    mods = sum(mask for mask, keys_ in ((1,(0x12,)), (2,(0x11,)), (4,(0x10,)), (8,(0x5B,0x5C)))
+                               if any(async_key_state(k) & 0x8000 for k in keys_))
+                    if mods in chords:
+                        actions.put(('action', chords[mods]))
+                previous[vk] = pressed
+    finally:
+        for number in bindings:
+            unregister(None, number)
+
+
+def _intersection(a, b):
+    return max(a[0], b[0]) < min(a[2], b[2]) and max(a[1], b[1]) < min(a[3], b[3])
+
+
+class LiveSource:
+    def __init__(self, roi, title):
+        self.roi = roi
+        self.title = [str(title)] if title else ['蓝色星原', 'Azur Promilia', 'AzurPromilia']
+        self.handle = self.size = None
+        if not WINDOWS:
+            raise ValueError('实机捕获需要 Windows')
+        # Capture thread only. Screen coordinates match Pillow physical pixels on HiDPI.
+        if hasattr(USER, 'SetThreadDpiAwarenessContext'):
+            native('SetThreadDpiAwarenessContext', hwnd_t, hwnd_t)(-4)
+
+    def read(self, excluded):
+        handle = foreground()
+        title = ctypes.create_unicode_buffer(512)
+        title_of(handle, title, len(title))
+        if not handle or not any(t.casefold() in title.value.casefold() for t in self.title):
+            raise ValueError('已暂停 · 请切回游戏')
+        rect, origin = wt.RECT(), wt.POINT()
+        if not client_rect(handle, ctypes.byref(rect)) or not screen_point(handle, ctypes.byref(origin)):
+            raise ValueError('已暂停 · 获取客户区失败')
+        size = rect.right, rect.bottom
+        x, y, w, h = self.roi
+        if x+w > size[0] or y+h > size[1]:
+            raise ValueError('已暂停 · 小地图取景超出客户区')
+        if self.handle is None:
+            self.handle, self.size = handle, size
+        if (self.handle, self.size) != (handle, size):
+            raise ValueError('已暂停 · 游戏窗口或尺寸已变，请重新校准后启动')
+        left, top = origin.x+x, origin.y+y
+        box = left, top, left+w, top+h
+        if any(_intersection(box, region) for region in excluded):
+            raise ValueError('已暂停 · 悬浮窗遮挡小地图，请调整窗口位置')
+        for dx, dy in [(0, 0), (w-1, 0), (0, h-1), (w-1, h-1), (w//2, h//2)]:
+            if ancestor(window_at(wt.POINT(left+dx, top+dy)), 2) != handle:
+                raise ValueError('已暂停 · 小地图被遮挡')
+        rgb = _grab_roi(left, top, w, h)
+        if foreground() != handle:
+            raise ValueError('已暂停 · 请切回游戏')
+        return np.asarray(rgb), time.monotonic()
+
+    def close(self):
+        pass
+
+
+class ReplaySource:
+    def __init__(self, path, roi):
+        import cv2
+        self.cv = cv2
+        self.video = cv2.VideoCapture(os.fspath(path))
+        if not self.video.isOpened():
+            self.video.release()
+            raise ValueError('无法打开录像，请检查路径和编码')
+        self.fps = self.video.get(cv2.CAP_PROP_FPS)
+        if not math.isfinite(self.fps) or self.fps <= 0:
+            self.fps = 30
+        self.index, self.started, self.roi = -1, None, roi
+
+    def read(self, excluded):
+        now = time.monotonic()
+        if self.started is None:
+            self.started = now
+        index = max(self.index + 1, int((now-self.started)*self.fps))
+        if index-self.index > self.fps*2:
+            self.video.set(self.cv.CAP_PROP_POS_FRAMES, index)
+        else:
+            for _ in range(self.index+1, index):
+                if not self.video.grab():
+                    raise EOFError
+        ok, frame = self.video.read()
+        if not ok:
+            raise EOFError
+        self.index = index
+        x,y,w,h = self.roi
+        if x+w > frame.shape[1] or y+h > frame.shape[0]:
+            raise ValueError('小地图取景超出录像画面，请重新设置')
+        return self.cv.cvtColor(frame[y:y+h, x:x+w], self.cv.COLOR_BGR2RGB), index/self.fps
+
+    def close(self):
+        self.video.release()
+
+
+def _tracking_worker(settings, shared, stop, results, map_size):
+    source = None
+    sample_start = None
+    def publish(pos, status, votes):
+        try:
+            results.get_nowait()
+        except queue.Empty:
+            pass
+        results.put_nowait((pos, status, votes, sample_start))
+    try:
+        from vision import Tracker, ROI
+        roi = tuple(map(int, settings.get('roi') or ROI))
+        if len(roi) != 4 or min(roi[:2]) < 0 or min(roi[2:]) <= 0:
+            raise ValueError('无效的小地图取景范围')
+        video = settings.get('video')
+        source = ReplaySource(video, roi) if video else LiveSource(roi, settings.get('game_title'))
+        area = settings.get('susu_area')
+        if area:
+            from susu_tracker import tracker_for
+            tracker = tracker_for(area)
+        else:
+            tracker = Tracker()
+        lost = None
+        while not stop.is_set():
+            start = time.monotonic()
+            try:
+                rgb, seconds = source.read(shared['excluded'])
+                sample_start = start
+                pos, trusted, votes = tracker.update(rgb, seconds)
+                valid = trusted and pos is not None and 0 <= pos[0] < map_size[0] and 0 <= pos[1] < map_size[1]
+                if valid:
+                    # Tracker verifies two consistent samples before restoring confidence.
+                    lost = None
+                    publish((float(pos[0]), float(pos[1])), '已定位', votes)
+                else:
+                    lost = start if lost is None else lost
+                    publish(None, '定位中 · 请重新校准' if start-lost >= 3 else '定位中', votes)
+            except EOFError:
+                publish(None, '回放结束', 0)
+                break
+            except (OSError, ValueError) as exc:
+                # A short Alt-Tab can fit within the tracker's timestamp gap limit.
+                # An invalid sample explicitly drops its lock, retaining the last position.
+                tracker.update(np.empty((0, 0, 3), dtype=np.uint8), start)
+                lost = None
+                publish(None, str(exc), 0)
+            stop.wait(max(.005, .16 - (time.monotonic()-start)))
+    except Exception as exc:
+        publish(None, f'导航已暂停 · {exc}', 0)
+    finally:
+        if source is not None:
+            source.close()
+
+
+HUD_BAR = '#122641'
+HUD_ICE = '#91e4ff'
+HUD_GOLD = '#ffcf77'
+HUD_FONT = ('Microsoft YaHei UI', -13)
+HUD_TITLE = ('Microsoft YaHei UI', -15, 'bold')
+
+
+def _hud_text(canvas, x, y, text, width, *, backing=None, **style):
+    """Fit a single line to its lane using the rendered font's pixel bounds."""
+    text = ' '.join(str(text).splitlines())
+    item = canvas.create_text(x, y, text=text, **{'font': HUD_FONT, 'anchor': 'w', **style})
+    bounds = canvas.bbox(item)
+    if isinstance(bounds, tuple) and bounds[2] - bounds[0] > width:
+        low, high = 0, len(text)
+        while low < high:
+            mid = (low + high + 1) // 2
+            canvas.itemconfigure(item, text=text[:mid] + '…')
+            bounds = canvas.bbox(item)
+            if bounds[2] - bounds[0] <= width:
+                low = mid
+            else:
+                high = mid - 1
+        canvas.itemconfigure(item, text=text[:low] + '…')
+        bounds = canvas.bbox(item)
+        if bounds[2] - bounds[0] > width:
+            canvas.itemconfigure(item, text='')
+            return
+    if backing and isinstance(bounds, tuple):
+        x1, y1, x2, y2 = bounds
+        plate = canvas.create_rectangle(x1-3, y1-1, x2+3, y2+1, fill=backing, outline='')
+        canvas.tag_lower(plate, item)
+
+
+class Navigator:
+    """Owns two aligned top-level windows, a viewer and two stoppable workers."""
+    def __init__(self, root, route, map_image, image_path, on_progress, on_close, settings):
+        self.root, self.route, self.map = root, route, map_image
+        self.image_path, self.on_progress, self.on_close = image_path, on_progress, on_close
+        self.settings = settings
+        self.keys = {**DEFAULT_KEYS, **settings.get('keys', {})}
+        self.actions, self.results = queue.Queue(), queue.Queue(maxsize=1)
+        self.stop = threading.Event()
+        self.closed = self.interactive = self.hidden = False
+        self.status, self.warning, self.position, self.votes = '定位中', '', None, 0
+        self.feedback, self.feedback_until = '', 0
+        self.viewer = self.after_id = self.cached_map = None
+        self.drag = None
+        self.metrics = {'frames': 0, 'hz': 0., 'p95_ms': 0.}
+        self.timings = []
+        self.root_state = root.state()
+        geometry = settings.get('geometry') or '360x300+350+70'
+        self.geometry = geometry
+        root.withdraw()
+        self.background = self._window(geometry)
+        self.background.attributes('-alpha', min(1, max(.08, float(settings.get('opacity', .66)))))
+        self.base = tk.Canvas(self.background, bg=HUD_BAR, highlightthickness=0)
+        self.base.pack(fill='both', expand=True)
+        self.hud = self._window(geometry)
+        keycolor = '#fa01fa'
+        if WINDOWS:
+            self.hud.attributes('-transparentcolor', keycolor)
+        self.canvas = tk.Canvas(self.hud, bg=keycolor if WINDOWS else HUD_BAR, highlightthickness=0)
+        self.canvas.pack(fill='both', expand=True)
+        self.canvas.bind('<ButtonPress-1>', self._press)
+        self.canvas.bind('<B1-Motion>', self._drag)
+        self.canvas.bind('<ButtonRelease-1>', lambda _: setattr(self, 'drag', None))
+        self.hud.bind('<Escape>', lambda _: self.close())
+        self.stop_window = self._window('155x42-12+12')
+        self.stop_button = tk.Button(self.stop_window, text='■   停止导航   F12', command=self.close,
+                                     bg='#65343d', fg='#fff2ec', activebackground='#84424b',
+                                     activeforeground='white', relief='flat', bd=0, font=HUD_TITLE,
+                                     highlightthickness=0, cursor='hand2', takefocus=False)
+        self.stop_button.pack(fill='both', expand=True)
+        self.stop_window.deiconify()
+        self.stop_window.update_idletasks()
+        self.shared = {'excluded': ()}
+        self._show()
+        self._bounds()
+        self.threads = [threading.Thread(target=_tracking_worker, args=(dict(settings), self.shared, self.stop, self.results, map_image.size), daemon=True)]
+        if WINDOWS:
+            self.threads.append(threading.Thread(target=_keys_worker, args=(self.keys, self.stop, self.actions), daemon=True))
+        else:
+            self.interactive = True
+            for action, key in self.keys.items():
+                seq = key.replace('Ctrl+', 'Control-').replace('+', '-')
+                self.hud.bind(f'<{seq}>', lambda _, a=action: self._act(a))
+        for thread in self.threads:
+            thread.start()
+        self._draw()
+        self._tick()
+
+    def _window(self, geometry):
+        win = tk.Toplevel(self.root, takefocus=False)
+        win.withdraw()
+        win.overrideredirect(True)
+        win.geometry(geometry)
+        win.attributes('-topmost', True)
+        win.protocol('WM_DELETE_WINDOW', self.close)
+        return win
+
+    def _style(self, win, passthrough):
+        if WINDOWS:
+            handle = ancestor(win.winfo_id(), 2)
+            style = get_style(handle, -20) | 0x08000000 | 0x80 | 0x80000  # NOACTIVATE | TOOLWINDOW | LAYERED
+            set_style(handle, -20, style | 0x20 if passthrough else style & ~0x20)
+            place(handle, -1, 0, 0, 0, 0, 0x33)  # frame changed, no activate / move / size
+
+    def _show(self):
+        for win, passthrough in ((self.background, True), (self.hud, not self.interactive)):
+            win.update_idletasks()
+            self._style(win, passthrough)
+            win.deiconify()
+            win.update_idletasks()
+            self._style(win, passthrough)
+
+        self._raise_stop()
+
+    def _raise_stop(self):
+        self.stop_window.lift()
+        self._style(self.stop_window, False)
+
+    def _bounds(self):
+        boxes = []
+        for win in (self.background, self.hud, self.viewer, self.stop_window):
+            if win is not None and win.winfo_viewable():
+                x, y = win.winfo_rootx(), win.winfo_rooty()
+                boxes.append((x, y, x+win.winfo_width(), y+win.winfo_height()))
+        self.shared['excluded'] = tuple(boxes)
+
+    def _press(self, event):
+        if not self.interactive:
+            return
+        # The 'current' tag can disappear when a tracking tick redraws the HUD
+        # under a stationary pointer. Hit-test the button-press coordinates.
+        x, y = self.canvas.canvasx(event.x), self.canvas.canvasy(event.y)
+        items = self.canvas.find_overlapping(x, y, x, y)
+        tags = self.canvas.gettags(items[-1]) if items else ()
+        action = next((t[4:] for t in tags if t.startswith('act:')), None)
+        if action:
+            self._act(action)
+        elif event.y < 54:
+            self.drag = event.x_root-self.hud.winfo_x(), event.y_root-self.hud.winfo_y()
+
+    def _drag(self, event):
+        if self.drag and self.interactive:
+            x, y = event.x_root-self.drag[0], event.y_root-self.drag[1]
+            # Tk's '+-N' syntax specifies an absolute negative desktop coordinate.
+            geo = f'{self.hud.winfo_width()}x{self.hud.winfo_height()}+{x}+{y}'
+            for win in (self.background, self.hud):
+                win.geometry(geo)
+            self.settings['geometry'] = self.geometry = geo
+
+    def _tick(self):
+        if self.closed:
+            return
+        dirty = False
+        sample_start = None
+        self._bounds()
+        try:
+            pos, self.status, self.votes, sample_start = self.results.get_nowait()
+            if pos is not None:
+                self.position = pos
+            dirty = True
+        except queue.Empty:
+            pass
+        while not self.actions.empty():
+            kind, value = self.actions.get_nowait()
+            if kind == 'error':
+                self.warning = value
+                dirty = True
+            else:
+                self._act(value)
+                if self.closed:
+                    return
+        if dirty and not self.hidden:
+            self._draw()
+            if sample_start is not None and self.status.startswith(('定位中', '已定位')):
+                self.hud.update_idletasks()
+                now = time.monotonic()
+                self.timings.append((now, (now-sample_start)*1000))
+                self.metrics['frames'] = len(self.timings)
+                if len(self.timings) > 1 and len(self.timings) % 12 == 0:
+                    self.metrics.update(hz=(len(self.timings)-1)/(now-self.timings[0][0]),
+                                        p95_ms=float(np.percentile([v for _, v in self.timings], 95)))
+        self.after_id = self.root.after(40, self._tick)
+
+    def _target(self):
+        i = len(self.route.get('progress', []))
+        points = self.route['points']
+        return i, points[i] if i < len(points) else None
+
+    def _act(self, action):
+        if self.closed:
+            return
+        if action == 'close':
+            self.close()
+            return
+        if action == 'view':
+            self._view()
+        elif action == 'hide':
+            if self.viewer:
+                self._close_view()
+            self.hidden = not self.hidden
+            if self.hidden:
+                self.background.withdraw()
+                self.hud.withdraw()
+            else:
+                self._show()
+        elif action == 'interact' and not self.viewer:
+            self.interactive = not self.interactive
+            self._style(self.hud, not self.interactive)
+        elif action in ('done', 'skip', 'undo') and not self.viewer:
+            i, target = self._target()
+            if (action == 'undo' and i) or (action != 'undo' and target):
+                self.feedback = self.on_progress(action) or ''
+                self.feedback_until = time.monotonic() + 3
+        self._draw()
+
+    def _draw(self):
+        if self.hidden or self.closed:
+            return
+        c = self.canvas
+        w, h = max(1,c.winfo_width()), max(1,c.winfo_height())
+        i, target = self._target()
+        center = self.position or ((target['x'], target['y']) if target else (self.map.width/2, self.map.height/2))
+        cx, cy = w/2, h/2
+        left, top = round(center[0]-cx), round(center[1]-cy)
+        cache = left, top, w, h
+        if self.cached_map != cache:
+            self.photo = ImageTk.PhotoImage(self.map.crop((left, top, left+w, top+h)), master=self.base)
+            self.base.delete('all')
+            self.base.create_image(0, 0, anchor='nw', image=self.photo)
+            self.cached_map = cache
+        c.delete('all')
+        if not WINDOWS:
+            c.create_image(0, 0, anchor='nw', image=self.photo)
+        # Canvas clips the polyline, including segments crossing the crop with both ends outside.
+        points = self.route['points']
+        if len(points) >= 2:
+            path = [coord for point in points for coord in (point['x']-left, point['y']-top)]
+            c.create_line(*path, fill='#533e30', width=4)
+            c.create_line(*path, fill=HUD_GOLD, width=2)
+        trusted = self.status == '已定位'
+        if target:
+            tx, ty = target['x']-left, target['y']-top
+            if self.position:
+                c.create_line(cx, cy, tx, ty, fill='#fff1c2', width=2, dash=(6,4))
+            symbol = self.settings.get('route_symbols', {}).get(target.get('id'))
+            if symbol and 0 <= tx <= w and 0 <= ty <= h:
+                from marker_style import MarkerRenderer
+                if not hasattr(self, 'symbol_renderer'):
+                    self.symbol_renderer = MarkerRenderer(c)
+                self.symbol_renderer.draw(tx, ty, symbol)
+            else:
+                c.create_polygon(tx, ty-10, tx+10, ty, tx, ty+10, tx-10, ty, fill='#593f29', outline=HUD_GOLD)
+                c.create_oval(tx-4, ty-4, tx+4, ty+4, fill=HUD_GOLD, outline='')
+            if 0 <= tx <= w and 0 <= ty <= h:
+                _hud_text(c, tx+15, ty, target['name'], w-tx-21, fill='#fff2c7', backing='#342e23')
+        if self.position:
+            c.create_oval(cx-6, cy-6, cx+6, cy+6, fill=HUD_ICE if trusted else '#a8b1c4', outline='#16324c', width=2)
+        status_color = HUD_ICE if trusted else HUD_GOLD if self.status.startswith('定位中') else '#ffb4a7'
+        c.create_rectangle(0, 0, w, 44, fill=HUD_BAR, outline='')
+        c.create_rectangle(0, 0, 3, 44, fill=status_color, outline='')
+        mode = '回放' if self.settings.get('video') else '实机'
+        stats = f'  {self.metrics["hz"]:.1f} Hz · P95 {self.metrics["p95_ms"]:.0f} ms' if trusted and self.metrics['hz'] else ''
+        close_width = min(52, w) if self.interactive else 0
+        votes = f'  {self.votes} 票' if self.votes else ''
+        _hud_text(c, 12, 11, f'{self.status} · {mode}{votes}{stats}', w-20-close_width, fill=status_color)
+        if target:
+            hint = (symbol or {}).get('level_hint', '')
+            title = ' '.join(part for part in (hint, target['name']) if part)
+            label = f'{i+1}/{len(points)}   {title}'
+        else:
+            label = '路线已完成'
+        _hud_text(c, 12, 32, label, w-20, fill='#fff0cd', font=HUD_TITLE)
+        if self.interactive:
+            c.create_rectangle(w-close_width, 2, w-2, 24, fill='#243e60', outline='', tags=('act:close',))
+            _hud_text(c, w-8, 13, '退出 ×', close_width-10, anchor='e', fill='#f1f8ff', tags=('act:close',))
+        arrived = target and target.get('images') and trusted and self.position and math.dist(self.position,(target['x'],target['y'])) <= self.settings.get('arrival_radius', 18)
+        if arrived:
+            view_tag = ('act:view',)
+            c.create_rectangle(0, h-54, w, h-24, fill='#463b2b', outline='', tags=view_tag)
+            c.create_rectangle(0, h-54, 3, h-24, fill=HUD_GOLD, outline='', tags=view_tag)
+            _hud_text(c, 12, h-39, f'已到达 · 查看参考图（{len(target["images"])}）',
+                      w-96, fill='#ffe1a4', font=HUD_TITLE, tags=view_tag)
+            _hud_text(c, w-10, h-39, self.keys['view'], 72, anchor='e', fill='#fff2d6', tags=view_tag)
+        c.create_rectangle(0, h-24, w, h, fill=HUD_BAR, outline='')
+        feedback = self.feedback if time.monotonic() < self.feedback_until else ''
+        footer = feedback or self.warning or f'{self.keys["done"]} 完成/标已探索  {self.keys["interact"]} {"恢复穿透" if self.interactive else "交互"}  {self.keys["view"]} 看图  {self.keys["hide"]} 隐藏'
+        _hud_text(c, 12, h-14, footer, w-20, fill=HUD_GOLD if self.warning else '#d6e9f8', tags=('act:interact',))
+
+    def _view(self):
+        if self.viewer:
+            self.viewer.lift()
+            self._raise_stop()
+            return
+        _, target = self._target()
+        if not target or not target.get('images'):
+            self.stop_button.configure(text='无参考图 · 停止导航')
+            return
+        self.stop_button.configure(text='■   停止导航   F12')
+        win = self.viewer = tk.Toplevel(self.root)
+        win.title(target['name'] + ' · 参考图')
+        win.attributes('-topmost', True)
+        win.protocol('WM_DELETE_WINDOW', self._close_view)
+        self.view_index = 0
+        image = ttk.Label(win, anchor='center')
+        image.pack(fill='both', expand=True, padx=12, pady=12)
+        ttk.Label(win, text=target.get('note', ''), wraplength=540).pack(padx=12)
+        controls = ttk.Frame(win)
+        controls.pack(padx=12, pady=10)
+        counter = ttk.Label(controls)
+        def show(step):
+            files = target['images']
+            self.view_index = (self.view_index+step) % len(files)
+            try:
+                with Image.open(self.image_path(files[self.view_index])) as source:
+                    thumb = ImageOps.exif_transpose(source)
+                    thumb.thumbnail((min(800, win.winfo_screenwidth()*3//4), min(560, win.winfo_screenheight()*2//3)), Image.Resampling.LANCZOS)
+                    self.view_photo = ImageTk.PhotoImage(thumb, master=win)
+                image.configure(image=self.view_photo, text='')
+            except (OSError, ValueError) as exc:
+                image.configure(image='', text=f'参考图无法打开：{exc}')
+            counter.configure(text=f'{self.view_index+1} / {len(files)}')
+        ttk.Button(controls, text='上一张', command=lambda: show(-1)).pack(side='left')
+        counter.pack(side='left', padx=12)
+        ttk.Button(controls, text='下一张', command=lambda: show(1)).pack(side='left')
+        ttk.Button(controls, text='关闭', command=self._close_view).pack(side='left', padx=(12,0))
+        win.bind('<Left>', lambda _: show(-1))
+        win.bind('<Right>', lambda _: show(1))
+        win.bind('<Escape>', lambda _: self._close_view())
+        show(0)
+        win.focus_set()
+        win.update_idletasks()
+        self._raise_stop()
+
+    def _close_view(self):
+        if self.viewer:
+            self.viewer.destroy()
+            self.viewer = self.view_photo = None
+            self.interactive = not WINDOWS
+        if not self.closed and not self.hidden:
+            self._style(self.hud, not self.interactive)
+
+    def close(self):
+        if self.closed:
+            return
+        self.closed = True
+        self.stop.set()
+        if self.after_id:
+            self.root.after_cancel(self.after_id)
+        self._close_view()
+        self.stop_window.destroy()
+        self.hud.destroy()
+        self.background.destroy()
+        for thread in self.threads:
+            thread.join(timeout=.6)
+        if self.root_state != 'withdrawn':
+            self.root.deiconify()
+            if self.root_state in ('zoomed', 'iconic'):
+                self.root.state(self.root_state)
+        self.on_close()
