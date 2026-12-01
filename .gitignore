@@ -30,3 +30,9 @@ Thumbs.db
 /promo/.tools/
 /promo/.work/
 /AzurPromiliaNavigator/
+/release/
+/dist/
+/build/
+/NOTICES/
+/*.spec
+/promo/production/

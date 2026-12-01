@@ -10,7 +10,9 @@
 
 ## 在 Windows 上启动
 
-安装带 Tk 的 Python 3.11 或更高版本，在项目目录执行以下命令。
+**Windows x64 便携版**　从[发布页面](https://github.com/SunflowerYuuka/AzurPromilia-route-atlas/releases/latest)下载 `AzurPromilia-Route-Atlas-Windows-x64.zip`，解压后双击同名 EXE。首次启动需要几秒钟展开内置运行库。
+
+从源码运行时，安装带 Tk 的 Python 3.11 或更高版本，在项目目录执行以下命令。
 
 ```powershell
 python -m pip install -r requirements.txt
