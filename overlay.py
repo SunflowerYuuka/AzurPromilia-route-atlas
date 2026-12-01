@@ -260,7 +260,12 @@ def _tracking_worker(settings, shared, stop, results, map_size):
         area = settings.get('susu_area')
         if area:
             from susu_tracker import tracker_for
-            tracker = tracker_for(area)
+            weights = os.environ.get('AZUR_LOFTR_WEIGHTS')
+            if weights:
+                tracker = tracker_for(area, loftr_weights=weights,
+                                      device=os.environ.get('AZUR_LOFTR_DEVICE', 'cpu'))
+            else:
+                tracker = tracker_for(area)
         else:
             tracker = Tracker()
         lost = None

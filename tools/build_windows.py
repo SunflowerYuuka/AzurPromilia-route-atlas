@@ -76,9 +76,21 @@ def build(work):
         args.extend(['--add-data', f'{assets / source}:{dest}'])
     subprocess.run(args + [str(ROOT / 'app.py')], cwd=work, check=True)
     exe = work / 'dist' / (NAME + '.exe')
+    trial_name = 'AzurPromilia-LoFTR-Trial'
+    subprocess.run([sys.executable,'-I','-m','PyInstaller','--onefile','--windowed','--noupx',
+                    '--name',trial_name,'--icon',str(icon_path),'--specpath',str(work),'--distpath',str(work/'dist'),
+                    '--workpath',str(work/'build'),str(ROOT/'loftr_launcher.pyw')],cwd=work,check=True)
+    trial = work / 'dist' / (trial_name+'.exe')
     archive = work / (NAME + '.zip')
     with zipfile.ZipFile(archive, 'w', zipfile.ZIP_DEFLATED, compresslevel=6) as bundle:
         bundle.write(exe, exe.name, compress_type=zipfile.ZIP_STORED)
+        bundle.write(trial, trial.name, compress_type=zipfile.ZIP_STORED)
+        runtime = Path('loftr-runtime')
+        for module in ('app','routes','route_symbols','exploration','point_editor','settings_ui','susu_ui','susu_data','overlay','theme','marker_style','susu_tracker','vision','sift_candidates','dense_verify'):
+            bundle.write(ROOT/(module+'.py'),runtime/(module+'.py'))
+        for asset in [assets/'map.png',assets/'map-source.json',*(assets/'susu').rglob('*')]:
+            if asset.is_file(): bundle.write(asset,runtime/asset.relative_to(ROOT))
+        bundle.write(ROOT/'README.md','README.md')
         for path in sorted(notices.rglob('*')):
             if path.is_file():
                 bundle.write(path, path.relative_to(work))

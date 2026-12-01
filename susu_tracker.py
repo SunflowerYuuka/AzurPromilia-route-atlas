@@ -17,6 +17,9 @@ MINIMAP_SCALE = 1.75 * .326512
 class SusuTracker:
     def __init__(self, area):
         self.area = area
+        self.dense_fallback = None
+        self.next_recording_probe = -math.inf
+        self.last_method = 'none'
         self.recording = Tracker() if (area['id'] == '100000' and
                                        area['image'].name == VALLEY_IMAGE) else None
         self.sift = cv2.SIFT_create(contrastThreshold=.008)
@@ -73,6 +76,7 @@ class SusuTracker:
     def update(self, rgb_numpy_minimap, t_seconds):
         frame = np.asarray(rgb_numpy_minimap)
         t = float(t_seconds)
+        self.last_method = 'none'
         if (not math.isfinite(t) or frame.ndim != 3 or frame.shape[2] != 3 or
                 frame.dtype != np.uint8 or min(frame.shape[:2]) < 40 or
                 (self.last_time is not None and t <= self.last_time)):
@@ -83,9 +87,10 @@ class SusuTracker:
         if self.last_time is not None and t-self.last_time > 1:
             self.pending, self.locked = None, False
         self.last_time = t
-        if self.recording is not None:
+        if self.recording is not None and (self.dense_fallback is None or t >= self.next_recording_probe):
             local, ok, votes = self.recording.update(frame, t)
             if ok:
+                self.last_method = 'recording'
                 self.position = tuple((RECORDING_TO_VALLEY @ (*local, 1.)).tolist())
                 self.pending, self.locked = None, True
                 return self.position, True, votes
@@ -94,7 +99,15 @@ class SusuTracker:
             if self.recording.pending is not None:
                 self.pending, self.locked = None, False
                 return self.position, False, votes
+            # Outside the small reference area, three global template searches
+            # cost more than local verification. Probe periodically, not every frame.
+            self.next_recording_probe = t + 4.
         xy, votes = self._terrain(frame)
+        self.last_method = 'sift' if xy is not None else 'none'
+        if xy is None and self.dense_fallback is not None:
+            xy, votes = self.dense_fallback(frame, self.position)
+            if xy is not None:
+                self.last_method = 'loftr'
         if xy is None:
             self.pending, self.locked = None, False
             return self.position, False, votes
@@ -106,6 +119,19 @@ class SusuTracker:
         return xy, True, votes
 
 
-def tracker_for(area):
-    """Construct an independent tracker for a susu_data.areas() record."""
-    return SusuTracker(area)
+def tracker_for(area, *, loftr_weights=None, device='cpu'):
+    """Use the established fast path unless an offline experiment requests LoFTR."""
+    tracker = SusuTracker(area)
+    if loftr_weights is not None:
+        from dense_verify import DenseVerifier
+        from sift_candidates import CandidateIndex
+        verifier = DenseVerifier(loftr_weights, device)
+        index = CandidateIndex(area)
+        terrain = load_gray(area['image'])
+        def fallback(frame, previous):
+            candidates = list(index.propose(frame, limit=3))
+            if previous is not None and not any(math.dist(previous, p) < 8 for p in candidates):
+                candidates.append(previous)
+            return verifier.verify(frame, terrain, candidates, MINIMAP_SCALE)
+        tracker.dense_fallback = fallback
+    return tracker

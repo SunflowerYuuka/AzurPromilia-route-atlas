@@ -37,3 +37,5 @@ Thumbs.db
 /*.spec
 /promo/production/
 /dsh-image-gen/
+/.loftr-python.local
+/*.lnk
