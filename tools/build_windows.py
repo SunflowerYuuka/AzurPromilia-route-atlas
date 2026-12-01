@@ -45,8 +45,20 @@ def collect_notices(folder):
         '探索资料默认保存到 %LOCALAPPDATA%\\AzurPromiliaNavigator。\n'
         '离线地图数据与图标来源 © 素素地图。修改与非商业使用许可见 Susu-Map.md。\n'
         '游戏底图、示例静态地图与图标涉及游戏权利人的独立权利。公开再分发前请核实授权。\n'
+        '本程序、文档、应用图标和教学视频使用生成式 AI 辅助制作。\n'
         '运行库与构建工具版本\nCPython ' + sys.version.split()[0] + '\n' + '\n'.join(PINS) + '\n',
         encoding='utf-8-sig')
+
+
+def create_windows_icon(source, target):
+    from PIL import Image
+    with Image.open(source) as image:
+        icon = image.convert('RGBA')
+    if icon.width != icon.height or icon.width < 128:
+        raise ValueError('App icon source must be square and at least 128 pixels.')
+    if icon.width < 256:
+        icon = icon.resize((256,256), Image.Resampling.LANCZOS)
+    icon.save(target, format='ICO', sizes=[(16,16),(24,24),(32,32),(48,48),(64,64),(128,128),(256,256)])
 
 
 def build(work):
@@ -56,7 +68,11 @@ def build(work):
     args = [sys.executable, '-I', '-m', 'PyInstaller', '--onefile', '--windowed',
             '--noupx', '--name', NAME, '--specpath', str(work), '--distpath', str(work / 'dist'),
             '--workpath', str(work / 'build'), '--add-data', f'{notices}:NOTICES']
+    icon_path = work / 'app.ico'
+    create_windows_icon(ROOT / 'assets/app-icon.png', icon_path)
+    args.extend(['--icon', str(icon_path)])
     for source, dest in [('susu', 'assets/susu'), ('map.png', 'assets'), ('map-source.json', 'assets')]:
+
         args.extend(['--add-data', f'{assets / source}:{dest}'])
     subprocess.run(args + [str(ROOT / 'app.py')], cwd=work, check=True)
     exe = work / 'dist' / (NAME + '.exe')
