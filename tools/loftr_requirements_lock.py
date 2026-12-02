@@ -13,6 +13,10 @@ FIXED = {
 }
 
 
+PROFILE_FILES = {'requirements-loftr-win.txt': 'cuda', 'requirements-loftr-cpu-win.txt': 'cpu'}
+CPU_TORCH = ('torch', '2.13.0+cpu', 'https://download-r2.pytorch.org/whl/cpu/torch-2.13.0%2Bcpu-cp312-cp312-win_amd64.whl')
+
+
 @dataclass(frozen=True)
 class LockedArtifact:
     name: str
@@ -31,7 +35,7 @@ def _unique_fields(pairs):
 
 
 def _mirror_origin(value):
-    if not isinstance(value, str) or any(c.isspace() or ord(c) < 32 or c == '\\\\' for c in value):
+    if not isinstance(value, str) or any(c.isspace() or ord(c) < 32 or c == '\\' for c in value):
         raise ValueError('mirror must be a valid HTTPS simple-index URL')
     parsed = urlsplit(value)
     if (parsed.scheme != 'https' or not parsed.hostname or parsed.username is not None
@@ -44,9 +48,23 @@ def _mirror_origin(value):
 
 
 
-def load_lock(path: Path, mirror_url: str | None = None) -> list[LockedArtifact]:
+def load_lock(path: Path, mirror_url: str | None = None, *, profile: str | None = None) -> list[LockedArtifact]:
     try:
-        doc = json.loads(path.read_text(encoding='utf-8'), object_pairs_hook=_unique_fields)
+        data = path.read_bytes()
+    except OSError as exc:
+        raise ValueError(f'cannot read lock: {exc}') from exc
+    return parse_lock(path, data, mirror_url, profile=profile)
+
+
+def parse_lock(path, data, mirror_url=None, *, profile=None):
+    """Parse the exact bytes hashed for consent, not a second read of the file."""
+    named_profile = PROFILE_FILES.get(path.name)
+    profile = profile if profile is not None else (named_profile or 'cuda')
+    if profile not in ('cpu', 'cuda') or (named_profile and profile != named_profile):
+        raise ValueError('Unexpected or mismatched installation profile')
+    fixed = FIXED if profile == 'cuda' else {**FIXED, 'torch': CPU_TORCH}
+    try:
+        doc = json.loads(data.decode('utf-8'), object_pairs_hook=_unique_fields)
     except (OSError, UnicodeError, json.JSONDecodeError) as exc:
         raise ValueError(f'cannot read lock: {exc}') from exc
     if (not isinstance(doc, dict) or set(doc) != {'format', 'artifacts'}
@@ -69,9 +87,9 @@ def load_lock(path: Path, mirror_url: str | None = None) -> list[LockedArtifact]
         seen.add(name)
         if not re.fullmatch('[0-9a-f]{64}', digest) or type(size) is not int or size <= 0:
             raise ValueError(f'invalid SHA-256 or size for {name}')
-        if name in FIXED:
-            if (source, version, url) != FIXED[name]:
-                raise ValueError(f'{name}: cannot remap immutable source (torch requires official CUDA wheel)')
+        if name in fixed:
+            if (source, version, url) != fixed[name]:
+                raise ValueError(f'{name}: cannot remap immutable source (torch requires official {profile.upper()} wheel)')
         else:
             if source != 'pypi' or not re.fullmatch(r'https://files\.pythonhosted\.org/packages/[a-f0-9]{2}/[a-f0-9]{2}/[a-f0-9]{60}/[A-Za-z0-9_.+-]+\.whl', url):
                 raise ValueError(f'invalid PyPI wheel URL for {name}')

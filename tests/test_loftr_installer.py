@@ -123,7 +123,7 @@ class InstallerValidationTests(unittest.TestCase):
             source = source.replace("& (Join-Path $build 'python.exe') @arguments", '$global:LASTEXITCODE = 0')
             script = base / 'Install-LoFTR.ps1'; script.write_text(source, encoding='utf-8')
             (base / 'requirements-loftr-win.txt').write_bytes((repo / 'requirements-loftr-win.txt').read_bytes())
-            result = subprocess.run(['powershell.exe','-NoProfile','-ExecutionPolicy','Bypass','-File',str(script)], input='\nINSTALL\n', env=dict(os.environ, LOCALAPPDATA=str(profile), TEST_ZIP=str(archive)), text=True, capture_output=True, timeout=20)
+            result = subprocess.run(['powershell.exe','-NoProfile','-ExecutionPolicy','Bypass','-File',str(script),'-Device','cuda','-CheckpointSource','official'], input='\niNsTaLl\n', env=dict(os.environ, LOCALAPPDATA=str(profile), TEST_ZIP=str(archive)), text=True, errors='replace', capture_output=True, timeout=20)
             self.assertEqual(result.returncode, 0, result.stderr)
             pth, = profile.glob('AzurPromiliaNavigator-LoFTR/runtime/builds/build-*/python312._pth')
             self.assertEqual(pth.read_text().splitlines(), ['.', 'Lib', 'DLLs', 'Lib/site-packages'])
@@ -196,7 +196,7 @@ class InstallerValidationTests(unittest.TestCase):
         script = Path(__file__).resolve().parents[1] / 'Install-LoFTR.ps1'
         with tempfile.TemporaryDirectory() as tmp:
             env = dict(os.environ, LOCALAPPDATA=tmp)
-            for args, answer in ((['-DryRun'], ''), ([], '\nNO\n')):
+            for args, answer in ((['-Device', 'cuda', '-DryRun'], ''), (['-Device', 'cuda', '-CheckpointSource', 'official'], '\nNO\n')):
                 result = subprocess.run(['powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass',
                                          '-File', str(script), *args], env=env, input=answer,
                                         capture_output=True, text=True, errors='replace', timeout=30)

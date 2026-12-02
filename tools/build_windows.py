@@ -1,4 +1,4 @@
-"""Build v0.2.1 on Windows x64 from the Git worktree using Git, uv and Python with Tk:
+"""Build v0.2.2 on Windows x64 from the Git worktree using Git, uv and Python with Tk:
     uv run --no-project --python 3.14.3 --script tools/build_windows.py --notice-cache PATH [PATH ...]
 Provide the verified download directory (URL basenames) and any separately named
 cached wheel/ZIP files. Only license and notice text is copied, never code.
@@ -20,12 +20,14 @@ from urllib.parse import unquote, urlsplit
 ROOT = Path(__file__).resolve().parents[1]
 NAME = 'AzurPromilia-Route-Atlas-Windows-x64'
 TRIAL = 'AzurPromilia-LoFTR-Trial'
-VERSION = '0.2.1'
+VERSION = '0.2.2'
 LOCK = 'requirements-loftr-win.txt'
+CPU_LOCK = 'requirements-loftr-cpu-win.txt'
 MODULES = ('app', 'routes', 'route_symbols', 'exploration', 'point_editor', 'settings_ui',
            'susu_ui', 'susu_data', 'overlay', 'theme', 'marker_style', 'susu_tracker',
-           'vision', 'sift_candidates', 'dense_verify', 'loftr_preflight')
-INSTALL_FILES = ('README.md', LOCK, 'Install-LoFTR.ps1', 'Install-LoFTR.cmd',
+           'vision', 'sift_candidates', 'dense_verify', 'loftr_preflight', 'loftr_startup')
+INSTALL_FILES = ('README.md', 'LICENSE', 'docs/tutorial.md', LOCK, CPU_LOCK,
+                 'Install-LoFTR.ps1', 'Install-LoFTR.cmd', 'tools/loftr_env_probe.py',
                  'tools/powershell_installer.py', 'tools/loftr_requirements_lock.py')
 PINS = ('pyinstaller==6.22.3', 'pyinstaller-hooks-contrib==2026.10',
         'numpy==2.5.5', 'pillow==13.0.0', 'opencv-python==5.1.0.95',
@@ -67,7 +69,7 @@ def collect_external_notices(folder, caches):
         path = next((c for c in candidates if c.is_file() and c.stat().st_size == item.size), None)
         if path is None:
             raise FileNotFoundError(f'Missing locked artifact for notices: {name}')
-        (folder / (item.name + '.txt')).write_bytes(dependency_notice(item, path))
+        (folder / f'{item.name}-{item.version}-{item.sha256}.txt').write_bytes(dependency_notice(item, path))
 
 
 def collect_notices(folder):
@@ -136,7 +138,32 @@ def locked_artifacts(root):
     parser = module_from_spec(spec)
     sys.modules[spec.name] = parser
     spec.loader.exec_module(parser)
-    return parser.load_lock(root / LOCK)
+    # Shared wheels/checkpoint appear in both profiles; GPU and CPU torch have
+    # the same package name but distinct versions, URLs and content hashes.
+    unique = {}
+    for filename in (LOCK, CPU_LOCK):
+        for item in parser.load_lock(root / filename):
+            if unique.setdefault(item.sha256, item) != item:
+                raise ValueError(f'Conflicting metadata for shared download: {item.sha256}')
+    return tuple(unique.values())
+
+
+def validate_installer_script(path):
+    """Fail closed: Windows PowerShell 5.1 reads BOM-less scripts as ANSI."""
+    raw = path.read_bytes()
+    text = raw.decode('utf-8-sig')
+    if not text.isascii() and not raw.startswith(b'\xef\xbb\xbf'):
+        raise ValueError('Install-LoFTR.ps1 needs a UTF-8 BOM for non-ASCII text')
+    host = Path(os.environ['SystemRoot']) / 'System32/WindowsPowerShell/v1.0/powershell.exe'
+    result = subprocess.run([str(host), '-NoLogo', '-NoProfile', '-NonInteractive', '-Command',
+                             "if ($PSVersionTable.PSVersion.ToString(2) -ne '5.1') { exit 2 }; "
+                             "$errs=$null; $tok=$null; [void][Management.Automation.Language.Parser]::"
+                             "ParseFile($env:ATLAS_VALIDATE_PS1,[ref]$tok,[ref]$errs); "
+                             "if ($errs.Count) { $errs | Out-String | Write-Output; exit 1 }"],
+                            env=dict(os.environ, ATLAS_VALIDATE_PS1=str(path.resolve())),
+                            capture_output=True, text=True, errors='replace')
+    if result.returncode:
+        raise ValueError(f'Windows PowerShell 5.1 parser rejected installer: {result.stdout}{result.stderr}')
 
 
 def package_release(root, work, out):
@@ -161,6 +188,10 @@ def package_release(root, work, out):
     if archive.stat().st_size >= 2**31:
         raise ValueError('Release ZIP exceeds the GitHub per-asset limit.')
     with zipfile.ZipFile(archive) as bundle:
+        # Parse the exact archived bytes, never just an earlier source snapshot.
+        with tempfile.TemporaryDirectory(dir=work) as tmp:
+            installer = Path(bundle.extract('Install-LoFTR.ps1', tmp))
+            validate_installer_script(installer)
         corrupt = bundle.testzip()
         if corrupt is not None:
             raise ValueError(f'Release ZIP failed CRC validation: {corrupt}')

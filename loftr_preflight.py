@@ -4,11 +4,17 @@ import sys
 
 
 def main():
-    if sys.version_info[:3] != (3, 12, 10) or sys.implementation.name != 'cpython' or sys.maxsize <= 2**32:
-        raise RuntimeError('需要私有 CPython 3.12.10 x64 运行时')
+    external = bool(os.environ.get('AZUR_LOFTR_EXTERNAL_SITE'))
+    if (sys.implementation.name != 'cpython' or sys.maxsize <= 2**32 or
+            (sys.version_info < (3, 10) if external else sys.version_info[:3] != (3, 12, 10))):
+        raise RuntimeError('需要 x64 CPython（私有版 3.12.10，受信任的外部环境 3.10+）')
+    from PIL import Image, ImageTk
     import tkinter as tk
     root = tk.Tk()
     root.withdraw()
+    # Exercise Pillow's native Tk bridge, not just module availability.
+    photo = ImageTk.PhotoImage(Image.new('RGB', (2, 2)), master=root)
+    del photo
     root.destroy()
 
     import numpy as np

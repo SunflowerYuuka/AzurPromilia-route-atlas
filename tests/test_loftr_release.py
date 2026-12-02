@@ -1,5 +1,6 @@
 import hashlib
 import json
+import os
 import subprocess
 import tempfile
 import unittest
@@ -10,6 +11,20 @@ from tools import build_windows as release
 
 
 class InstallerRelease(unittest.TestCase):
+    @unittest.skipUnless(os.name == 'nt', 'requires actual Windows PowerShell 5.1')
+    def test_ps51_gate_rejects_missing_bom_and_syntax_errors(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'installer.ps1'
+            path.write_text("Write-Output '地图'", encoding='utf-8')
+            self.assertTrue(hasattr(release, 'validate_installer_script'))
+            with self.assertRaisesRegex(ValueError, 'BOM'):
+                release.validate_installer_script(path)
+            path.write_text("if ($true) { Write-Output '地图'", encoding='utf-8-sig')
+            with self.assertRaisesRegex(ValueError, '5.1'):
+                release.validate_installer_script(path)
+            path.write_text("Write-Output '地图'", encoding='utf-8-sig')
+            release.validate_installer_script(path)
+
     def test_verified_wheel_supplies_license_text_but_not_library_content(self):
         from types import SimpleNamespace
         with tempfile.TemporaryDirectory() as temp:
@@ -55,8 +70,9 @@ class InstallerRelease(unittest.TestCase):
             src.mkdir(); work.mkdir(); out.mkdir()
             modules = ('app dense_verify exploration marker_style overlay point_editor routes '
                        'route_symbols settings_ui sift_candidates susu_data susu_tracker '
-                       'susu_ui theme vision loftr_preflight').split()
-            public = ['README.md', 'Install-LoFTR.cmd', 'Install-LoFTR.ps1',
+                       'susu_ui theme vision loftr_preflight loftr_startup').split()
+            public = ['README.md', 'LICENSE', 'docs/tutorial.md', 'Install-LoFTR.cmd', 'Install-LoFTR.ps1',
+                      'tools/loftr_env_probe.py',
                       'tools/powershell_installer.py', 'tools/loftr_requirements_lock.py']
             assets = ['assets/map.png', 'assets/map-source.json', 'assets/app-icon.ico',
                       'assets/app-icon.png', 'assets/susu/catalog.json.gz', 'assets/susu/NOTICE.md',
@@ -67,6 +83,11 @@ class InstallerRelease(unittest.TestCase):
                 path.write_text(rel)
             lock_bytes = (Path(release.__file__).resolve().parents[1] / lock).read_bytes()
             (src / lock).write_bytes(lock_bytes)
+            cpu_lock = 'requirements-loftr-cpu-win.txt'
+            cpu_path = Path(release.__file__).resolve().parents[1] / cpu_lock
+            self.assertTrue(cpu_path.is_file(), 'CPU download lock must be shipped in the repository')
+            cpu_bytes = cpu_path.read_bytes()
+            (src / cpu_lock).write_bytes(cpu_bytes)
             subprocess.run(['git', 'init', '-q', str(src)], check=True)
             subprocess.run(['git', '-C', str(src), 'add', 'assets'], check=True)
             for rel in ['assets/susu/private.webp', 'assets/susu/route.db', 'assets/susu/model.ckpt',
@@ -77,24 +98,30 @@ class InstallerRelease(unittest.TestCase):
             for exe in exes:
                 (dist / exe).write_bytes(exe.encode())
             (work / 'NOTICES').mkdir(); (work / 'NOTICES' / 'Release.txt').write_text('notice')
-            old = out / 'SHA256SUMS.txt'; old.write_bytes(b'old')
+            previous = {'SHA256SUMS.txt': b'old', 'SHA256SUMS-v0.2.1.txt': b'021 sums',
+                        'AzurPromilia-LoFTR-Installer-0.2.1.zip': b'021 archive'}
+            for name, body in previous.items():
+                (out / name).write_bytes(body)
             self.assertTrue(hasattr(release, 'package_release'), 'Missing versioned installer packaging')
             release.package_release(src, work, out)
-            archive = out / 'AzurPromilia-LoFTR-Installer-0.2.1.zip'
+            archive = out / 'AzurPromilia-LoFTR-Installer-0.2.2.zip'
             with zipfile.ZipFile(archive) as z:
                 self.assertIsNone(z.testzip())
-                expected = (public + exes + [lock, 'NOTICES/Release.txt']
+                expected = (public + exes + [lock, cpu_lock, 'NOTICES/Release.txt']
                             + ['loftr-runtime/'+rel for rel in assets + [m+'.py' for m in modules]])
                 self.assertCountEqual(z.namelist(), expected)
                 self.assertEqual(z.read(lock), lock_bytes)
-            sums = (out / 'SHA256SUMS-v0.2.1.txt').read_text('ascii')
+            sums = (out / 'SHA256SUMS-v0.2.2.txt').read_text('ascii')
             self.assertIn(hashlib.sha256(archive.read_bytes()).hexdigest()+'  '+archive.name, sums.splitlines())
-            for artifact in json.loads(lock_bytes)['artifacts']:
-                self.assertTrue(any(artifact['sha256'] in line and str(artifact['size']) in line
-                                    for line in sums.splitlines() if line.startswith('#')))
-            self.assertEqual(old.read_bytes(), b'old')
-            self.assertCountEqual([p.name for p in out.iterdir()], [archive.name, 'SHA256SUMS-v0.2.1.txt', old.name])
-            sums_path = out / 'SHA256SUMS-v0.2.1.txt'
+            for artifact in json.loads(lock_bytes)['artifacts'] + json.loads(cpu_bytes)['artifacts']:
+                self.assertEqual(1, sum(artifact['sha256'] in line and str(artifact['size']) in line
+                                        for line in sums.splitlines() if line.startswith('#')))
+            with zipfile.ZipFile(archive) as z:
+                self.assertEqual(z.read(cpu_lock), cpu_bytes)
+            for name, body in previous.items():
+                self.assertEqual((out / name).read_bytes(), body)
+            self.assertCountEqual([p.name for p in out.iterdir()], [archive.name, 'SHA256SUMS-v0.2.2.txt', *previous])
+            sums_path = out / 'SHA256SUMS-v0.2.2.txt'
             prior_archive, prior_sums = archive.read_bytes(), sums_path.read_bytes()
             with self.assertRaisesRegex(FileExistsError, 'already exists'):
                 release.package_release(src, work, out)

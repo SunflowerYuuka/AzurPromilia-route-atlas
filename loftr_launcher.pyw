@@ -5,7 +5,7 @@ from pathlib import Path
 
 # Running this source entry point must not write __pycache__ beside the app.
 sys.dont_write_bytecode = True
-from loftr_startup import INSTALL, ROOT, launch, load_installed_runtime, payload_paths
+from loftr_startup import INSTALL, launch, load_installed_runtime, payload_paths, user_root
 
 
 def _paths():
@@ -15,10 +15,7 @@ def _paths():
 
 
 def resolve_runtime(local_app_data=None):
-    local = local_app_data or os.environ.get('LOCALAPPDATA')
-    if not local or not Path(local).is_absolute():
-        raise RuntimeError(f'找不到本机用户数据目录。{INSTALL}')
-    return load_installed_runtime(Path(local) / ROOT, _paths()[1])
+    return load_installed_runtime(user_root(local_app_data), _paths()[1])
 
 
 def main():
