@@ -20,7 +20,8 @@ from urllib.parse import unquote, urlsplit
 ROOT = Path(__file__).resolve().parents[1]
 NAME = 'AzurPromilia-Route-Atlas-Windows-x64'
 TRIAL = 'AzurPromilia-LoFTR-Trial'
-VERSION = '0.2.2'
+# Bump only for a reviewed, non-updater release.
+VERSION = '0.2.3'
 LOCK = 'requirements-loftr-win.txt'
 CPU_LOCK = 'requirements-loftr-cpu-win.txt'
 MODULES = ('app', 'routes', 'route_symbols', 'exploration', 'point_editor', 'settings_ui',
@@ -59,27 +60,80 @@ def dependency_notice(artifact, path):
     return b'\n\n'.join(sections)
 
 
-def collect_external_notices(folder, caches):
-    folder.mkdir()
+def python_runtime_notice(folder, artifact, runtime_root):
+    """Record hashes and verbatim license text from verified CPython 3.12.10."""
+    runtime_root = Path(runtime_root).resolve()
+    if artifact.version != '3.12.10' or artifact.source != 'python':
+        raise ValueError('Expected the locked CPython 3.12.10 runtime artifact')
+    if not (runtime_root / 'python.exe').is_file() or not (runtime_root / 'python312.dll').is_file():
+        raise ValueError(f'License source is not an installed CPython {artifact.version} runtime')
+    try:
+        version_output = subprocess.check_output(
+            [str(runtime_root / 'python.exe'), '-I', '-S', '-c',
+             'import sys; print(".".join(map(str, sys.version_info[:3])))'],
+            cwd=runtime_root, stderr=subprocess.STDOUT, text=True, timeout=15).strip()
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ValueError(f'Could not verify CPython license source: {exc}') from exc
+    if version_output != artifact.version:
+        raise ValueError(f'CPython license source version mismatch: {version_output}')
+    sources = (('LICENSE.txt', 'Python 3.12.10 LICENSE.txt'),
+               ('tcl/tk8.6/license.terms', 'Python 3.12.10 Tcl/Tk license.terms'))
+    header = (f'{artifact.name} {artifact.version}\n{artifact.url}\n'
+              f'SHA-256 {artifact.sha256}\nSize {artifact.size} bytes\n'
+              'Install-time Python archive is not bundled; license texts below were copied verbatim from the verified installed CPython 3.12.10 runtime.\n')
+    sections = [header.encode('utf-8')]
+    for relative, label in sources:
+        path = runtime_root / relative
+        if not path.is_file():
+            raise FileNotFoundError(f'Missing CPython runtime license: {path}')
+        body = path.read_bytes()
+        if bytes((0,)) in body:
+            raise ValueError(f'Unexpected binary license: {relative}')
+        sections.append(f'=== {label} ===\n'.encode('utf-8') + body)
+    target = folder / f'{artifact.name}-{artifact.version}-{artifact.sha256}.txt'
+    target.write_bytes(b'\n\n'.join(sections))
+    return target
+
+
+def collect_external_notices(folder, caches, python_runtime_root):
+    folder.mkdir(parents=True, exist_ok=True)
     for item in locked_artifacts(ROOT):
         if item.source == 'checkpoint':  # Documented separately, not a distribution archive.
             continue
+        if item.source == 'python':
+            python_runtime_notice(folder.parent, item, python_runtime_root)
+            continue
         name = unquote(urlsplit(item.url).path.split('/')[-1])
-        candidates = [c / name if c.is_dir() else c for c in caches]
+        # Accept hash-named verified download caches as well as URL basenames.
+        candidates = [((c / item.sha256) if c.is_dir() and (c / item.sha256).is_file()
+                       else (c / name if c.is_dir() else c)) for c in caches]
         path = next((c for c in candidates if c.is_file() and c.stat().st_size == item.size), None)
         if path is None:
             raise FileNotFoundError(f'Missing locked artifact for notices: {name}')
         (folder / f'{item.name}-{item.version}-{item.sha256}.txt').write_bytes(dependency_notice(item, path))
 
 
-def collect_notices(folder):
+def collect_notices(folder, runtime_root=None):
     folder.mkdir()
     shutil.copy2(ROOT / 'assets/susu/NOTICE.md', folder / 'Susu-Map.md')
     shutil.copy2(ROOT / 'assets/susu/loftr-checkpoint-NOTICE.md', folder / 'LoFTR-checkpoint.md')
-    shutil.copy2(Path(sys.base_prefix) / 'LICENSE.txt', folder / 'CPython.txt')
-    for tcl_license in Path(sys.base_prefix).glob('tcl/tcl*/license.terms'):
-        shutil.copy2(tcl_license, folder / 'Tcl-license.terms')
-    tk_license = next(Path(sys.base_prefix).glob('tcl/tk*/license.terms'))
+    source = Path(runtime_root or sys.base_prefix).resolve()
+    if not (source / 'python.exe').is_file() or not (source / 'python312.dll').is_file():
+        raise ValueError(f'License source must be an installed CPython 3.12.10 runtime: {source}')
+    try:
+        version = subprocess.check_output(
+            [str(source / 'python.exe'), '-I', '-S', '-c',
+             'import sys; print(".".join(map(str, sys.version_info[:3])))'],
+            cwd=source, stderr=subprocess.STDOUT, text=True, timeout=15).strip()
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ValueError(f'Could not verify CPython 3.12.10 license source: {exc}') from exc
+    if version != '3.12.10':
+        raise ValueError(f'CPython license source version mismatch: {version}')
+    license_file = source / 'LICENSE.txt'
+    tk_license = source / 'tcl/tk8.6/license.terms'
+    if not license_file.is_file() or not tk_license.is_file():
+        raise FileNotFoundError(f'Missing CPython 3.12.10 license files under {source}')
+    shutil.copy2(license_file, folder / 'CPython.txt')
     shutil.copy2(tk_license, folder / 'Tk-license.terms')
     for name in ('numpy', 'pillow', 'opencv-python', 'pyinstaller', 'pyinstaller-hooks-contrib',
                  'altgraph', 'packaging', 'pefile', 'pywin32-ctypes', 'setuptools'):
@@ -204,28 +258,32 @@ def package_release(root, work, out):
         shutil.copy2(artifact, out / artifact.name)
 
 
-def build(work, caches):
+def build(work, caches, python_runtime_root, *, package_only=False, output=None):
     notices = work / 'NOTICES'
-    collect_notices(notices)
-    # Stage the allowlisted assets once to keep the Windows command line short.
-    data = work / 'data'
-    for rel in application_assets(ROOT):
-        (data / rel).parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(ROOT / rel, data / rel)
-    args = [sys.executable, '-I', '-m', 'PyInstaller', '--onefile', '--windowed',
-            '--noupx', '--name', NAME, '--specpath', str(work), '--distpath', str(work / 'dist'),
-            '--workpath', str(work / 'build'), '--add-data', f'{notices}:NOTICES']
-    icon_path = work / 'app.ico'
-    create_windows_icon(ROOT / 'assets/app-icon.png', icon_path)
-    args.extend(['--icon', str(icon_path)])
-    args.extend(['--add-data', f'{data / "assets"}:assets'])
-    subprocess.run(args + [str(ROOT / 'app.py')], cwd=work, check=True)
-    subprocess.run([sys.executable, '-I', '-m', 'PyInstaller', '--onefile', '--windowed', '--noupx',
-                    '--name', TRIAL, '--icon', str(icon_path), '--specpath', str(work),
-                    '--distpath', str(work / 'dist'), '--workpath', str(work / 'build'),
-                    str(ROOT / 'loftr_launcher.pyw')], cwd=work, check=True)
-    collect_external_notices(notices / 'install-time', caches)
-    package_release(ROOT, work, ROOT / 'release')
+    if not package_only:
+        collect_notices(notices, python_runtime_root)
+        # Stage the allowlisted assets once to keep the Windows command line short.
+        data = work / 'data'
+        for rel in application_assets(ROOT):
+            (data / rel).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(ROOT / rel, data / rel)
+        args = [sys.executable, '-I', '-m', 'PyInstaller', '--onefile', '--windowed',
+                '--noupx', '--name', NAME, '--specpath', str(work), '--distpath', str(work / 'dist'),
+                '--workpath', str(work / 'build'), '--add-data', f'{notices}:NOTICES']
+        icon_path = work / 'app.ico'
+        create_windows_icon(ROOT / 'assets/app-icon.png', icon_path)
+        args.extend(['--icon', str(icon_path), '--add-data', f'{data / "assets"}:assets'])
+        subprocess.run(args + [str(ROOT / 'app.py')], cwd=work, check=True)
+        subprocess.run([sys.executable, '-I', '-m', 'PyInstaller', '--onefile', '--windowed', '--noupx',
+                        '--name', TRIAL, '--icon', str(icon_path), '--specpath', str(work),
+                        '--distpath', str(work / 'dist'), '--workpath', str(work / 'build'),
+                        str(ROOT / 'loftr_launcher.pyw')], cwd=work, check=True)
+    else:
+        # Keep the already-built EXEs and notices intact; regenerate only locked notices.
+        if not notices.is_dir():
+            raise FileNotFoundError(f'Existing build notices are missing: {notices}')
+    collect_external_notices(notices / 'install-time', caches, python_runtime_root)
+    package_release(ROOT, work, output or ROOT / 'release')
 
 
 if __name__ == '__main__':
@@ -234,11 +292,17 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--notice-cache', type=Path, nargs='+', required=True,
                         help='directories or individual archives containing locked dependency licenses')
+    parser.add_argument('--python-runtime-license-root', type=Path, required=True,
+                        help='verified installed CPython 3.12.10 root with python.exe, python312.dll and official LICENSE.txt')
     parser.add_argument('--isolated-build', type=Path, help=argparse.SUPPRESS)
+    parser.add_argument('--package-only', action='store_true', help='reuse existing EXEs without running PyInstaller')
+    parser.add_argument('--release-output', type=Path, help='separate candidate release output directory')
     options = parser.parse_args()
     caches = [p.resolve() for p in options.notice_cache]
     if options.isolated_build:
-        build(options.isolated_build.resolve(), caches)
+        build(options.isolated_build.resolve(), caches, options.python_runtime_license_root.resolve(),
+              package_only=options.package_only,
+              output=options.release_output.resolve() if options.release_output else None)
     else:
         work = Path(tempfile.mkdtemp(prefix='azur-atlas-build-'))
         print(f'Build directory (recyclable): {work}', flush=True)
@@ -247,4 +311,5 @@ if __name__ == '__main__':
         python = venv / 'Scripts/python.exe'
         subprocess.run(['uv', 'pip', 'install', '--python', str(python), '--only-binary', ':all:', *PINS], check=True)
         subprocess.run([str(python), '-I', __file__, '--isolated-build', str(work),
-                        '--notice-cache', *map(str, caches)], check=True)
+                        '--notice-cache', *map(str, caches), '--python-runtime-license-root',
+                        str(options.python_runtime_license_root.resolve())], check=True)

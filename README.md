@@ -2,7 +2,7 @@
 
 《蓝色星原：旅谣》的非官方 Windows 路线规划工具。在离线地图上查资源，把采集点和自由途经点连成路线，给难找的点附上参考图，再把路线分享给朋友。无需启动游戏也能规划。
 
-**[下载 v0.2.2（Windows x64）](https://github.com/SunflowerYuuka/AzurPromilia-route-atlas/releases/download/v0.2.2/AzurPromilia-LoFTR-Installer-0.2.2.zip)** · **[新手教程：从选点到跑完第一条路线](docs/tutorial.md)** · [发布说明与 SHA-256 清单](https://github.com/SunflowerYuuka/AzurPromilia-route-atlas/releases/tag/v0.2.2)
+**[下载 v0.2.3（Windows x64）](https://github.com/SunflowerYuuka/AzurPromilia-route-atlas/releases/download/v0.2.3/AzurPromilia-LoFTR-Installer-0.2.3.zip)** · **[新手教程：从选点到跑完第一条路线](docs/tutorial.md)** · [发布说明与 SHA-256 清单](https://github.com/SunflowerYuuka/AzurPromilia-route-atlas/releases/tag/v0.2.3)
 
 ## 第一次用：选哪个入口？
 
@@ -13,7 +13,9 @@
 | 查地图、规划路线、分享，或试用普通导航 | **推荐先用普通模式**：双击 `AzurPromilia-Route-Atlas-Windows-x64.exe`。无需另装 Python，也不需要显卡推理环境。 |
 | 普通导航在飞行或沿岸时经常失锁，想试试另一种定位方法 | 先双击 `Install-LoFTR.cmd`，确认下载后完成安装，再双击 `AzurPromilia-LoFTR-Trial.exe`。[安装步骤、镜像和故障排查](docs/tutorial.md#loftr) |
 
-**v0.2.2 安装器**先检查已有环境。普通用户可以选 CPU 专用包或 CUDA 包，并看到下载进度；已有 AI／Conda 环境的用户可选「检查我已有的 Python 环境」。只检查你主动指定并信任的解释器，不向该环境安装、升级或卸载软件包。如果卡在最后的模型下载，可复用已校验的本地模型，或选择独立的 CVUT 模型站；不必重下已缓存的 torch。
+**v0.2.3 安装器**先检查已有环境。普通用户可以选 CPU 专用包或 CUDA 包，并看到下载进度；已有 AI／Conda 环境的用户可选「检查我已有的 Python 环境」。只检查你主动指定并信任的解释器，不向该环境安装、升级或卸载软件包。如果卡在最后的模型下载，可复用已校验的本地模型，或选择独立的 CVUT 模型站；不必重下已缓存的 torch。
+
+**本机探索数据：**普通版的探索标记与路线保存在 `%LOCALAPPDATA%\AzurPromiliaNavigator`；LoFTR 试验版保存在 `%LOCALAPPDATA%\AzurPromiliaNavigator-LoFTR`。两个模式分开保存。同一 Windows 用户用新版解压到新文件夹后仍读取对应原数据，继续使用即可；不要删除旧的 LocalAppData 数据目录，也不要把程序 ZIP 当路线备份。
 
 旧版本仍可从 [v0.2.0 发布页](https://github.com/SunflowerYuuka/AzurPromilia-route-atlas/releases/tag/v0.2.0) 下载。
 

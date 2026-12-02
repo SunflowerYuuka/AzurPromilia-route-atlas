@@ -40,7 +40,7 @@
 <a id="loftr"></a>
 ## 可选：安装 LoFTR 实验模式
 
-**新版安装器（v0.2.2）的可选入口：检查我已有的 Python 环境。** 适合平时跑 AI、已经在 Conda 或 venv 中配置过 PyTorch 的用户。不确定自己有没有这样的环境？跳过这个选项，使用本工具的私有环境即可，不要随便从磁盘中挑一个 `python.exe`。私有环境的两种方案下载量不同：空缓存时，CPU 专用方案合计约 **261 MiB**，CUDA 方案合计约 **2.56 GiB**。选择 CPU 专用方案不会先下载 CUDA 版 torch。
+**v0.2.3 安装器的可选入口：检查我已有的 Python 环境。** 适合平时跑 AI、已经在 Conda 或 venv 中配置过 PyTorch 的用户。不确定自己有没有这样的环境？跳过这个选项，使用本工具的私有环境即可，不要随便从磁盘中挑一个 `python.exe`。私有环境的两种方案下载量不同：空缓存时，CPU 专用方案合计约 **261 MiB**，CUDA 方案合计约 **2.56 GiB**。选择 CPU 专用方案不会先下载 CUDA 版 torch。
 
 在你信任的 AI 环境中，可以用 `python -c "import sys; print(sys.executable)"` 查看解释器位置，再把该路径交给安装器。验证会运行这个解释器并加载其中的软件包，因此不要选别人发来的未知环境。检查不等于安装：不会对所选环境执行 `pip install`、升级依赖或修改系统 PATH。有 torch 也不一定能复用，还要能运行界面并使用已校验的模型完成推理。脚本会先检查本工具已安装的环境；检查通过时直接回车即可沿用。想改用其他环境时选择「重新选择」→「检查我已有的 Python 环境」，填写所选解释器和本地模型路径（已有本工具的权重时可按提示留空）。看到 CUDA 或 CPU 检查结果后，只有输入 `USE` 才登记这次选择；不确认就返回，不替换原配置。
 
@@ -54,7 +54,7 @@
 
 ### 模型下载来源
 
-**卡在 `Verifying/installing loftr-checkpoint`？** 这一行对应模型，不是 torch。切换 PyPI 镜像不会改变模型来源。v0.2.2 会检查 `%USERPROFILE%\.cache\torch\hub\checkpoints\loftr_outdoor.ckpt`；大小和 SHA-256 都与锁文件一致时，确认安装后会复制到专用缓存，无需联网下载模型，也不会修改原文件。如果没有可复用的模型，可以单独选择模型来源。Hugging Face 连接失败时，推荐选择 [CVUT 独立模型站](https://cmp.felk.cvut.cz/~mishkdmy/models/loftr_outdoor.ckpt)，或在安装前选择「官方连接失败后从 CVUT 重试」。HF-Mirror 也是备用入口，但可能跳转回 Hugging Face，不能保证绕过官方站连接问题。换来源只影响模型，不会重新下载已校验的 torch。无法联网的电脑也可提前从另一台电脑拷贝该文件到上述 Torch Hub 路径。模型固定为 46,341,978 字节，SHA-256 为 `21f5bec5968178e8bc8b7633441836fe5de4f47d861dd2cd7dc38e271b0479ec`；校验不符请勿使用。
+**卡在 `Verifying/installing loftr-checkpoint`？** 这一行对应模型，不是 torch。切换 PyPI 镜像不会改变模型来源。v0.2.3 会检查 `%USERPROFILE%\.cache\torch\hub\checkpoints\loftr_outdoor.ckpt`；大小和 SHA-256 都与锁文件一致时，确认安装后会复制到专用缓存，无需联网下载模型，也不会修改原文件。如果没有可复用的模型，可以单独选择模型来源。Hugging Face 连接失败时，推荐选择 [CVUT 独立模型站](https://cmp.felk.cvut.cz/~mishkdmy/models/loftr_outdoor.ckpt)，或在安装前选择「官方连接失败后从 CVUT 重试」。HF-Mirror 也是备用入口，但可能跳转回 Hugging Face，不能保证绕过官方站连接问题。换来源只影响模型，不会重新下载已校验的 torch。无法联网的电脑也可提前从另一台电脑拷贝该文件到上述 Torch Hub 路径。模型固定为 46,341,978 字节，SHA-256 为 `21f5bec5968178e8bc8b7633441836fe5de4f47d861dd2cd7dc38e271b0479ec`；校验不符请勿使用。
 
 **以下为已发布 v0.2.1 的安装步骤（旧版没有上述选项）。** 只有想比较实验定位效果时才需要做这一步。**安装包约 102 MiB，不含深度学习运行库；首次安装依赖合计约 2.56 GiB。** 建议在当前用户目录所在磁盘预留至少 10 GiB。CUDA 加速需要兼容的 NVIDIA 驱动，脚本不会安装或升级驱动。
 
