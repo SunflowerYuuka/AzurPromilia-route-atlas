@@ -95,18 +95,26 @@ class LockTests(unittest.TestCase):
                 self.assertEqual(after, before)
 
     def test_reserved_names_cannot_be_marked_pypi(self):
-        for name in ('torch', 'loftr-checkpoint', 'python-embed'):
+        for name in ('torch', 'loftr-checkpoint', 'python-runtime'):
             with self.subTest(name=name), self.assertRaises(ValueError):
                 load_lock(self.write([self.artifact(name)]))
 
     def test_python_runtime_is_full_official_31210_archive(self):
         lock_path = Path(__file__).resolve().parents[1] / 'requirements-loftr-win.txt'
         doc = json.loads(lock_path.read_text(encoding='utf-8'))
-        python = next(row for row in doc['artifacts'] if row['name'] == 'python-embed')
+        python = next(row for row in doc['artifacts'] if row['name'] == 'python-runtime')
+        self.assertEqual(python['name'], 'python-runtime')
         self.assertEqual(python['source'], 'python')
         self.assertEqual(python['url'], 'https://www.python.org/ftp/python/3.12.10/python-3.12.10-amd64.zip')
         self.assertEqual(python['sha256'], '8649692de846c56a7189d6dae5c322ab20deb1b5908b6f39426b62a36f39415d')
         self.assertEqual(python['size'], 32399361)
+        import zipfile
+        archive = Path(r'C:\Users\43578\AppData\Local\Temp\azur-full312-211b7603-fc2b-42d8-9760-730f1af024d2\python-3.12.10-amd64.zip')
+        if archive.is_file():
+            with zipfile.ZipFile(archive) as bundle:
+                members = set(bundle.namelist())
+            self.assertIn('Lib/tkinter/__init__.py', members)
+            self.assertIn('tcl/tcl8.6/init.tcl', members)
 
     def test_lock_file_has_exact_runtime_and_immutable_sources(self):
         lock_path = Path(__file__).resolve().parents[1] / 'requirements-loftr-win.txt'

@@ -8,7 +8,7 @@ from urllib.parse import urlsplit
 REVISION = 'ccc5764ce31dc3f36622379a598f7bea239e2e44'
 FIXED = {
     'torch': ('torch', '2.13.0+cu126', 'https://download-r2.pytorch.org/whl/cu126/torch-2.13.0%2Bcu126-cp312-cp312-win_amd64.whl'),
-    'python-embed': ('python', '3.12.10', 'https://www.python.org/ftp/python/3.12.10/python-3.12.10-amd64.zip'),
+    'python-runtime': ('python', '3.12.10', 'https://www.python.org/ftp/python/3.12.10/python-3.12.10-amd64.zip'),
     'loftr-checkpoint': ('checkpoint', REVISION, f'https://huggingface.co/kornia/loftr/resolve/{REVISION}/loftr_outdoor.ckpt'),
 }
 
