@@ -3,7 +3,8 @@
 [CmdletBinding()]
 param([string]$MirrorUrl, [string]$InstallRoot, [switch]$DryRun, [switch]$NoPrompt,
       [ValidateSet('cpu','cuda')][string]$Device,
-      [ValidateSet('official','hf-mirror','official-then-hf-mirror','cvut','official-then-cvut')][string]$CheckpointSource = 'official')
+      [ValidateSet('official','hf-mirror','official-then-hf-mirror','cvut','official-then-cvut')][string]$CheckpointSource = 'official',
+      [ValidateSet('official','tuna','ustc','nju','official-then-tuna','official-then-ustc','official-then-nju')][string]$PythonSource = 'official')
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
@@ -64,7 +65,15 @@ function Check-Bootstrap([string]$Path, $Item) {
         throw "Invalid Python archive (size or SHA256): $Path"
     }
 }
-function Get-Bootstrap($Item, [string]$Cache) {
+function Get-PythonUrls($Item, [string]$Source) {
+    if ($Source -eq 'official' -or $Source.StartsWith('official-then-')) { $Item.url }
+    if ($Source -ne 'official') {
+        $site = @{ tuna = 'mirrors.tuna.tsinghua.edu.cn'; ustc = 'mirrors.ustc.edu.cn'; nju = 'mirrors.nju.edu.cn' }[$Source.Replace('official-then-', '')]
+        if (!$site) { throw 'Unknown Python mirror.' }
+        "https://$site/python/3.12.10/python-3.12.10-amd64.zip"
+    }
+}
+function Get-Bootstrap($Item, [string]$Cache, [string]$Source) {
     $target = Join-Path $Cache $Item.sha256
     Assert-Path $target
     if ([IO.File]::Exists($target)) {
@@ -88,7 +97,35 @@ function Get-Bootstrap($Item, [string]$Cache) {
             return $target
         }
     }
-    $request = [Net.HttpWebRequest]::Create([Uri]$Item.url)
+    $urls = @(Get-PythonUrls $Item $Source)
+    for ($i = 0; $i -lt $urls.Count; $i++) {
+        Write-Host "Python download: $($urls[$i])"
+        try { Receive-Bootstrap $Item $urls[$i] $partial }
+        catch [Net.WebException] {
+            $ex = $_.Exception
+            while ($ex -isnot [Net.WebException] -and $ex.InnerException) { $ex = $ex.InnerException }
+            $retry = $ex.Status -in 'ConnectFailure','NameResolutionFailure','ProxyNameResolutionFailure','ReceiveFailure','SendFailure','Timeout','ConnectionClosed','KeepAliveFailure'
+            if ($ex.Status -eq 'ProtocolError' -and $ex.Response) {
+                $code = [int]$ex.Response.StatusCode; $ex.Response.Dispose()
+                $retry = $code -in 408,429,500,502,503,504
+            }
+            if (!$retry -or $i + 1 -ge $urls.Count) { throw }
+            if ([IO.File]::Exists($partial)) {
+                Assert-Path $partial
+                [IO.File]::Move($partial, "$partial-$([Guid]::NewGuid().ToString('N')).interrupted")
+            }
+            Write-Host 'Python 网络请求失败，使用已授权的备用镜像。'
+            continue
+        }
+        Check-Bootstrap $partial $Item
+        Assert-Path $target
+        [IO.File]::Move($partial,$target)
+        return $target
+    }
+}
+function Receive-Bootstrap($Item, [string]$Url, [string]$partial) {
+    $request = [Net.HttpWebRequest]::Create([Uri]$Url)
+    $request.UserAgent = 'AzurPromilia-LoFTR-Installer/0.2'
     $request.AllowAutoRedirect = $false
     $request.Timeout = 90000
     $request.ReadWriteTimeout = 90000
@@ -101,7 +138,10 @@ function Get-Bootstrap($Item, [string]$Cache) {
             $buffer = New-Object byte[] (1024*1024)
             $timer = [Diagnostics.Stopwatch]::StartNew()
             $reported = -2
-            while (($n = $stream.Read($buffer,0,$buffer.Length)) -gt 0) {
+            while ($true) {
+                try { $n = $stream.Read($buffer,0,$buffer.Length) }
+                catch [IO.IOException] { throw [Net.WebException]::new('Python download stream interrupted.', $_.Exception, [Net.WebExceptionStatus]::ReceiveFailure, $null) }
+                if ($n -eq 0) { break }
                 if ($out.Length + $n -gt $Item.size) { throw 'Python archive exceeds pinned size.' }
                 $out.Write($buffer,0,$n)
                 $sec = $timer.Elapsed.TotalSeconds
@@ -113,10 +153,6 @@ function Get-Bootstrap($Item, [string]$Cache) {
             }
         } finally { $out.Dispose(); $stream.Dispose() }
     } finally { $response.Dispose() }
-    Check-Bootstrap $partial $Item
-    Assert-Path $target
-    [IO.File]::Move($partial,$target)
-    return $target
 }
 function Expand-Bootstrap([string]$Zip, [string]$Build) {
     Add-Type -AssemblyName System.IO.Compression.FileSystem
@@ -333,6 +369,7 @@ try {
     if ($torch.Count -ne 1 -or !$torch[0].version.EndsWith("+$variant") -or $torch[0].url -notmatch "/whl/$variant/") { throw 'Torch artifact does not match selected profile.' }
     Write-Host "Profile: $($Device.ToUpperInvariant()) | Install target: $root"
     if ($Device -eq 'cpu') { Write-Host '实验 CPU 模式，比 CUDA 慢。' }
+    $pythonAvailable = $false
     $checkpointAvailable = $false
     foreach ($item in $lock.artifacts) {
         if ($item.size -lt 1 -or $item.sha256 -cnotmatch '^[0-9a-f]{64}$' -or $item.url -notmatch '^https://') { throw 'Invalid lock entry.' }
@@ -345,6 +382,7 @@ try {
                 $verified += [long]$item.size; $found = $true; break
             }
         }
+        if ($found -and $item.source -eq 'python') { $pythonAvailable = $true }
         if ($found -and $item.source -eq 'checkpoint') { $checkpointAvailable = $true }
         # Mirror stage 2's one optional legacy source. No enumeration, resolving links, or writes.
         if (!$found -and $item.source -eq 'checkpoint' -and $item.name -eq 'loftr-checkpoint' -and $env:USERPROFILE) {
@@ -379,7 +417,7 @@ try {
         }
     }
     $mirror = Get-Mirror $MirrorUrl
-    if ($mirror) { Write-Host "Ordinary PyPI wheels ONLY use $mirror. Python and PyTorch use fixed official sources." }
+    if ($mirror) { Write-Host "Ordinary PyPI wheels ONLY use $mirror. Python and checkpoint sources are independent; PyTorch uses its fixed official source." }
     if ($checkpointAvailable -or $localCheckpoint) {
         Write-Host '模型使用已验证的本地文件；如果文件在安装前变化或丢失，将使用以下网络来源重新校验下载。'
     } elseif (!$DryRun -and !$PSBoundParameters.ContainsKey('CheckpointSource')) {
@@ -403,6 +441,18 @@ try {
         if ($checkpoint.Count -ne 1 -or $checkpoint[0].url -cnotmatch '^https://huggingface\.co/kornia/loftr/resolve/[0-9a-f]{40}/loftr_outdoor\.ckpt$') { throw 'Invalid pinned checkpoint URL.' }
         Write-Host ('备用模型入口（可能跳回官方）：' + $checkpoint[0].url.Replace('https://huggingface.co/','https://hf-mirror.com/'))
     }
+    if ($pythonAvailable) {
+        Write-Host 'Python 完整缓存已校验，将优先复用，无需下载。'
+    } elseif (!$DryRun -and !$PSBoundParameters.ContainsKey('PythonSource')) {
+        Write-Host 'Python 3.12.10 Windows x64 完整 ZIP 来源（不影响 PyPI、PyTorch 或模型）'
+        Write-Host '[1/Enter] 仅官方  [2] 清华 TUNA  [3] 中科大 USTC  [4] 南京大学 NJU'
+        Write-Host '官方网络失败时才换镜像：[5] 清华  [6] 中科大  [7] 南京大学'
+        $choice = Read-Choice '请选择 Python 来源（1-7，其他输入取消）'
+        if ($choice -and $choice -notmatch '^[1-7]$') { Write-Host 'Cancelled; no changes.'; exit 0 }
+        if ($choice) { $PythonSource = @('official','tuna','ustc','nju','official-then-tuna','official-then-ustc','official-then-nju')[[int]$choice - 1] }
+    }
+    $PythonSource = $PythonSource.ToLowerInvariant()
+    Write-Host "Python source: $PythonSource | $( (Get-PythonUrls $py[0] $PythonSource) -join ' -> ' )"
     $remaining = $total - $verified - $localCheckpoint
     Write-Host ('Local checkpoint import: {0:N0} bytes' -f $localCheckpoint)
     $expanded = if ($Device -eq 'cpu') { [long](2GB) } else { [long](6GB) }
@@ -427,7 +477,7 @@ try {
     $build = Join-Path $builds ('build-' + [Guid]::NewGuid().ToString('N'))
     if ([IO.Directory]::Exists($build)) { throw 'Build ID collision; retry.' }
     Write-Host 'Verifying/installing private Python ...'
-    $zip = Get-Bootstrap $py[0] $cache
+    $zip = Get-Bootstrap $py[0] $cache $PythonSource
     Ensure-Folder $build
     Expand-Bootstrap $zip $build
     $arguments = @('-I','-S','-B',$helper,$lockPath,$lockDigest,$root,$build)

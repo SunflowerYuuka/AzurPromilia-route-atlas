@@ -86,7 +86,7 @@ class InstallerChoices(unittest.TestCase):
             self.assertIn(f'remaining download: {sum(row["size"] for row in doc["artifacts"]) - expected:,} bytes', text)
             self.assertEqual(weights.read_bytes(), payload)
             self.assertFalse((self.profile / 'AzurPromiliaNavigator-LoFTR').exists())
-        text = self.launch("throw 'offline'", '1\nNO\n', args='-Device cpu', script=script, preset=True)
+        text = self.launch("throw 'offline'", '1\nNO\n', args='-Device cpu -PythonSource official', script=script, preset=True)
         self.assertNotIn('[2] HF-Mirror', text)
         self.assertIn('Type INSTALL', text)
         os.link(weights, self.profile / 'alias.ckpt')
@@ -135,7 +135,7 @@ class InstallerChoices(unittest.TestCase):
                                  ('6\nhttps://example.org/pypi/simple/', 'example.org'),
                                  ('https://example.net/simple/', 'example.net')]:
             with self.subTest(answer=answer):
-                text = self.launch("throw 'offline'", answer + '\n\n', '-Device cpu -CheckpointSource official')
+                text = self.launch("throw 'offline'", answer + '\n\n', '-Device cpu -CheckpointSource official -PythonSource official')
                 self.assertIn('[2] 清华 TUNA', text)
                 if expected:
                     self.assertIn('Ordinary PyPI wheels ONLY use https://', text)
@@ -147,7 +147,7 @@ class InstallerChoices(unittest.TestCase):
     def test_checkpoint_menu_is_separate_from_package_mirror_and_consent(self):
         for num, source in [('1', 'official'), ('2', 'hf-mirror'), ('3', 'official-then-hf-mirror'),
                             ('4', 'cvut'), ('5', 'official-then-cvut')]:
-            text = self.launch("throw 'offline'", '2\n' + num + '\nNO\n', '-Device cpu')
+            text = self.launch("throw 'offline'", '2\n' + num + '\nNO\n', '-Device cpu -PythonSource official')
             self.assertIn('Ordinary PyPI wheels ONLY use https://pypi.tuna.tsinghua.edu.cn/simple/', text)
             self.assertIn('Checkpoint source: ' + source, text)
             self.assertIn('[2] HF-Mirror', text)
@@ -162,9 +162,51 @@ class InstallerChoices(unittest.TestCase):
             '[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12',
             "Write-Host 'CONSENT ACCEPTED'; exit 0")
         script.write_text(source, encoding='utf-8-sig')
-        text = self.launch("throw 'offline'", '1\n1\n -Y \n', '-Device cpu', script=script, preset=True)
+        text = self.launch("throw 'offline'", '1\n1\n1\n -Y \n', '-Device cpu', script=script, preset=True)
         self.assertIn('CONSENT ACCEPTED', text)
         self.assertNotIn('Cancelled; no changes.', text)
+
+    def test_bootstrap_cache_and_network_only_authorized_fallback(self):
+        # Keep real URL selection, cache, validation and retry logic; replace only the transfer.
+        script = self.profile / 'Probe.ps1'
+        prefix = SCRIPT.read_text(encoding='utf-8-sig').split('function Expand-Bootstrap', 1)[0]
+        script.write_text(prefix + r'''
+function Receive-Bootstrap($Item,$Url,$partial) {
+    Write-Host "ATTEMPT:$Url"
+    if ($Url -eq $Item.url) {
+        if ($env:CASE -eq 'bad') { [IO.File]::WriteAllText($partial,'junk'); return }
+        if ($env:CASE -eq 'short') { [IO.File]::WriteAllText($partial,'x'); return }
+        if ($env:CASE -eq 'disk') { throw [IO.IOException]::new('disk full') }
+        if ($env:CASE -eq 'tls') { throw [Net.WebException]::new('certificate',[Net.WebExceptionStatus]::TrustFailure) }
+        throw [Net.WebException]::new('offline',[Net.WebExceptionStatus]::Timeout)
+    }
+    [IO.File]::WriteAllText($partial,'data')
+}
+$item = @{name='test';url='https://www.python.org/test';size=4;sha256='3a6eb0790f39ac87c94f3856b2dd2c5d110e6811602261a9a923d3bb23adc8b7'}
+try { $path = Get-Bootstrap $item $env:TEST_USER $PythonSource; Write-Host "DONE:$path" }
+catch { Write-Host "STOP:$($_.Exception.Message)" }
+''', encoding='utf-8-sig')
+        cache = self.profile / 'user'; cache.mkdir()
+        name = hashlib.sha256(b'data').hexdigest()
+        for case, mode, attempts, success in [
+                ('network', 'official', 1, False), ('bad', 'official-then-tuna', 1, False),
+                ('short', 'official-then-tuna', 1, False), ('disk', 'official-then-tuna', 1, False),
+                ('tls', 'official-then-tuna', 1, False), ('network', 'official-then-tuna', 2, True),
+                ('cache', 'nju', 0, True), ('part', 'ustc', 0, True)]:
+            with self.subTest(case=case, mode=mode):
+                if case == 'part': (cache / name).rename(cache / (name + '.part'))
+                text = self.launch("throw 'offline'", args='-PythonSource ' + mode, script=script,
+                                   preset=True, prelude=f"$env:CASE='{case}'")
+                self.assertEqual(text.count('ATTEMPT:'), attempts, text)
+                self.assertEqual('DONE:' in text, success, text)
+                if success: self.assertEqual((cache / name).read_bytes(), b'data')
+
+    def test_python_mirror_is_independent_and_dry_run_is_read_only(self):
+        text = self.launch("throw 'offline'", args='-Device cpu -DryRun -PythonSource official-then-tuna -CheckpointSource cvut')
+        self.assertIn('Python source: official-then-tuna', text)
+        self.assertIn('https://mirrors.tuna.tsinghua.edu.cn/python/3.12.10/python-3.12.10-amd64.zip', text)
+        self.assertIn('Checkpoint source: cvut', text)
+        self.assertNotIn('Type INSTALL', text)
 
     def test_explicit_cuda_override_shows_selected_official_sources(self):
         text = self.launch("throw 'CIM disabled'", args='-Device cuda -DryRun')

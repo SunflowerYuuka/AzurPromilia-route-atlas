@@ -254,7 +254,12 @@ class App:
         from susu_ui import choose_points
         home=getattr(self,'home',None)
         if home is None or not home.winfo_exists():
-            self.home=choose_points(self.root,self.catalog,self.save_home_route,on_navigate=self.navigate_home,on_legacy=self.show_legacy,on_exit=self.close,is_explored=self.is_explored,on_explored=self.mark_explored,on_mark_route=self.mark_route)
+            self.home = choose_points(
+                self.root, self.catalog, self.save_home_route, on_navigate=self.navigate_home,
+                on_legacy=self.show_legacy, on_exit=self.close, is_explored=self.is_explored,
+                on_explored=self.mark_explored, on_mark_route=self.mark_route,
+                on_import=self.import_home_route, on_export=self.export_home_route,
+                on_settings=lambda: self.configure(self.home))
         self.root.withdraw();self.home.deiconify();self.home.lift()
 
     def is_explored(self, area, point):
@@ -310,7 +315,8 @@ class App:
         finally:
             if self.nav is None:self.search_catalog()
 
-    def create_catalog_route(self,area,name,selected):
+    @staticmethod
+    def catalog_route(area,name,selected):
         m={k:area[k] for k in ('id','version','width','height')}
         points=[]
         for entry in selected:
@@ -318,7 +324,10 @@ class App:
             if entry.get('type')=='waypoint':p.update(type='waypoint',note='自定义路径点')
             else:p['resource_id']=str(entry['id'])
             p.update(x=entry['x'], y=entry['y']);points.append(p)
-        route=dict(id=uuid4().hex,name=name,map=m,points=points,progress=[])
+        return dict(id=uuid4().hex,name=name,map=m,points=points,progress=[])
+
+    def create_catalog_route(self,area,name,selected):
+        route = self.catalog_route(area, name, selected)
         self.lib.save(route);self.items.append(route);self.select(len(self.items)-1)
 
     def new(self):
@@ -403,19 +412,55 @@ class App:
         if messagebox.askyesno('重置进度','重新开始这条路线的采集？',parent=self.root):self.route['progress']=[];self.save(0)
 
     def export(self):
-        pts=self.route['points'];n=sum(len(p['images']) for p in pts)
-        if not messagebox.askokcancel('分享预览',f"{self.route['name']}\n{len(pts)} 个有序点位，{n} 张关联参考图\n地图包 {self.route['map']['id']} @ {self.route['map']['version']}\n\n请检查附图内的个人信息，并确认具有分享权限。",parent=self.root):return
-        path=filedialog.asksaveasfilename(parent=self.root,defaultextension='.zip',filetypes=[('路线 ZIP','*.zip')])
-        if path:self.lib.export_zip(self.route,path);self.status.set('已导出路线 ZIP。')
+        self.export_route(self.route, self.root)
 
-    def import_route(self):
-        path=filedialog.askopenfilename(parent=self.root,filetypes=[('路线 ZIP','*.zip')]);
-        if path and messagebox.askokcancel('导入预览',self.lib.preview_zip(path),parent=self.root):
-            route=self.lib.import_zip(path);self.items.append(route);self.select(len(self.items)-1);self.status.set('已导入独立路线，采集进度从零开始。')
+    def export_home_route(self, area, name, selected):
+        self.export_route(self.catalog_route(area, name, selected), self.home)
 
-    def configure(self):
+    def export_route(self, route, parent):
+        pts = route['points']
+        n = sum(len(p['images']) for p in pts)
+        summary = (f"{route['name']}\n{len(pts)} 个有序点位，{n} 张关联参考图\n地图包 "
+                   f"{route['map']['id']} @ {route['map']['version']}\n\n请检查附图内的个人信息，并确认具有分享权限。")
+        if not messagebox.askokcancel('分享预览', summary, parent=parent):
+            return
+        path = filedialog.asksaveasfilename(parent=parent, defaultextension='.zip', filetypes=[('路线 ZIP','*.zip')])
+        if not path:
+            return
+        try:
+            self.lib.export_zip(route, path)
+        except (OSError, ValueError) as exc:
+            messagebox.showerror('导出失败', str(exc), parent=parent)
+            return
+        self.status.set('已导出路线 ZIP。')
+
+    def import_home_route(self):
+        if self.import_route(self.home):
+            self.show_legacy()
+
+    def import_route(self, parent=None):
+        parent = self.root if parent is None else parent
+        path = filedialog.askopenfilename(parent=parent, filetypes=[('路线 ZIP','*.zip')])
+        if not path:
+            return False
+        try:
+            summary = self.lib.preview_zip(path)
+            if parent is not self.root:
+                summary += '\n\n导入后将在原规划器显示新路线，当前首页草稿会保留。'
+            if not messagebox.askokcancel('导入预览', summary, parent=parent):
+                return False
+            route = self.lib.import_zip(path)
+        except (ValueError, OSError) as exc:
+            messagebox.showerror('导入失败', str(exc), parent=parent)
+            return False
+        self.items.append(route)
+        self.select(len(self.items)-1)
+        self.status.set('已导入独立路线，采集进度从零开始。')
+        return True
+
+    def configure(self, parent=None):
         from settings_ui import configure
-        configure(self.root,self.settings,self.save_settings)
+        configure(self.root if parent is None else parent, self.settings, self.save_settings)
 
     def navigate(self,replay,return_home=False):
         from overlay import Navigator

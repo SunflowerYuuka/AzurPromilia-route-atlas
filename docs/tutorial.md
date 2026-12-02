@@ -44,7 +44,15 @@
 
 在你信任的 AI 环境中，可以用 `python -c "import sys; print(sys.executable)"` 查看解释器位置，再把该路径交给安装器。验证会运行这个解释器并加载其中的软件包，因此不要选别人发来的未知环境。检查不等于安装：不会对所选环境执行 `pip install`、升级依赖或修改系统 PATH。有 torch 也不一定能复用，还要能运行界面并使用已校验的模型完成推理。脚本会先检查本工具已安装的环境；检查通过时直接回车即可沿用。想改用其他环境时选择「重新选择」→「检查我已有的 Python 环境」，填写所选解释器和本地模型路径（已有本工具的权重时可按提示留空）。看到 CUDA 或 CPU 检查结果后，只有输入 `USE` 才登记这次选择；不确认就返回，不替换原配置。
 
-**新版私有环境安装：选择镜像后再确认下载。** 镜像菜单直接回车或输入 `1` 使用官方源，`2` 清华、`3` 中科大、`4` 阿里云、`5` 华为云，`6` 自定义 HTTPS PyPI simple 地址。仅普通 PyPI 依赖使用所选镜像，Python、CPU/CUDA 版 torch 和模型仍从各自固定来源下载。在最后的安装确认提示处输入 `install`、`INSTALL`、`-y`、`y` 或 `yes` 均可继续，不区分大小写；直接回车则取消。`-y` 是在提示处输入的回答，不是跳过确认的命令行参数。
+**新版私有环境安装：选择镜像后再确认下载。** 镜像菜单直接回车或输入 `1` 使用官方源，`2` 清华、`3` 中科大、`4` 阿里云、`5` 华为云，`6` 自定义 HTTPS PyPI simple 地址。仅普通 PyPI 依赖使用所选镜像，Python 和模型有独立的来源选择；CPU/CUDA 版 torch 仍从锁定的官方地址下载。在最后的安装确认提示处输入 `install`、`INSTALL`、`-y`、`y` 或 `yes` 均可继续，不区分大小写；直接回车则取消。`-y` 是在提示处输入的回答，不是跳过确认的命令行参数。
+
+### Python 下载慢：单独选择发行镜像
+
+私有环境需要的是 **CPython 3.12.10 Windows x64 完整 ZIP**（带 Tk），不是 embeddable ZIP、安装 EXE 或 PyPI 包。安装器优先复用已通过校验的缓存或完整的 `.part`。没有缓存时，在 **Python 来源** 菜单回车或选 `1` 仅使用 [Python 官方](https://www.python.org/ftp/python/3.12.10/python-3.12.10-amd64.zip)；选 `2`、`3`、`4` 分别直接使用 [清华 TUNA](https://mirrors.tuna.tsinghua.edu.cn/python/3.12.10/python-3.12.10-amd64.zip)、[中科大 USTC](https://mirrors.ustc.edu.cn/python/3.12.10/python-3.12.10-amd64.zip)、[南京大学 NJU](https://mirrors.nju.edu.cn/python/3.12.10/python-3.12.10-amd64.zip)。选 `5`、`6`、`7` 才授权在官方连接超时等网络故障后，分别向上述一个镜像重试一次。选择来源不等于同意安装；PyPI、torch 和模型来源不受影响。
+
+每个来源必须提供同一份 **32,399,361 字节**的文件，SHA-256 为 `8649692de846c56a7189d6dae5c322ab20deb1b5908b6f39426b62a36f39415d`。大小、哈希不符或发生重定向都会停止，不会改从其他镜像下载。可先运行 `powershell.exe -ExecutionPolicy Bypass -File .\Install-LoFTR.ps1 -Device cpu -PythonSource official-then-tuna -DryRun` 预览，不会下载或写入。
+
+### 模型下载来源
 
 **卡在 `Verifying/installing loftr-checkpoint`？** 这一行对应模型，不是 torch。切换 PyPI 镜像不会改变模型来源。v0.2.2 会检查 `%USERPROFILE%\.cache\torch\hub\checkpoints\loftr_outdoor.ckpt`；大小和 SHA-256 都与锁文件一致时，确认安装后会复制到专用缓存，无需联网下载模型，也不会修改原文件。如果没有可复用的模型，可以单独选择模型来源。Hugging Face 连接失败时，推荐选择 [CVUT 独立模型站](https://cmp.felk.cvut.cz/~mishkdmy/models/loftr_outdoor.ckpt)，或在安装前选择「官方连接失败后从 CVUT 重试」。HF-Mirror 也是备用入口，但可能跳转回 Hugging Face，不能保证绕过官方站连接问题。换来源只影响模型，不会重新下载已校验的 torch。无法联网的电脑也可提前从另一台电脑拷贝该文件到上述 Torch Hub 路径。模型固定为 46,341,978 字节，SHA-256 为 `21f5bec5968178e8bc8b7633441836fe5de4f47d861dd2cd7dc38e271b0479ec`；校验不符请勿使用。
 

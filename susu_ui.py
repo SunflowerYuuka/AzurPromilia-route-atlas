@@ -13,12 +13,14 @@ SITE = 'https://lsxy.susudesu.com/'
 
 
 def choose_points(parent, areas, on_create, *, on_navigate=None, on_legacy=None, on_exit=None,
-                  is_explored=None, on_explored=None, on_mark_route=None):
+                  is_explored=None, on_explored=None, on_mark_route=None,
+                  on_import=None, on_export=None, on_settings=None):
     """Open a picker; on success pass the area, trimmed name and ordered point dicts."""
     if not areas:
         messagebox.showinfo('素素地图', '暂无可用区域。', parent=parent)
         return None
-    return _Picker(parent, areas, on_create, on_navigate, on_legacy, on_exit, is_explored, on_explored, on_mark_route)
+    return _Picker(parent, areas, on_create, on_navigate, on_legacy, on_exit, is_explored, on_explored, on_mark_route,
+                   on_import, on_export, on_settings)
 
 
 def _listbox(parent, height):
@@ -65,7 +67,8 @@ def _draw_cover(event):
 
 
 class _Picker(tk.Toplevel):
-    def __init__(self, parent, areas, on_create, on_navigate, on_legacy, on_exit, is_explored, on_explored, on_mark_route):
+    def __init__(self, parent, areas, on_create, on_navigate, on_legacy, on_exit, is_explored, on_explored, on_mark_route,
+                 on_import, on_export, on_settings):
         super().__init__(parent)
         self.title('素素地图 · 路线首页')
         self.on_navigate = on_navigate
@@ -97,8 +100,18 @@ class _Picker(tk.Toplevel):
         cover = tk.Canvas(panel, height=76, background='#dfeff9', highlightthickness=0)
         cover.grid(row=0, column=0, columnspan=2, sticky='ew', pady=(0, 10))
         cover.bind('<Configure>', _draw_cover)
-        self.legacy_button = ttk.Button(cover, text='原规划器', command=on_legacy or self.destroy)
-        self.legacy_button.place(relx=1, x=-16, rely=.5, anchor='e')
+        toolbar = ttk.Frame(cover)
+        toolbar.place(relx=1, x=-12, rely=.5, anchor='e')
+        self.on_export = on_export
+        for label, callback in [('导入 ZIP', on_import), ('导出 ZIP', self._export), ('设置', on_settings)]:
+            button = ttk.Button(toolbar, text=label, command=callback)
+            button.pack(side='left', padx=2)
+            if label == '导出 ZIP':
+                self.export_button = button
+            elif callback is None:
+                button.state(['disabled'])
+        self.legacy_button = ttk.Button(toolbar, text='原规划器', command=on_legacy or self.destroy)
+        self.legacy_button.pack(side='left', padx=2)
 
         map_panel = ttk.Frame(panel, padding=10, style='Card.TFrame')
         map_panel.grid(row=1, column=0, sticky='nsew', padx=(0, 10))
@@ -488,6 +501,12 @@ class _Picker(tk.Toplevel):
         self.navigate_button.state(['!disabled' if self.chosen and self.on_navigate else 'disabled'])
 
         self.mark_route_button.state(['!disabled' if self.chosen and self.on_mark_route else 'disabled'])
+
+        self.export_button.state(['!disabled' if self.chosen and self.on_export else 'disabled'])
+
+    def _export(self):
+        if self.chosen and self.on_export:
+            self.on_export(self.area, self.route_name.get().strip() or '临时路线', list(self.chosen))
 
     def _mark_route(self):
         msg = self.on_mark_route(self.area, self.route_name.get().strip() or '当前路线', self.chosen, self)
