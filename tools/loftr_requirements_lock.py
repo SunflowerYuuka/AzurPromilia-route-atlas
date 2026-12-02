@@ -31,9 +31,17 @@ def _unique_fields(pairs):
 
 
 def _mirror_origin(value):
-    if not isinstance(value, str) or not re.fullmatch(r'https://[A-Za-z0-9.-]+(?::443)?/?', value):
-        raise ValueError('mirror must be an HTTPS origin without credentials, query or path')
-    return value.rstrip('/')
+    if not isinstance(value, str) or any(c.isspace() or ord(c) < 32 or c == '\\\\' for c in value):
+        raise ValueError('mirror must be a valid HTTPS simple-index URL')
+    parsed = urlsplit(value)
+    if (parsed.scheme != 'https' or not parsed.hostname or parsed.username is not None
+            or parsed.password is not None or parsed.query or parsed.fragment
+            or parsed.port not in (None, 443) or parsed.hostname.lower() == 'files.pythonhosted.org'):
+        raise ValueError('mirror must be an HTTPS simple-index origin without credentials, query or fragment')
+    if parsed.path not in ('', '/') and parsed.path.rstrip('/').split('/')[-1].lower() != 'simple':
+        raise ValueError('mirror path must be the PyPI simple-index root')
+    return value.rstrip('/') + '/'
+
 
 
 def load_lock(path: Path, mirror_url: str | None = None) -> list[LockedArtifact]:
@@ -71,7 +79,7 @@ def load_lock(path: Path, mirror_url: str | None = None) -> list[LockedArtifact]
             if not filename.startswith(f"{name.replace('-', '_')}-{version}-"):
                 raise ValueError(f'wheel filename does not match {name} {version}')
             if mirror:
-                url = mirror + urlsplit(url).path
+                url = mirror.rstrip('/') + urlsplit(url).path
         artifacts.append(LockedArtifact(name, version, url, digest, size, source))
     return artifacts
 

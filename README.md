@@ -10,7 +10,7 @@
 
 ## 在 Windows 上启动
 
-**Windows x64 便携版**　从[发布页面](https://github.com/SunflowerYuuka/AzurPromilia-route-atlas/releases/latest)下载 `AzurPromilia-Route-Atlas-Windows-x64.zip`，解压后双击同名 EXE。首次启动需要几秒钟展开内置运行库。
+**Windows x64 便携版**　从 [v0.2.0 发布页面](https://github.com/SunflowerYuuka/AzurPromilia-route-atlas/releases/tag/v0.2.0) 下载 `AzurPromilia-Route-Atlas-Windows-x64.zip`，解压后双击同名 EXE。首次启动需要几秒钟展开内置运行库。
 
 从源码运行时，安装带 Tk 的 Python 3.11 或更高版本，在项目目录执行以下命令。
 
@@ -41,19 +41,19 @@ python app.py
 
 当前快照包含新芽山谷、弗利斯城邦、夏露露村和家园。8,425 个点位使用来自素素地图的图标，91 处保留原站上下箭头。箭头表达原站的位置提示。按图标查询和规划均可以离线操作。[数据来源及转换说明](assets/susu/NOTICE.md)
 
-定位读取前台游戏客户区小地图的可见像素。推荐使用与样例一致的 1920×1080 无边框布局。切出游戏或定位失效时会暂停或冻结显示。新芽山谷沿岸通过了自有录屏回放核验，其余区域的实机精度仍需验证。录屏回放可以通过文件选择器选择自己有权使用的视频。开发者可用 `python -B -m unittest discover -s tests -v` 运行测试，录屏用例另需提供本地素材。
+定位读取前台游戏客户区小地图的可见像素。可启用随窗口缩放取景，以 1920×1080 为参考；关闭时坐标按游戏客户区像素填写。切出游戏或定位失效时会暂停或冻结显示。新芽山谷沿岸通过了自有录屏回放核验，其余区域的实机精度仍需验证。录屏回放可以通过文件选择器选择自己有权使用的视频。开发者可用 `python -B -m unittest discover -s tests -v` 运行测试，录屏用例另需提供本地素材。
 
-### 实验：SIFT 候选 + LoFTR 局部验证（v0.2.0）
+### 实验：SIFT 候选 + LoFTR 局部验证（v0.2.1）
 
-完整解压便携 ZIP 后双击 `AzurPromilia-LoFTR-Trial.exe`；请保留同层 `loftr-runtime` 文件夹。普通 EXE 和试验 EXE 都是 Windows 图形程序，不调用 CMD。普通模式无需安装 Python；试验入口另外需要本机的深度学习环境及权重，不会自动下载。
+从 [v0.2.1 发布页](https://github.com/SunflowerYuuka/AzurPromilia-route-atlas/releases/tag/v0.2.1) 下载并完整解压 `AzurPromilia-LoFTR-Installer-0.2.1.zip`。只用普通模式可直接双击 `AzurPromilia-Route-Atlas-Windows-x64.exe`，无需安装环境；要用 LoFTR，先双击 `Install-LoFTR.cmd`。安装器先显示固定下载源、约 2.56 GiB 的下载上限、用户专属安装目录和 NVIDIA 驱动前提，输入 `INSTALL` 才会开始下载。镜像地址提示处直接回车即使用官方源；也可以输入清华镜像 `https://pypi.tuna.tsinghua.edu.cn/simple/`。镜像只服务普通 PyPI wheels，不会改变 Python、PyTorch CUDA 或模型来源。安装器将 CPython 3.12.10 和锁定依赖装入 `%LOCALAPPDATA%\AzurPromiliaNavigator-LoFTR\runtime`，不需要管理员权限，不修改系统 PATH、注册表或其他 Python 环境。之后双击 `AzurPromilia-LoFTR-Trial.exe`。建议首次安装前在用户目录所在磁盘预留至少 10 GiB。安装失败可重新运行安装器；已校验的下载可以复用，旧构建不会自动删除，也不会替换普通版数据。当前不提供自动卸载器。
 
-在装有 Tk、项目依赖、PyTorch 和 `kornia` 的 Python 环境中运行 [Start-LoFTR.vbs](Start-LoFTR.vbs)。可设置 `AZUR_LOFTR_PYTHON` 指定解释器，`AZUR_LOFTR_WEIGHTS` 指定本机可信的 outdoor checkpoint，`AZUR_LOFTR_DEVICE` 指定 `cuda`（推荐）或 `cpu`。启动脚本默认查找 PyTorch 缓存中的 `loftr_outdoor.ckpt`；应用不会联网下载模型或上传画面。[官方权重及许可](https://huggingface.co/kornia/loftr)；本次权重 SHA-256 为 `21f5bec5968178e8bc8b7633441836fe5de4f47d861dd2cd7dc38e271b0479ec`。普通启动未设置权重时沿用原算法。已发布 EXE 不含深度学习环境。
+启动时会先在私有 Python 环境检查 Tk、CUDA 和真实 LoFTR 推理。CUDA 不可用时可以取消，或明确选择较慢且非实时的 CPU 实验模式；导航 HUD 会标明设备。应用不会下载模型或上传小地图画面。模型使用固定 SHA-256 `21f5bec5968178e8bc8b7633441836fe5de4f47d861dd2cd7dc38e271b0479ec`。[官方权重及许可](https://huggingface.co/kornia/loftr)。
 
-仅在素素区域地图的常规定位无候选时启用。地形特征及湖岸结构提名几个可能位置，LoFTR 在原小地图上检查这些地图块；证据不够、两个相似位置无法区分时仍冻结。实验仍按北向小地图和当前 HUD 比例工作。`python tools/dense_replay.py 录像.mp4 --weights 权重.ckpt --device cuda` 可对同一批帧比较接受率、首定位、最长失锁和处理延时。接受率不是定位准确率。
+仅在素素区域地图的常规定位无候选时启用。地形特征及湖岸结构提名几个可能位置，LoFTR 在原小地图上检查这些地图块；证据不够、两个相似位置无法区分时仍冻结。实验仍按北向小地图定位。`python tools/dense_replay.py 录像.mp4 --weights 权重.ckpt --device cuda` 可对同一批帧比较接受率、首定位、最长失锁和处理延时。接受率不是定位准确率。
 
 ## 隐私与分享
 
-路线、探索记录和主动添加的附图默认保存在 `%LOCALAPPDATA%\AzurPromiliaNavigator`。导出 ZIP 包含所选路线的点位、说明和附图。公开分享前，请打开附图逐张检查 UID、聊天、角色名、桌面通知和水印，也请检查路线名称与说明。向维护者报告问题时，建议使用新建的演示路线和裁剪过的截图。
+普通模式的路线、探索记录和主动添加的附图默认保存在 `%LOCALAPPDATA%\AzurPromiliaNavigator`；LoFTR 模式使用独立的 `%LOCALAPPDATA%\AzurPromiliaNavigator-LoFTR`。需要跨模式使用同一条路线时，请导出后再导入。导出 ZIP 包含所选路线的点位、说明和附图。公开分享前，请打开附图逐张检查 UID、聊天、角色名、桌面通知和水印，也请检查路线名称与说明。向维护者报告问题时，建议使用新建的演示路线和裁剪过的截图。
 
 ## 署名、素材许可与发布风险
 

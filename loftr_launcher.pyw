@@ -1,47 +1,51 @@
-"""Windowed LoFTR bootstrap; no shell, console Python or automatic downloads."""
-import ctypes
+"""GUI launcher for the private runtime provisioned by Install-LoFTR.cmd."""
 import os
-from pathlib import Path
-import shutil
-import subprocess
 import sys
-import tkinter as tk
-from tkinter import filedialog, messagebox
+from pathlib import Path
+
+# Running this source entry point must not write __pycache__ beside the app.
+sys.dont_write_bytecode = True
+from loftr_startup import INSTALL, ROOT, launch, load_installed_runtime, payload_paths
+
+
+def _paths():
+    frozen = bool(getattr(sys, 'frozen', False))
+    release = Path(sys.executable if frozen else __file__).resolve().parent
+    return payload_paths(release, frozen)
+
+
+def resolve_runtime(local_app_data=None):
+    local = local_app_data or os.environ.get('LOCALAPPDATA')
+    if not local or not Path(local).is_absolute():
+        raise RuntimeError(f'找不到本机用户数据目录。{INSTALL}')
+    return load_installed_runtime(Path(local) / ROOT, _paths()[1])
 
 
 def main():
-    root = tk.Tk(); root.withdraw()
+    import tkinter as tk
+    from tkinter import messagebox
+    root = tk.Tk()
+    root.withdraw()
     try:
-        frozen = getattr(sys, 'frozen', False)
-        folder = Path(sys.executable if frozen else __file__).resolve().parent
-        entry = (folder / 'loftr-runtime' if frozen else folder) / 'app.py'
-        if not entry.is_file():
-            raise ValueError('请完整解压 ZIP，并保留旁边的 loftr-runtime 目录。')
-        env = os.environ.copy()
-        configured = env.get('AZUR_LOFTR_PYTHON')
-        config = folder / '.loftr-python.local'
-        if not configured and config.is_file():
-            configured = config.read_text(encoding='utf-8-sig').strip()
-        runtimes = [Path(configured)] if configured else [Path.home()/'miniconda3/envs/manga-env/pythonw.exe', Path(sys.prefix)/'pythonw.exe']
-        runtime = next((p.with_name('pythonw.exe') for p in runtimes if p.with_name('pythonw.exe').is_file()), None)
-        if runtime is None:
-            chosen = filedialog.askopenfilename(parent=root, title='选择已安装 torch 和 kornia 的 pythonw.exe', filetypes=[('Windows Python','pythonw.exe')])
-            if not chosen: return 0
-            runtime=Path(chosen)
-        weights = Path(env.get('AZUR_LOFTR_WEIGHTS') or Path.home()/'.cache/torch/hub/checkpoints/loftr_outdoor.ckpt')
-        if not weights.is_file():
-            chosen = filedialog.askopenfilename(parent=root,title='选择可信的 LoFTR outdoor 权重',filetypes=[('LoFTR checkpoint','*.ckpt *.pth')])
-            if not chosen: return 0
-            weights=Path(chosen)
-        env['AZUR_LOFTR_WEIGHTS']=str(weights);env.setdefault('AZUR_LOFTR_DEVICE','cuda');env.setdefault('AZUR_NAV_DATA',str(Path(env['LOCALAPPDATA'])/'AzurPromiliaNavigator-LoFTR-Trial'))
-        if frozen:
-            # Never mix the portable bootloader DLL search path with external Python.
-            ctypes.windll.kernel32.SetDllDirectoryW(None)
-        code=subprocess.run([str(runtime),'-B',str(entry)],env=env,cwd=entry.parent,creationflags=subprocess.CREATE_NO_WINDOW).returncode
-        if code: raise RuntimeError(f'实验环境启动失败（{code}）。请检查所选 Python 环境和权重。')
-        return 0
+        runtime = resolve_runtime()
+        if os.name == 'nt' and getattr(sys, 'frozen', False):
+            # PyInstaller prepends its extraction directory to the OS DLL search
+            # path. External pythonw must not load the launcher's Python/Tcl DLLs.
+            import ctypes
+            if not ctypes.windll.kernel32.SetDllDirectoryW(None):
+                raise OSError('无法隔离私有 Python DLL 路径')
+        return launch(runtime, _paths()[0], lambda warning: messagebox.askokcancel(
+            'LoFTR · 切换到 CPU？', warning, default=messagebox.CANCEL,
+            icon=messagebox.WARNING, parent=root))
     except Exception as exc:
-        messagebox.showerror('LoFTR 试验版',str(exc), parent=root);return 1
-    finally: root.destroy()
+        message = str(exc)
+        if 'Install-LoFTR.cmd' not in message:
+            message += f'\n{INSTALL}'
+        messagebox.showerror('LoFTR 启动失败', message, parent=root)
+        return 1
+    finally:
+        root.destroy()
 
-if __name__=='__main__': sys.exit(main())
+
+if __name__ == '__main__':
+    raise SystemExit(main())

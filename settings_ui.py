@@ -37,7 +37,15 @@ def configure(parent, settings, save):
             if len(set(parse_key(v) for v in keys.values()))!=len(actions):raise ValueError('快捷键不能重复')
             if any(parse_key(v) in set(map(parse_key, EXIT_KEYS)) for k,v in keys.items() if k!='close'):
                 raise ValueError('F12 和 Ctrl+Shift+Q 已保留用于停止导航')
-            settings.update(roi=roi,geometry=data['geometry'],opacity=opacity,keys=keys,game_title=data['game_title']);save();win.destroy()
+            settings.update(roi=roi,roi_auto=auto.get(),geometry=data['geometry'],opacity=opacity,keys=keys,game_title=data['game_title']);save();win.destroy()
         except (ValueError,OSError) as exc:messagebox.showerror('设置未保存',str(exc),parent=win)
-    ttk.Button(panel,text='保存',command=commit).grid(row=len(values),column=1,sticky='e',pady=8)
+    auto=tk.BooleanVar(value=settings.get('roi_auto',tuple(settings.get('roi',ROI))==tuple(ROI)))
+    scale_hint=ttk.Label(panel,text='')
+    scale_hint.grid(row=len(values),column=1,sticky='w')
+    def update_scale_hint(*_):
+        scale_hint.configure(text='随窗口缩放（坐标按 1920×1080 填写）' if auto.get() else '固定取景坐标（按客户区像素填写）')
+    auto.trace_add('write',update_scale_hint)
+    ttk.Checkbutton(panel,text='随窗口缩放取景',variable=auto).grid(row=len(values),column=0,sticky='w')
+    update_scale_hint()
+    ttk.Button(panel,text='保存',command=commit).grid(row=len(values)+1,column=1,sticky='e',pady=8)
     win.grab_set()

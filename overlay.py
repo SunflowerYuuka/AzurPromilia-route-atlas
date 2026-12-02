@@ -160,9 +160,19 @@ def _intersection(a, b):
     return max(a[0], b[0]) < min(a[2], b[2]) and max(a[1], b[1]) < min(a[3], b[3])
 
 
+def client_roi(roi, size, auto_scale=True):
+    """Top-left HUD anchors, in physical client pixels (not window borders)."""
+    factor = min(size[0]/1920, size[1]/1080) if auto_scale else 1.
+    x,y,w,h = (round(v*factor) for v in roi)
+    if min(w,h)<40 or min(x,y)<0 or x+w>size[0] or y+h>size[1]:
+        raise ValueError('已暂停 · 窗口过小或取景越界，请调整窗口或导航设置')
+    return x,y,w,h
+
+
 class LiveSource:
-    def __init__(self, roi, title):
+    def __init__(self, roi, title, auto_scale=True):
         self.roi = roi
+        self.auto_scale = auto_scale
         self.title = [str(title)] if title else ['蓝色星原', 'Azur Promilia', 'AzurPromilia']
         self.handle = self.size = None
         if not WINDOWS:
@@ -181,13 +191,11 @@ class LiveSource:
         if not client_rect(handle, ctypes.byref(rect)) or not screen_point(handle, ctypes.byref(origin)):
             raise ValueError('已暂停 · 获取客户区失败')
         size = rect.right, rect.bottom
-        x, y, w, h = self.roi
-        if x+w > size[0] or y+h > size[1]:
-            raise ValueError('已暂停 · 小地图取景超出客户区')
-        if self.handle is None:
-            self.handle, self.size = handle, size
-        if (self.handle, self.size) != (handle, size):
-            raise ValueError('已暂停 · 游戏窗口或尺寸已变，请重新校准后启动')
+        x, y, w, h = client_roi(self.roi, size, self.auto_scale)
+        changed = self.handle is not None and (self.handle, self.size) != (handle, size)
+        self.handle, self.size = handle, size
+        if changed:
+            raise ValueError('取景已更新 · 正在重新定位')
         left, top = origin.x+x, origin.y+y
         box = left, top, left+w, top+h
         if any(_intersection(box, region) for region in excluded):
@@ -241,6 +249,13 @@ class ReplaySource:
         self.video.release()
 
 
+def tracking_profile(area, env):
+    """Describe the selected tracker without loading its optional runtime."""
+    if not area or not env.get('AZUR_LOFTR_WEIGHTS'):
+        return '', .16
+    return ('LoFTR CUDA', .16) if env.get('AZUR_LOFTR_DEVICE') == 'cuda' else ('LoFTR CPU 慢速', .8)
+
+
 def _tracking_worker(settings, shared, stop, results, map_size):
     source = None
     sample_start = None
@@ -256,8 +271,9 @@ def _tracking_worker(settings, shared, stop, results, map_size):
         if len(roi) != 4 or min(roi[:2]) < 0 or min(roi[2:]) <= 0:
             raise ValueError('无效的小地图取景范围')
         video = settings.get('video')
-        source = ReplaySource(video, roi) if video else LiveSource(roi, settings.get('game_title'))
+        source = ReplaySource(video, roi) if video else LiveSource(roi, settings.get('game_title'), settings.get('roi_auto', roi == tuple(ROI)))
         area = settings.get('susu_area')
+        _, sample_interval = tracking_profile(area, os.environ)
         if area:
             from susu_tracker import tracker_for
             weights = os.environ.get('AZUR_LOFTR_WEIGHTS')
@@ -292,7 +308,7 @@ def _tracking_worker(settings, shared, stop, results, map_size):
                 tracker.update(np.empty((0, 0, 3), dtype=np.uint8), start)
                 lost = None
                 publish(None, str(exc), 0)
-            stop.wait(max(.005, .16 - (time.monotonic()-start)))
+            stop.wait(max(.005, sample_interval - (time.monotonic()-start)))
     except Exception as exc:
         publish(None, f'导航已暂停 · {exc}', 0)
     finally:
@@ -564,6 +580,9 @@ class Navigator:
         c.create_rectangle(0, 0, w, 44, fill=HUD_BAR, outline='')
         c.create_rectangle(0, 0, 3, 44, fill=status_color, outline='')
         mode = '回放' if self.settings.get('video') else '实机'
+        engine, _ = tracking_profile(self.settings.get('susu_area'), os.environ)
+        if engine:
+            mode = f'{engine} · {mode}'
         stats = f'  {self.metrics["hz"]:.1f} Hz · P95 {self.metrics["p95_ms"]:.0f} ms' if trusted and self.metrics['hz'] else ''
         close_width = min(52, w) if self.interactive else 0
         votes = f'  {self.votes} 票' if self.votes else ''
