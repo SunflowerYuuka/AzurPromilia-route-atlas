@@ -99,6 +99,15 @@ class LockTests(unittest.TestCase):
             with self.subTest(name=name), self.assertRaises(ValueError):
                 load_lock(self.write([self.artifact(name)]))
 
+    def test_python_runtime_is_full_official_31210_archive(self):
+        lock_path = Path(__file__).resolve().parents[1] / 'requirements-loftr-win.txt'
+        doc = json.loads(lock_path.read_text(encoding='utf-8'))
+        python = next(row for row in doc['artifacts'] if row['name'] == 'python-embed')
+        self.assertEqual(python['source'], 'python')
+        self.assertEqual(python['url'], 'https://www.python.org/ftp/python/3.12.10/python-3.12.10-amd64.zip')
+        self.assertEqual(python['sha256'], '8649692de846c56a7189d6dae5c322ab20deb1b5908b6f39426b62a36f39415d')
+        self.assertEqual(python['size'], 32399361)
+
     def test_lock_file_has_exact_runtime_and_immutable_sources(self):
         lock_path = Path(__file__).resolve().parents[1] / 'requirements-loftr-win.txt'
         records = load_lock(lock_path)
@@ -107,7 +116,7 @@ class LockTests(unittest.TestCase):
         self.assertIn('torch', by_name)
         self.assertIn('loftr-checkpoint', by_name)
         self.assertTrue(all(r.size > 0 and len(r.sha256) == 64 for r in records))
-        self.assertIn('3.12.10-embed-amd64.zip', lock_path.read_text(encoding='utf-8'))
+        self.assertIn('3.12.10-amd64.zip', lock_path.read_text(encoding='utf-8'))
 
 
 if __name__ == '__main__':
