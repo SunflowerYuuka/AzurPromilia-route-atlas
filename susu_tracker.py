@@ -106,7 +106,11 @@ class SusuTracker:
         canonical = cv2.resize(frame, (180, 180))
         mask = canonical_mask(terrain_mask, frame.shape)
         self.motion.advance(canonical, frame.shape, mask)
-        if self.recording is not None and (self.dense_fallback is None or t >= self.next_recording_probe):
+        # The regional paths involve native RGB as well as resized RGB. An
+        # excluded native pixel makes them ineligible regardless of sampling.
+        regional_eligible = terrain_mask is None or bool(np.all(np.asarray(terrain_mask) > 0))
+        if self.recording is not None and (not regional_eligible or self.dense_fallback is None
+                                           or t >= self.next_recording_probe):
             def accept_recording(local, recording_scale):
                 xy = tuple((RECORDING_TO_VALLEY @ (*local, 1.)).tolist())
                 scale = recording_scale * math.hypot(*RECORDING_TO_VALLEY[:, 0])
@@ -124,11 +128,12 @@ class SusuTracker:
                 return self.position, False, votes
             # Outside the small reference area, three global template searches
             # cost more than local verification. Probe periodically, not every frame.
-            self.next_recording_probe = t + 4.
+            if regional_eligible:
+                self.next_recording_probe = t + 4.
         # SIFT's CLAHE/pyramid and LoFTR's proposal, receptive field and
         # attention have no exact per-pixel exclusion contract. Abstain on
         # this capture rather than manufacture evidence from filled pixels.
-        if mask is not None and not mask.all():
+        if not regional_eligible:
             self.pending, self.locked = None, False
             return self.position, False, 0
         xy, votes, scale = self._terrain(canonical)

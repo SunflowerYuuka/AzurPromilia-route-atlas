@@ -22,10 +22,26 @@ def canonical_mask(mask, shape):
     mask = np.asarray(mask)
     if mask.shape != tuple(shape[:2]):
         raise ValueError('地形遮罩与小地图取景尺寸不符')
-    usable = np.float32(mask > 0)
-    if usable.shape != (180, 180):
-        usable = cv2.resize(usable, (180, 180), interpolation=cv2.INTER_LINEAR)
-    return np.uint8(usable == 1.)
+    usable = mask > 0
+    if usable.shape == (180, 180):
+        return np.uint8(usable)
+
+    # Preserve every native hole in its output pixel area, even when a
+    # downsample skips that input pixel. Also cover all bilinear RGB taps
+    # (on upscale these can extend beyond the output pixel's native area).
+    def bounds(size):
+        i = np.arange(180, dtype=np.int64)
+        center = (2*i + 1)*size - 180  # native center coordinate / 360
+        lo = np.minimum(i*size//180, center//360)
+        hi = np.maximum(((i+1)*size+179)//180, (center+359)//360+1)
+        return np.maximum(0, lo), np.minimum(size, hi)
+
+    y0, y1 = bounds(usable.shape[0])
+    x0, x1 = bounds(usable.shape[1])
+    excluded = cv2.integral(np.uint8(~usable))
+    count = (excluded[y1[:, None], x1] - excluded[y0[:, None], x1]
+             - excluded[y1[:, None], x0] + excluded[y0[:, None], x0])
+    return np.uint8(count == 0)
 
 
 # Integer-aligned windows avoid an unobservable subpixel/pyramid footprint.

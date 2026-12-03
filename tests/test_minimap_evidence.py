@@ -61,6 +61,21 @@ class MotionEvidenceTests(unittest.TestCase):
         gate.check((100, 200), 0, None, 1.75)
         self.assertTrue(gate.check((150, 200), .2, None, 1.75))
 
+    def test_canonical_mask_preserves_downsampled_holes_and_interpolation_footprint(self):
+        from minimap_evidence import canonical_mask
+        native = np.ones((540, 540), np.uint8)
+        native[270, 270] = 0
+        self.assertFalse(canonical_mask(native, (540, 540, 3))[90, 90])
+        native = np.ones((100, 320), np.uint8)
+        native[57, 179] = 0
+        # Linear interpolation of a one-pixel indicator shows every canonical
+        # pixel whose RGB could depend on the excluded native pixel.
+        footprint = cv2.resize(np.float32(native == 0), (180, 180)) > 0
+        self.assertTrue(footprint.any())
+        usable = canonical_mask(native, (100, 320, 3))
+        self.assertFalse(usable[footprint].any())
+        self.assertTrue(usable[0, 0])
+
     def test_excluded_pixels_cannot_affect_translation(self):
         from minimap_evidence import estimate_translation
         moved = translated(self.frame, -19, 9)

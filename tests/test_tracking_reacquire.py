@@ -62,6 +62,30 @@ class TrackingReacquireTests(unittest.TestCase):
         self.assertTrue(votes.called)
         self.assertFalse(votes.call_args.kwargs['usable'][35:45, 40:50].any())
 
+    def test_native_hole_cannot_disappear_into_dense_fallback(self):
+        tracker = SusuTracker({'id': 'test', 'image': Path('unused')})
+        frame = np.repeat(np.repeat(self.frame, 3, 0), 3, 1)
+        mask = np.ones((540, 540), np.uint8)
+        mask[270, 270] = 0  # not a bilinear sampling center in a 3:1 resize
+        tracker.dense_fallback = lambda *_: ((1186., 1024.), 12)
+        with patch.object(tracker, '_terrain', return_value=(None, 0, MINIMAP_SCALE)):
+            tracker.update(frame, 0, terrain_mask=mask)
+            self.assertEqual(tracker.update(frame, .2, terrain_mask=mask)[:2], (None, False))
+
+    def test_masked_recording_miss_does_not_delay_clean_tile_reacquisition(self):
+        import cv2
+        tracker = SusuTracker({'id': 'test', 'image': Path('unused')})
+        tracker.recording = Tracker(scale=1.)
+        tracker.dense_fallback = lambda *_: self.fail('regional dense is ineligible with a mask hole')
+        gray = tracker.recording.map[230:410, 300:480]
+        frame = cv2.cvtColor(gray, cv2.COLOR_GRAY2RGB)
+        mask = np.ones((180, 180), np.uint8)
+        mask[72:108, 125:165] = 0
+        self.assertEqual(tracker.update(np.zeros_like(frame), 0, terrain_mask=mask)[:2], (None, False))
+        self.assertEqual(tracker.update(frame, .2, terrain_mask=mask)[:2], (None, False))
+        self.assertTrue(tracker.update(frame, .4, terrain_mask=mask)[1])
+        self.assertEqual(tracker.last_method, 'recording')
+
     def test_motion_history_uses_both_capture_masks(self):
         from minimap_evidence import MotionHistory
         history = MotionHistory()
