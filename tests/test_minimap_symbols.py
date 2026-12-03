@@ -151,6 +151,25 @@ class SymbolsTest(unittest.TestCase):
         self.assertTrue(result.trusted)
         self.assertIsNone(result.heading)
 
+    def test_invalid_persisted_calibration_path_preserves_raw_tracking(self):
+        for value in (123, ['profile.json']):
+            with self.subTest(value=value):
+                results = queue.Queue(maxsize=1)
+                source = Mock()
+                source.read.return_value = self.frame, 0
+                stop = Mock()
+                stop.is_set.side_effect = [False, True]
+                def update(rgb, _time):
+                    self.assertIs(rgb, self.frame)
+                    return (8, 9), True, 4
+                modules = {'vision': SimpleNamespace(Tracker=lambda: SimpleNamespace(update=update),
+                                                     ROI=(0, 0, 180, 180))}
+                with patch.dict(sys.modules, modules), patch.object(overlay, 'ReplaySource', return_value=source):
+                    overlay._tracking_worker({'video': 'fixture', 'minimap_symbols': value}, {'excluded': ()},
+                                             stop, results, (20, 20))
+                result = results.get_nowait()
+                self.assertEqual((result.position, result.trusted, result.heading), ((8., 9.), True, None))
+
 
 class LocalizationFallbackTest(unittest.TestCase):
     def test_mask_does_not_create_features(self):

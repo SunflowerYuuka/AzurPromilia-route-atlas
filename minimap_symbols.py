@@ -122,8 +122,10 @@ def _load_heading(root, size, entry):
 
 def load_calibration(path):
     """Load explicitly attested local samples; never look for or execute plugins/assets."""
-    if not path:
+    if path is None or path == '':
         return MinimapCalibration()
+    if not isinstance(path, (str, Path)):
+        raise ValueError('Minimap calibration path must be a string or Path')
     path = Path(path).resolve()
     with path.open('r', encoding='utf-8-sig') as handle:
         text = handle.read(65537)
