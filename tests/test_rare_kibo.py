@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 import tempfile
 import threading
@@ -78,8 +79,11 @@ def synthetic_profile(directory):
     # Artificial checker details on a purple diamond, no game art/measurements.
     root = Path(directory)
     profile = root / 'rare.json'
+    executable = root/'game'/'qa-game.exe'
+    executable.parent.mkdir()
+    executable.touch()
     data = {'version': 1, 'client_size': [240, 160], 'window_title': 'QA Game',
-            'window_executable': 'qa-game.exe'}
+            'window_executable': str(executable)}
     bodies = {}
     for channel, span in [('minimap', 13), ('viewport', 19)]:
         y, x = np.indices((span, span))
@@ -135,6 +139,15 @@ class TemplateTests(unittest.TestCase):
                 self.assertIs(channel.match(ordinary), False)
                 other = 'viewport' if name == 'minimap' else 'minimap'
                 self.assertIs(channel.match(scene(data[name]['size'], bodies[other])), False)
+
+    def test_game_executable_requires_explicit_absolute_resolved_path(self):
+        from rare_kibo import load_profile
+        with tempfile.TemporaryDirectory() as tmp:
+            path, data, _ = synthetic_profile(tmp)
+            data['window_executable'] = 'qa-game.exe'
+            path.write_text(json.dumps(data), encoding='utf-8')
+            with self.assertRaises(ValueError):
+                load_profile(path)
 
     def test_unsafe_unattested_or_unbounded_calibration_is_rejected(self):
         from rare_kibo import load_profile
@@ -245,6 +258,45 @@ class AudioTests(unittest.TestCase):
         finally:
             finish.set()
 
+    def test_automatic_cooldown_uses_playback_time_not_request_time(self):
+        from rare_kibo import SoundPlayer
+        with tempfile.TemporaryDirectory() as tmp:
+            path = str(make_wave(Path(tmp)/'slow.wav'))
+            now, played = [5.], []
+            def slow_load(_):
+                now[0] = 10.
+                return b'validated'
+            def record(_):
+                played.append(now[0])
+            class InlineThread:
+                def __init__(self, *, target, **kwargs):
+                    self.run = target
+                def start(self):
+                    self.run()
+            with (patch('rare_kibo.threading.Thread', InlineThread),
+                  patch('rare_kibo.time.monotonic', side_effect=lambda: now[0]),
+                  patch('rare_kibo._wave_bytes', side_effect=slow_load),
+                  patch('rare_kibo._custom_sound', side_effect=record)):
+                player = SoundPlayer()
+                player.request(path, lambda: True, automatic=True)
+                now[0] = 12.99
+                player.request('', lambda: True, automatic=True)
+                self.assertEqual(played, [10.])
+                now[0] = 13.
+                player.request('', lambda: True, automatic=True)
+                self.assertEqual(played, [10., 13.])
+
+    def test_loss_of_eligibility_during_failed_override_suppresses_fallback(self):
+        from rare_kibo import play_sound
+        with tempfile.TemporaryDirectory() as tmp:
+            path = make_wave(Path(tmp)/'alert.wav')
+            attempted = []
+            def fail(_):
+                attempted.append('custom')
+                raise RuntimeError('rejected')
+            play_sound(str(path), lambda: attempted.append('default'), fail, eligible=lambda: not attempted)
+            self.assertEqual(attempted, ['custom'])
+
     def test_loss_of_eligibility_suppresses_override_and_fallback(self):
         from rare_kibo import play_sound
         with tempfile.TemporaryDirectory() as tmp:
@@ -264,6 +316,28 @@ def descendants(widget):
 
 @unittest.skipUnless(overlay.WINDOWS, 'Windows HUD')
 class HudTests(unittest.TestCase):
+    def test_closing_hud_does_not_join_the_alert_worker(self):
+        root = tk.Tk()
+        self.addCleanup(root.destroy)
+        root.withdraw()
+        entered, release = threading.Event(), threading.Event()
+        def worker(settings, shared, stop):
+            entered.set()
+            release.wait(2)
+        with (patch.object(overlay, '_rare_worker', side_effect=worker),
+              patch.object(overlay, '_tracking_worker'), patch.object(overlay, '_keys_worker')):
+            nav = overlay.Navigator(root, {'points': [dict(x=10, y=10, name='x')]}, Image.new('RGB', (40, 40)),
+                                    None, None, lambda: None, {'rare_kibo_enabled': True})
+            try:
+                self.assertTrue(entered.wait(1))
+                now = time.monotonic()
+                nav.close()
+                self.assertLess(time.monotonic()-now, .4)
+                self.assertTrue(nav.rare_monitor_stop.is_set())
+            finally:
+                release.set()
+                nav.close()
+
     def test_slow_monitor_does_not_block_either_navigation_hud_mode(self):
         root = tk.Tk()
         self.addCleanup(root.destroy)
@@ -364,6 +438,45 @@ class MonitorTests(unittest.TestCase):
         self.assertEqual(sounds, [True])
         self.assertGreaterEqual(min(waits[:-1]), .25)
 
+    def test_stop_during_expensive_playback_validation_cancels_that_alert(self):
+        from rare_kibo import monitor
+        stop = threading.Event()
+        checks = 0
+        def validate():
+            nonlocal checks
+            checks += 1
+            if checks == 3:
+                stop.set()  # closing HUD during its audio-worker context validation
+            return True
+        times = iter((0., .25))
+        decisions = []
+        def sample():
+            return next(times), True, False, validate
+        monitor(stop, sample, lambda allowed: decisions.append(allowed()))
+        self.assertEqual(decisions, [False])
+
+    def test_nonblocking_monitor_slot_replaces_pending_and_cancels_old_work(self):
+        from rare_kibo import MonitorSlot
+        slot = MonitorSlot()
+        started, release, latest = threading.Event(), threading.Event(), threading.Event()
+        visited = []
+        def old(stop):
+            started.set()
+            release.wait(2)
+            visited.append(('old', stop.is_set()))
+        slot.start(old)
+        try:
+            self.assertTrue(started.wait(1))
+            slot.cancel()
+            slot.start(lambda stop: visited.append(('intermediate', stop.is_set())))
+            slot.start(lambda stop: (visited.append(('latest', stop.is_set())), latest.set()))
+            self.assertEqual(visited, [])
+        finally:
+            release.set()
+        self.assertTrue(latest.wait(1))
+        self.assertEqual(visited, [('old', True), ('latest', False)])
+        slot.cancel()
+
     @unittest.skipUnless(overlay.WINDOWS, 'Windows foreground capture')
     def test_alert_capture_uses_only_validated_game_client(self):
         from overlay import RareGameSource
@@ -371,8 +484,12 @@ class MonitorTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path, data, bodies = synthetic_profile(tmp)
             profile = load_profile(path)
-            state = {'handle': 7, 'title': 'QA Game', 'exe': 'qa-game.exe', 'size': (240, 160),
+            game_path = profile.window_executable
+            state = {'handle': 7, 'title': 'QA Game', 'exe': game_path, 'size': (240, 160),
                      'late_focus': False, 'late_title': False}
+            epoch = [0]
+            instance = [100]
+            unobstructed = [True]
             captured = []
             def read_client(hwnd, x, y, w, h):
                 captured.append((hwnd, x, y, w, h))
@@ -384,27 +501,42 @@ class MonitorTests(unittest.TestCase):
                 return scene(data[channel]['size'], bodies[channel])
             with (patch.object(overlay, 'foreground', side_effect=lambda: state['handle']),
                   patch.object(overlay, '_window_title', side_effect=lambda _: state['title']),
-                  patch.object(overlay, '_window_executable', side_effect=lambda _: state['exe'], create=True),
+                  patch.object(overlay, '_window_identity', side_effect=lambda _: (state['exe'], 10, instance[0])),
                   patch.object(overlay, '_client_geometry', side_effect=lambda _: (state['size'], (100, 50))),
+                  patch.object(overlay, '_alert_crop_still_visible', side_effect=lambda *_: unobstructed[0]),
                   patch.object(overlay, '_check_crop_visibility'), patch.object(overlay, '_grab_client_roi', side_effect=read_client),
                   patch.object(overlay, '_grab_roi', side_effect=AssertionError('alert used desktop DC'))):
-                source = RareGameSource(profile, (0, 0, 64, 52), 'QA Game', False, {'excluded': ()})
+                source = RareGameSource(profile, (0, 0, 64, 52), 'QA Game', False, {'excluded': ()}, epoch=lambda: epoch[0])
                 shot = source.sample()
                 self.assertEqual(shot[1:3], (True, True))
                 self.assertEqual(captured, [(7, 0, 0, 64, 52), (7, 80, 45, 150, 100)])
+                unobstructed[0] = False
+                self.assertFalse(shot[3]())  # occluder arrives between match and audio
+                unobstructed[0] = True
+                instance[0] += 1
+                self.assertFalse(shot[3]())  # same HWND/PID/path, different process creation time
+                instance[0] -= 1
+                epoch[0] += 2
+                self.assertFalse(shot[3]())  # focus left and returned between scans
+                self.assertIsNone(source.sample())  # breaks accumulated gate evidence
+                fresh = source.sample()
+                self.assertIsNotNone(fresh)
+                with patch('overlay.time.monotonic', side_effect=[fresh[0]+.9, fresh[0]+1.1]):
+                    self.assertFalse(fresh[3]())  # visible check itself can outlast the freshness window
+                captured.clear()
                 state['title'] = 'QA Game Guide - Web Browser'
                 self.assertFalse(shot[3]())
                 self.assertIsNone(source.sample())
-                self.assertEqual(len(captured), 2)
-                state.update(title='QA Game', exe='browser.exe')
+                self.assertEqual(len(captured), 0)
+                state.update(title='QA Game', exe=os.path.normcase(str(Path(tmp)/'lookalike'/'qa-game.exe')))
                 self.assertIsNone(source.sample())
-                self.assertEqual(len(captured), 2)
-                state.update(exe='qa-game.exe', late_focus=True)
+                self.assertEqual(len(captured), 0)
+                state.update(exe=game_path, late_focus=True)
                 self.assertIsNone(source.sample())
-                self.assertEqual(len(captured), 3)
+                self.assertEqual(len(captured), 1)
                 state.update(handle=7, late_focus=False, late_title=True)
                 self.assertIsNone(source.sample())
-                self.assertEqual(len(captured), 4)
+                self.assertEqual(len(captured), 2)
 
     @unittest.skipUnless(overlay.WINDOWS, 'Windows foreground capture')
     def test_invalid_minimap_roi_does_not_disable_eligible_viewport(self):
@@ -415,11 +547,11 @@ class MonitorTests(unittest.TestCase):
             view = scene(data['viewport']['size'], bodies['viewport'])
             with (patch.object(overlay, 'foreground', return_value=7),
                   patch.object(overlay, '_window_title', return_value='QA Game'),
-                  patch.object(overlay, '_window_executable', return_value='qa-game.exe', create=True),
+                  patch.object(overlay, '_window_identity', return_value=(load_profile(path).window_executable, 10, 100)),
                   patch.object(overlay, '_client_geometry', return_value=((240, 160), (100, 50))),
                   patch.object(overlay, '_check_crop_visibility'),
                   patch.object(overlay, '_grab_client_roi', return_value=view)):
-                source = RareGameSource(load_profile(path), (0, 0, 500, 500), 'QA Game', False, {'excluded': ()})
+                source = RareGameSource(load_profile(path), (0, 0, 500, 500), 'QA Game', False, {'excluded': ()}, epoch=lambda: 0)
                 self.assertEqual(source.sample()[1:3], (None, True))
 
     @unittest.skipUnless(overlay.WINDOWS, 'Windows client-only capture')
@@ -436,7 +568,10 @@ class MonitorTests(unittest.TestCase):
         root.update()
         hwnd = overlay.ancestor(root.winfo_id(), 2)
         import sys
-        self.assertEqual(overlay._window_executable(hwnd).casefold(), Path(sys.executable).name.casefold())
+        executable, pid, creation = overlay._window_identity(hwnd)
+        self.assertEqual(executable, os.path.normcase(str(Path(sys.executable).resolve())))
+        self.assertEqual(pid, os.getpid())
+        self.assertGreater(creation, 0)
         # This low-level crop test does not need to take foreground focus; the
         # integration test above controls foreground at the Win32 boundary.
         # Tk's outer wrapper has no visible client surface; its inner HWND paints the client.
@@ -466,6 +601,36 @@ class MonitorTests(unittest.TestCase):
             obstruction.update()
             with self.assertRaisesRegex(ValueError, '未完全可见'):
                 overlay._grab_client_roi(hwnd, 20, 20, 130, 100)
+
+    @unittest.skipUnless(overlay.WINDOWS, 'native WinEvent hook')
+    def test_native_foreground_epoch_starts_and_releases_hook(self):
+        watcher = overlay._ForegroundEpoch()
+        watcher.thread.start()
+        try:
+            self.assertTrue(watcher.ready.wait(2))
+            self.assertIsNotNone(watcher.read())
+            # Emit the same WinEvent twice for a synthetic HWND; a transient departure
+            # need not still be foreground when the asynchronous callback is pumped.
+            import ctypes
+            from ctypes import wintypes as wt
+            notify = overlay.native('NotifyWinEvent', None, wt.DWORD, wt.HWND, wt.LONG, wt.LONG)
+            root = tk.Tk()
+            self.addCleanup(root.destroy)
+            root.withdraw()
+            root.update()
+            hwnd = overlay.ancestor(root.winfo_id(), 2)
+            before = watcher.read()
+            notify(3, hwnd, 0, 0)
+            notify(3, hwnd, 0, 0)
+            until = time.monotonic()+1
+            while watcher.read() < before+2 and time.monotonic() < until:
+                threading.Event().wait(.01)
+            self.assertGreaterEqual(watcher.read(), before+2)
+        finally:
+            watcher.stop.set()
+            watcher.thread.join(2)
+        self.assertFalse(watcher.thread.is_alive())
+        self.assertIsNone(watcher.read())
 
     def test_replay_disabled_and_missing_profile_do_not_start_alert_monitor(self):
         from overlay import _rare_worker

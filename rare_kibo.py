@@ -179,9 +179,9 @@ def load_profile(value):
     if not isinstance(title, str) or not title.strip() or len(title) > 510 or '\0' in title:
         raise ValueError('Calibration requires the exact game window title')
     executable = data.get('window_executable')
-    if (not isinstance(executable, str) or len(executable) > 255 or
-            not re.fullmatch(r'[^<>:"/\\|?*\x00-\x1f]+\.exe', executable, re.I)):
-        raise ValueError('Calibration requires the game executable basename')
+    if not isinstance(executable, str) or not Path(executable).is_absolute():
+        raise ValueError('Calibration requires the full local game executable path')
+    executable = os.path.normcase(str(_disk_path(executable, '.exe')))
     channels = {}
     box = None
     for name in ('minimap', 'viewport'):
@@ -218,8 +218,11 @@ def monitor(stop, sample, notify):
             gate.observe(0., False, False, False)
         else:
             at, minimap, viewport, validate = shot
-            if gate.observe(at, minimap, viewport, not stop.is_set() and validate()):
-                notify(lambda check=validate: not stop.is_set() and check())
+            def valid(check=validate):
+                return not stop.is_set() and check() and not stop.is_set()
+
+            if gate.observe(at, minimap, viewport, valid()):
+                notify(valid)
         stop.wait(SCAN_INTERVAL)
 
 
@@ -246,7 +249,7 @@ def _custom_sound(data):
     winsound.PlaySound(data, winsound.SND_MEMORY | winsound.SND_NODEFAULT)
 
 
-def _default_sound(custom=_custom_sound):
+def _bell_bytes():
     # A single soft bell strike: quick attack and inharmonic partials with
     # different decays. Generate the PCM in memory; themes and files are not needed.
     rate, duration = 22050, .32
@@ -262,49 +265,74 @@ def _default_sound(custom=_custom_sound):
     with wave.open(clip, 'wb') as handle:
         handle.setparams((1, 2, rate, 0, 'NONE', 'not compressed'))
         handle.writeframes(pcm)
-    custom(clip.getvalue())
+    return clip.getvalue()
+
+
+_BELL = _bell_bytes()
+
+
+def _default_sound(custom=None):
+    (custom or _custom_sound)(_BELL)
 
 
 def _always():
     return True
 
 
-def play_sound(path, default=_default_sound, custom=_custom_sound, *, eligible=_always):
-    if path and eligible():
+def play_sound(path, default=None, custom=None, *, eligible=_always, begin=None):
+    default = default or _default_sound
+    custom = custom or _custom_sound
+    if not eligible():
+        return
+    data = None
+    if path:
         try:
             data = _wave_bytes(path)
-            if eligible():
-                custom(data)
-            return
         except (OSError, ValueError, TypeError, RuntimeError, EOFError, wave.Error):
             pass
-    if eligible():
+    if not eligible() or (begin is not None and not begin()):
+        return
+    if data is not None:
         try:
-            default()
+            custom(data)
+            return
         except (OSError, RuntimeError, ImportError):
-            pass
+            # A rejected custom WAV and its single fallback share one attempt.
+            if not eligible():
+                return
+            if begin is not None:
+                begin(fallback=True)
+    try:
+        default()
+    except (OSError, RuntimeError, ImportError):
+        pass
 
 
 class SoundPlayer:
     """Shared by preview and live alerts. Drop overlapping requests; never queue sound."""
 
     def __init__(self, play=None):
-        self._play = play or (lambda path, check: play_sound(path, eligible=check))
+        self._play = play
         self._busy = threading.Lock()
-        self._next_at = 0.
+        self._last_start = -math.inf
 
-    def request(self, path, eligible=_always):
+    def request(self, path, eligible=_always, *, automatic=False):
         if not self._busy.acquire(blocking=False):
             return False
-        now = time.monotonic()
-        if now < self._next_at:
-            self._busy.release()
-            return False
-        self._next_at = now + 1.
+
+        def begin(*, fallback=False):
+            now = time.monotonic()
+            if not fallback and now - self._last_start < (3. if automatic else 1.):
+                return False
+            self._last_start = now
+            return True
 
         def run():
             try:
-                self._play(path, eligible)
+                if self._play is None:
+                    play_sound(path, eligible=eligible, begin=begin)
+                elif eligible() and begin():
+                    self._play(path, eligible)
             finally:
                 self._busy.release()
 
@@ -316,4 +344,52 @@ class SoundPlayer:
         return True
 
 
+class MonitorSlot:
+    """At most one executing scan worker and one replaceable session request."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._thread = None
+        self._running = self._pending = None
+
+    def start(self, run):
+        with self._lock:
+            if self._running is not None:
+                self._running.set()
+            stop = threading.Event()
+            self._pending = (run, stop)
+            if self._thread is None:
+                self._thread = threading.Thread(target=self._loop, daemon=True, name='rare-kibo-monitor')
+                try:
+                    self._thread.start()
+                except RuntimeError:
+                    self._thread = self._pending = None
+                    stop.set()
+        return stop
+
+    def cancel(self, stop=None):
+        with self._lock:
+            if self._pending is not None and (stop is None or self._pending[1] is stop):
+                self._pending[1].set()
+                self._pending = None
+            if self._running is not None and (stop is None or self._running is stop):
+                self._running.set()
+
+    def _loop(self):
+        while True:
+            with self._lock:
+                if self._pending is None:
+                    self._thread = self._running = None
+                    return
+                run, stop = self._pending
+                self._running, self._pending = stop, None
+            if not stop.is_set():
+                try:
+                    run(stop)
+                except Exception:
+                    import logging
+                    logging.getLogger(__name__).exception('Rare Kibo monitor failed')
+
+
 alert_sound = SoundPlayer()
+alert_monitor = MonitorSlot()

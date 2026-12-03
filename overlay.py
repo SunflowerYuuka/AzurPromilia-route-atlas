@@ -73,6 +73,16 @@ if WINDOWS:
     query_process_path.restype = wt.BOOL
     close_handle = KERNEL.CloseHandle
     close_handle.argtypes, close_handle.restype = (wt.HANDLE,), wt.BOOL
+    process_times = KERNEL.GetProcessTimes
+    process_times.argtypes = (wt.HANDLE, *([ptr(wt.FILETIME)]*4))
+    process_times.restype = wt.BOOL
+    process_exit_code = KERNEL.GetExitCodeProcess
+    process_exit_code.argtypes, process_exit_code.restype = (wt.HANDLE, ptr(wt.DWORD)), wt.BOOL
+    win_event_proc = ctypes.WINFUNCTYPE(None, wt.HANDLE, wt.DWORD, hwnd_t, wt.LONG, wt.LONG, wt.DWORD, wt.DWORD)
+    hook_event = native('SetWinEventHook', wt.HANDLE, wt.DWORD, wt.DWORD, wt.HMODULE,
+                        win_event_proc, wt.DWORD, wt.DWORD, wt.DWORD)
+    unhook_event = native('UnhookWinEvent', wt.BOOL, wt.HANDLE)
+    dispatch_message = native('DispatchMessageW', ctypes.c_ssize_t, ptr(wt.MSG))
     set_capture_dpi = (native('SetThreadDpiAwarenessContext', hwnd_t, hwnd_t)
                        if hasattr(USER, 'SetThreadDpiAwarenessContext') else None)
     get_dc = native('GetDC', wt.HDC, hwnd_t)
@@ -331,26 +341,91 @@ def _window_title(handle):
     return title.value if handle and title_of(handle, title, len(title)) else ''
 
 
-def _window_executable(handle):
+def _window_identity(handle):
+    from rare_kibo import _disk_path
     pid = wt.DWORD()
     if not handle or not window_pid(handle, ctypes.byref(pid)):
-        return ''
+        return None
     process = open_process(0x1000, False, pid.value)  # PROCESS_QUERY_LIMITED_INFORMATION, no process memory
     if not process:
-        return ''
+        return None
     try:
         path = ctypes.create_unicode_buffer(32768)
         n = wt.DWORD(len(path))
-        return os.path.basename(path.value) if query_process_path(process, 0, path, ctypes.byref(n)) else ''
+        born, exited, kernel, user = (wt.FILETIME() for _ in range(4))
+        current, status = wt.DWORD(), wt.DWORD()
+        if (not query_process_path(process, 0, path, ctypes.byref(n))
+                or not process_times(process, *map(ctypes.byref, (born, exited, kernel, user)))
+                or not process_exit_code(process, ctypes.byref(status)) or status.value != 259
+                or not window_pid(handle, ctypes.byref(current)) or current.value != pid.value):
+            return None
+        resolved = os.path.normcase(str(_disk_path(path.value, '.exe')))
+        return resolved, pid.value, (born.dwHighDateTime << 32) | born.dwLowDateTime
     finally:
         close_handle(process)
+
+
+class _ForegroundEpoch:
+    """Observe EVENT_SYSTEM_FOREGROUND on its own Windows message pump."""
+
+    def __init__(self):
+        self.ready, self.stop = threading.Event(), threading.Event()
+        self.value = None
+        self.thread = threading.Thread(target=self._run, daemon=True, name='rare-kibo-foreground')
+
+    def _run(self):
+        @win_event_proc
+        def changed(*_):
+            if self.value is not None:
+                self.value += 1
+
+        hook = None
+        try:
+            # Out-of-context; no injection or reading process memory.
+            hook = hook_event(3, 3, None, changed, 0, 0, 0)
+            if not hook:
+                return
+            self.value = 0
+            self.ready.set()
+            msg = wt.MSG()
+            while not self.stop.is_set():
+                # PeekMessage services the delivered WinEvent callbacks.
+                for _ in range(64):
+                    if not peek(ctypes.byref(msg), None, 0, 0, 1):
+                        break
+                    dispatch_message(ctypes.byref(msg))
+                self.stop.wait(.01)
+        finally:
+            self.value = None
+            if hook:
+                unhook_event(hook)
+            self.ready.set()
+
+    def read(self):
+        return self.value
+
+
+def _alert_crop_still_visible(context, excluded):
+    previous_dpi = set_capture_dpi(-4) if set_capture_dpi else None
+    try:
+        _check_crop_visibility(context, excluded)
+        dc = get_dc(context.handle)
+        try:
+            return bool(dc and _client_crop_visible(dc, context.handle, context.box))
+        finally:
+            if dc:
+                release_dc(context.handle, dc)
+    finally:
+        if previous_dpi:
+            set_capture_dpi(previous_dpi)
 
 
 class RareGameSource:
     """Foreground-only client crops; no tracking state or access to the desktop DC."""
 
-    def __init__(self, profile, roi, title, auto_scale, shared):
+    def __init__(self, profile, roi, title, auto_scale, shared, *, epoch):
         self.profile, self.roi, self.auto_scale, self.shared = profile, roi, auto_scale, shared
+        self.epoch = epoch
         self.titles = tuple(t.casefold() for t in ([str(title)] if title else
                                                   ['蓝色星原', 'Azur Promilia', 'AzurPromilia']))
         self.previous = None
@@ -364,24 +439,26 @@ class RareGameSource:
     def _sample(self):
         hwnd = foreground()
         title = _window_title(hwnd)
-        executable = self.profile.window_executable.casefold()
-        if (title.casefold() != self.profile.window_title.casefold()
-                or not any(t in title.casefold() for t in self.titles)
-                or _window_executable(hwnd).casefold() != executable):
+        epoch = self.epoch()
+        if (epoch is None or title.casefold() != self.profile.window_title.casefold()
+                or not any(t in title.casefold() for t in self.titles)):
+            return None
+        process = _window_identity(hwnd)
+        if process is None or process[0] != self.profile.window_executable:
             return None
         size, origin = _client_geometry(hwnd)
         if size != self.profile.client_size:
             return None
-        identity = (hwnd, title, size, origin)
+        identity = (hwnd, title, size, origin, process, epoch)
         changed = self.previous is not None and identity != self.previous
         self.previous = identity
         if changed:
             return None  # break pending hit/absence evidence when the capture context changes
 
         def eligible():
-            return (foreground() == hwnd and _window_title(hwnd) == title
-                    and _window_executable(hwnd).casefold() == executable
-                    and _client_geometry(hwnd) == (size, origin) and foreground() == hwnd)
+            return (self.epoch() == epoch and foreground() == hwnd and _window_title(hwnd) == title
+                    and _window_identity(hwnd) == process and _client_geometry(hwnd) == (size, origin)
+                    and foreground() == hwnd and self.epoch() == epoch)
 
         def capture(channel, box):
             if channel is None:
@@ -421,9 +498,9 @@ class RareGameSource:
                 if time.monotonic() - at > 1. or not eligible():
                     return False
                 for context in (mini_context, view_context):
-                    if context is not None:
-                        _validate_capture(context, self.shared['excluded'])
-                return eligible()
+                    if context is not None and not _alert_crop_still_visible(context, self.shared['excluded']):
+                        return False
+                return eligible() and time.monotonic() - at <= 1.
             except (OSError, ValueError):
                 return False
 
@@ -443,9 +520,18 @@ def _rare_worker(settings, shared, stop):
         roi = tuple(map(int, settings.get('roi') or ROI))
         if set_capture_dpi:
             set_capture_dpi(-4)
-        source = RareGameSource(profile, roi, settings.get('game_title'),
-                                settings.get('roi_auto', roi == tuple(ROI)), shared)
-        monitor(stop, source.sample, lambda eligible: alert_sound.request(settings.get('rare_kibo_wav'), eligible))
+        epoch = _ForegroundEpoch()
+        epoch.thread.start()
+        try:
+            if not epoch.ready.wait(.5) or epoch.read() is None or stop.is_set():
+                return
+            source = RareGameSource(profile, roi, settings.get('game_title'),
+                                    settings.get('roi_auto', roi == tuple(ROI)), shared, epoch=epoch.read)
+            monitor(stop, source.sample, lambda eligible: alert_sound.request(
+                settings.get('rare_kibo_wav'), eligible, automatic=True))
+        finally:
+            epoch.stop.set()
+            epoch.thread.join()  # only the monitor thread waits; one hook worker at a time
     except Exception as exc:
         # Optional alert errors cannot suspend the tracking worker or publish results.
         logging.getLogger(__name__).warning('Rare Kibo monitoring paused (%s)', type(exc).__name__)
@@ -713,10 +799,12 @@ class Navigator:
         self._show()
         self._bounds()
         self.threads = [threading.Thread(target=_tracking_worker, args=(dict(settings), self.shared, self.stop, self.results, map_image.size), daemon=True)]
+        self.rare_monitor_stop = None
         if WINDOWS:
             if settings.get('rare_kibo_enabled') is True and not settings.get('video'):
-                self.threads.append(threading.Thread(target=_rare_worker, args=(dict(settings), self.shared, self.stop),
-                                                     daemon=True, name='rare-kibo-monitor'))
+                from rare_kibo import alert_monitor
+                frozen_settings = dict(settings)
+                self.rare_monitor_stop = alert_monitor.start(lambda stop: _rare_worker(frozen_settings, self.shared, stop))
             self.threads.append(threading.Thread(target=_keys_worker, args=(self.keys, self.stop, self.actions, self._queue_action), daemon=True))
         else:
             self.interactive = True
@@ -1100,6 +1188,9 @@ class Navigator:
             return
         self.closed = True
         self.stop.set()
+        if self.rare_monitor_stop is not None:
+            from rare_kibo import alert_monitor
+            alert_monitor.cancel(self.rare_monitor_stop)
         if self.after_id:
             self.root.after_cancel(self.after_id)
         self._close_view()
