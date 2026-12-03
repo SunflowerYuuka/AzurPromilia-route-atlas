@@ -20,6 +20,7 @@ class RouteHudTest(unittest.TestCase):
         nav.canvas.winfo_width.return_value = 100
         nav.canvas.winfo_height.return_value = 80
         nav.position, nav.status = (200, 200), '已定位'
+        nav.heading = nav.heading_expires = None
         nav.route = {'points': [dict(x=x, y=y, name=str(x)) for x, y in
                                 [(100, 200), (300, 200), (210, 210)]], 'progress': ['done']}
         nav.map = Image.new('RGB', (400, 400))
@@ -129,6 +130,66 @@ class RouteHudTest(unittest.TestCase):
         self.assertEqual(nav.position, (8, 9))
         self.assertNotEqual(nav.status, '已定位')
         self.assertEqual(nav.session.index, 1)
+
+    def test_heading_triangle_is_independent_of_goal_and_cleared_on_untrusted_or_stale_capture(self):
+        nav = self.nav
+        nav.route['mode'] = 'target_navigation'
+        self.reset_session()
+        self.start_tick()
+        context = overlay.CaptureContext(10, (800, 450), (20, 20, 60, 60), (0, 0))
+        for stamp, trusted, context_arg, rejected, want in (
+                (1, True, context, False, True), (1, True, context, False, False),
+                (2, True, context, False, True), (3, True, context, True, False),
+                (4, False, None, False, False)):
+            nav.canvas.reset_mock()
+            # Exercise the consumer even before the producer grows the heading field.
+            result = SimpleNamespace(position=(200, 200), status='已定位' if trusted else '定位中', votes=4,
+                                     sample_start=None, trusted=trusted, captured_at=stamp,
+                                     sequence=(nav.last_sequence or 0)+1, independent=True,
+                                     context=context_arg, heading=0.)
+            with patch.object(overlay, '_validate_capture', side_effect=ValueError('focus') if rejected else None):
+                nav.results.put(result)
+                nav._tick()
+            triangles = [p.args for p in nav.canvas.create_polygon.call_args_list if len(p.args) == 6]
+            if want:
+                self.assertEqual(triangles, [(50., 30., 44., 46., 56., 46.)])
+                self.assertIn((50, 40, 100, 40), [p.args for p in nav.canvas.create_line.call_args_list])
+            else:
+                self.assertEqual(triangles, [])
+                self.assertEqual(nav.canvas.create_oval.call_args.args, (44, 34, 56, 46))
+
+    def test_heading_expires_while_waiting_for_next_capture(self):
+        nav = self.nav
+        self.start_tick()
+        nav.results.put(SimpleNamespace(position=(200, 200), status='已定位', votes=4,
+                                       sample_start=10., trusted=True, captured_at=0., sequence=1,
+                                       independent=True, context=None, heading=0.))
+        with patch.object(overlay.time, 'monotonic', return_value=10.1):
+            nav._tick()
+        self.assertTrue(any(len(p.args) == 6 for p in nav.canvas.create_polygon.call_args_list))
+        nav.canvas.reset_mock()
+        with patch.object(overlay.time, 'monotonic', return_value=12.):
+            nav._tick()
+        self.assertFalse(any(len(p.args) == 6 for p in nav.canvas.create_polygon.call_args_list))
+        self.assertEqual(nav.canvas.create_oval.call_args.args, (44, 34, 56, 46))
+
+    def test_heading_clears_if_live_context_is_lost_before_next_result(self):
+        nav = self.nav
+        self.start_tick()
+        context = overlay.CaptureContext(10, (800, 450), (20, 20, 60, 60), (0, 0))
+        nav.results.put(SimpleNamespace(position=(200, 200), status='已定位', votes=4,
+                                       sample_start=None, trusted=True, captured_at=0., sequence=1,
+                                       independent=True, context=context, heading=0.))
+        with patch.object(overlay, '_validate_capture'):
+            nav._tick()
+        self.assertTrue(any(len(p.args) == 6 for p in nav.canvas.create_polygon.call_args_list))
+        nav.canvas.reset_mock()
+        nav.actions.put(('error', 'unrelated warning'))
+        with patch.object(overlay, '_validate_capture', side_effect=ValueError('focus')):
+            nav._tick()
+        self.assertIsNone(nav.heading)
+        self.assertFalse(any(len(p.args) == 6 for p in nav.canvas.create_polygon.call_args_list))
+        self.assertEqual(nav.canvas.create_oval.call_args.args, (44, 34, 56, 46))
 
     def reset_session(self):
         from navigation_session import NavigationSession

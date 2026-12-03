@@ -1,6 +1,7 @@
 """Read-only game minimap navigation. All Tk calls stay on the main thread."""
 import ctypes
 from ctypes import wintypes as wt
+import logging
 import math
 import os
 import queue
@@ -311,6 +312,7 @@ class TrackingResult(NamedTuple):
     sequence: int               # each published result, including suspensions
     independent: bool = True
     context: CaptureContext | None = None
+    heading: float | None = None  # clockwise from map north; only for this capture
 
 
 def _tracking_worker(settings, shared, stop, results, map_size, *, terrain_mask_for=None):
@@ -319,10 +321,11 @@ def _tracking_worker(settings, shared, stop, results, map_size, *, terrain_mask_
     sample_start = captured_at = None
     sequence = 0
 
-    def publish(pos, status, votes, trusted=False, *, independent=True, context=None):
+    def publish(pos, status, votes, trusted=False, *, independent=True, context=None, heading=None):
         nonlocal sequence
         sequence += 1
-        result = TrackingResult(pos, status, votes, sample_start, trusted, captured_at, sequence, independent, context)
+        result = TrackingResult(pos, status, votes, sample_start, trusted, captured_at, sequence,
+                                independent, context, heading)
         try:
             results.get_nowait()
         except queue.Empty:
@@ -330,6 +333,12 @@ def _tracking_worker(settings, shared, stop, results, map_size, *, terrain_mask_
         results.put_nowait(result)
     try:
         from vision import Tracker, ROI
+        from minimap_symbols import character_heading, load_calibration, terrain_mask
+        try:
+            symbols = load_calibration(settings.get('minimap_symbols') or os.environ.get('AZUR_MINIMAP_SYMBOLS'))
+        except (OSError, ValueError, RuntimeError, Image.DecompressionBombError) as exc:
+            logging.getLogger(__name__).warning('Local minimap calibration disabled: %s', exc)
+            symbols = load_calibration(None)
         roi = tuple(map(int, settings.get('roi') or ROI))
         if len(roi) != 4 or min(roi[:2]) < 0 or min(roi[2:]) <= 0:
             raise ValueError('无效的小地图取景范围')
@@ -360,8 +369,15 @@ def _tracking_worker(settings, shared, stop, results, map_size, *, terrain_mask_
                 pixels = (rgb.shape, rgb.tobytes())
                 independent = pixels != previous_pixels
                 previous_pixels = pixels
-                mask = terrain_mask_for(rgb, captured_at) if terrain_mask_for is not None else None
-                mask_kwargs = {'terrain_mask': mask} if mask is not None else {}
+                mask_kwargs = {}
+                if terrain_mask_for is not None:
+                    mask = terrain_mask_for(rgb, captured_at)
+                    if mask is not None:
+                        mask_kwargs['terrain_mask'] = mask
+                elif symbols.icons:
+                    mask = terrain_mask(rgb, symbols.icons)
+                    if not mask.all():
+                        mask_kwargs.update(terrain_mask=mask, allow_raw_fallback=True)
                 if context is not None:
                     if previous_context is not None and context != previous_context:
                         tracker.reset_tracking()
@@ -377,8 +393,9 @@ def _tracking_worker(settings, shared, stop, results, map_size, *, terrain_mask_
                 if valid:
                     # Tracker verifies two consistent samples before restoring confidence.
                     lost = None
+                    heading = character_heading(rgb, symbols.heading) if independent else None
                     publish((float(pos[0]), float(pos[1])), '已定位', votes, trusted=True,
-                            independent=independent, context=context)
+                            independent=independent, context=context, heading=heading)
                 else:
                     lost = start if lost is None else lost
                     publish(None, '定位中 · 请重新校准' if start-lost >= 3 else '定位中', votes)
@@ -400,6 +417,9 @@ def _tracking_worker(settings, shared, stop, results, map_size, *, terrain_mask_
             source.close()
 
 
+# Heading is more perishable than a frozen map position. Also expire it
+# if capture stalls or a slow result arrives after this local-clock limit.
+HEADING_MAX_AGE = 1.0
 HUD_BAR = '#122641'
 HUD_ICE = '#91e4ff'
 HUD_GOLD = '#ffcf77'
@@ -464,6 +484,7 @@ class Navigator:
         self.stop = threading.Event()
         self.closed = self.interactive = self.hidden = False
         self.status, self.warning, self.position, self.votes = '定位中', '', None, 0
+        self.heading = self.heading_expires = None
         self.feedback, self.feedback_until = '', 0
         self.viewer = self.after_id = self.cached_map = None
         self.drag = None
@@ -602,7 +623,7 @@ class Navigator:
         try:
             result = self.results.get_nowait()
         except queue.Empty:
-            pass
+            result = None
         else:
             sample_start = result.sample_start
             if self.last_sequence is not None and result.sequence != self.last_sequence+1:
@@ -622,6 +643,9 @@ class Navigator:
                     trusted, status, votes = False, str(exc), 0
             if trusted and fresh:
                 self.position = result.position
+            self.heading = result.heading if trusted and fresh and result.independent else None
+            self.heading_expires = ((sample_start if sample_start is not None else time.monotonic()) + HEADING_MAX_AGE
+                                    if self.heading is not None else None)
             if fresh or not trusted:
                 self.status, self.votes = status, votes
             in_flight = (sample_start is not None and self.target_changed_at is not None and
@@ -632,6 +656,16 @@ class Navigator:
                 self.feedback = '已到达 · 未标记探索'
                 self.feedback_until = time.monotonic() + 3
             dirty = True
+        if self.heading_expires is not None:
+            expire_heading = time.monotonic() >= self.heading_expires
+            if result is None and not expire_heading and self.last_context is not None:
+                try:
+                    _validate_capture(self.last_context, self.shared['excluded'])
+                except (OSError, ValueError):
+                    expire_heading = True
+            if expire_heading:
+                self.heading = self.heading_expires = None
+                dirty = True
         if dirty and not self.hidden:
             self._draw()
             if sample_start is not None and self.status.startswith(('定位中', '已定位')):
@@ -762,7 +796,14 @@ class Navigator:
                 c.create_oval(x-4, y-4, x+4, y+4, fill=HUD_GOLD, outline='')
             _hud_text(c, x+15, y, p['name'], w-x-21, fill='#fff2c7', backing='#342e23')
         if self.position:
-            c.create_oval(cx-6, cy-6, cx+6, cy+6, fill=HUD_ICE if trusted else '#a8b1c4', outline='#16324c', width=2)
+            heading = self.heading
+            if (trusted and heading is not None and math.isfinite(heading) and self.heading_expires is not None
+                    and time.monotonic() < self.heading_expires):
+                fx, fy = math.sin(heading), -math.cos(heading)
+                c.create_polygon(cx+10*fx, cy+10*fy, cx-6*fx+6*fy, cy-6*fy-6*fx,
+                                 cx-6*fx-6*fy, cy-6*fy+6*fx, fill=HUD_ICE, outline='#16324c', width=2)
+            else:
+                c.create_oval(cx-6, cy-6, cx+6, cy+6, fill=HUD_ICE if trusted else '#a8b1c4', outline='#16324c', width=2)
         status_color = HUD_ICE if trusted else HUD_GOLD if self.status.startswith('定位中') else '#ffb4a7'
         c.create_rectangle(0, 0, w, 44, fill=HUD_BAR, outline='')
         c.create_rectangle(0, 0, 3, 44, fill=status_color, outline='')

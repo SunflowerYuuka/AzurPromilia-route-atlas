@@ -158,7 +158,7 @@ class InstallerRelease(unittest.TestCase):
             base = Path(temp)
             src, work, out = (base / part for part in ('source', 'work', 'release'))
             src.mkdir(); work.mkdir(); out.mkdir()
-            modules = ('app dense_verify exploration marker_style minimap_evidence navigation_session overlay point_editor routes '
+            modules = ('app dense_verify exploration marker_style minimap_evidence minimap_symbols navigation_session overlay point_editor routes '
                        'route_symbols settings_ui sift_candidates susu_data susu_tracker '
                        'susu_ui theme vision loftr_preflight loftr_startup').split()
             public = ['README.md', 'LICENSE', 'docs/tutorial.md', 'Install-LoFTR.cmd', 'Install-LoFTR.ps1',

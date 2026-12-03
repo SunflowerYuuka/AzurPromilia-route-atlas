@@ -167,6 +167,15 @@ def _terrain_mask():
     return mask
 
 
+def enough_terrain(mask):
+    """Only permit an optional symbol mask/raw fallback for local holes, not broad occlusion."""
+    if mask is None:
+        return True
+    annulus = _terrain_mask() > 0
+    return (np.count_nonzero(mask) >= .80 * mask.size and
+            np.count_nonzero(mask[annulus]) >= .75 * np.count_nonzero(annulus))
+
+
 class MotionHistory:
     """Join adjacent estimates from the accepted capture, not the last hypothesis."""
     def __init__(self):

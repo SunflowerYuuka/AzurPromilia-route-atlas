@@ -26,7 +26,8 @@ LOCK = 'requirements-loftr-win.txt'
 CPU_LOCK = 'requirements-loftr-cpu-win.txt'
 MODULES = ('app', 'routes', 'route_symbols', 'exploration', 'point_editor', 'settings_ui',
            'susu_ui', 'susu_data', 'overlay', 'navigation_session', 'theme', 'marker_style', 'susu_tracker',
-           'vision', 'minimap_evidence', 'sift_candidates', 'dense_verify', 'loftr_preflight', 'loftr_startup')
+           'vision', 'minimap_evidence', 'minimap_symbols', 'sift_candidates', 'dense_verify',
+           'loftr_preflight', 'loftr_startup')
 INSTALL_FILES = ('README.md', 'LICENSE', 'docs/tutorial.md', LOCK, CPU_LOCK,
                  'Install-LoFTR.ps1', 'Install-LoFTR.cmd', 'tools/loftr_env_probe.py',
                  'tools/powershell_installer.py', 'tools/loftr_requirements_lock.py')

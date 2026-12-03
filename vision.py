@@ -5,7 +5,7 @@ import math
 import cv2
 import numpy as np
 
-from minimap_evidence import MotionHistory, canonical_mask
+from minimap_evidence import MotionHistory, canonical_mask, enough_terrain
 
 ROOT = Path(__file__).resolve().parent
 ROI = (55, 33, 180, 180)  # 1920 x 1080 client pixels, centered on the player
@@ -97,8 +97,9 @@ class Tracker:
         self.pending, self.locked, self.last_good = None, False, None
         self.motion.reset()
 
-    def update(self, rgb_numpy_minimap, t_seconds, *, validate=None, accept=None, terrain_mask=None):
-        """Optionally validate capture and an enclosing tracker's candidate before commit."""
+    def update(self, rgb_numpy_minimap, t_seconds, *, validate=None, accept=None, terrain_mask=None,
+               allow_raw_fallback=False):
+        """Retry raw only for small, optional symbol holes; motion still uses the mask."""
         t = float(t_seconds)
         frame = np.asarray(rgb_numpy_minimap)
         valid = (math.isfinite(t) and frame.ndim==3 and frame.shape[2]==3 and
@@ -118,10 +119,11 @@ class Tracker:
         if mask is not None and not mask.all():
             usable = cv2.erode(mask, np.ones((_DETAIL_WIDTH, _DETAIL_WIDTH), np.uint8),
                                borderType=cv2.BORDER_CONSTANT, borderValue=0)
-            if not usable.any():
+            if not usable.any() and not (allow_raw_fallback and enough_terrain(mask)):
                 self.pending, self.locked = None, False
                 return self.position, False, 0
-            canonical = canonical * mask[:, :, None]
+        # Never fill holes. Masked votes require the entire patch and blur
+        # support to be clean; the same raw query then serves an optional retry.
         query = detail(cv2.cvtColor(canonical, cv2.COLOR_RGB2GRAY))
         anchor = self.position if self.last_good is not None else None
         scales = [self.pending_scale if self.pending is not None else self.scale]
@@ -130,8 +132,11 @@ class Tracker:
         vote_kwargs = {'usable': usable} if usable is not None else {}
         options = [(self._votes(query, s, anchor, **vote_kwargs), s) for s in scales]
         (xy,votes,quality),scale = max(options,key=lambda o:o[0][1:])
-        enough = votes>=4 and quality>=0.48
-        if not enough:
+        if ((votes < 4 or quality < .48) and usable is not None and allow_raw_fallback
+                and enough_terrain(mask)):
+            (xy, votes, quality), scale = max(((self._votes(query, s, anchor), s) for s in scales),
+                                             key=lambda option: option[0][1:])
+        if votes < 4 or quality < .48:
             self.pending,self.locked = None,False
             return self.position,False,votes
         if not self.motion.gate.agrees(xy, t, self.motion.evidence, scale):

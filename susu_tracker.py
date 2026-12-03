@@ -4,7 +4,7 @@ import math
 import cv2
 import numpy as np
 
-from minimap_evidence import MotionHistory, canonical_mask
+from minimap_evidence import MotionHistory, canonical_mask, enough_terrain
 from vision import Tracker, load_gray
 
 # RANSAC similarity fit from the 1120x760 recording map to this image revision.
@@ -89,7 +89,8 @@ class SusuTracker:
         self.position, self.pending, self.locked, self.last_good = xy, None, True, t
         return True
 
-    def update(self, rgb_numpy_minimap, t_seconds, *, validate=None, terrain_mask=None):
+    def update(self, rgb_numpy_minimap, t_seconds, *, validate=None, terrain_mask=None,
+               allow_raw_fallback=False):
         frame = np.asarray(rgb_numpy_minimap)
         t = float(t_seconds)
         self.last_method = 'none'
@@ -106,9 +107,11 @@ class SusuTracker:
         canonical = cv2.resize(frame, (180, 180))
         mask = canonical_mask(terrain_mask, frame.shape)
         self.motion.advance(canonical, frame.shape, mask)
-        # The regional paths involve native RGB as well as resized RGB. An
-        # excluded native pixel makes them ineligible regardless of sampling.
-        regional_eligible = terrain_mask is None or bool(np.all(np.asarray(terrain_mask) > 0))
+        has_holes = mask is not None and not mask.all()
+        # SIFT/LoFTR cannot exclude exact feature support end-to-end. Only
+        # optional local symbol holes may use the original raw regional paths.
+        retry_raw = has_holes and allow_raw_fallback and enough_terrain(mask)
+        regional_eligible = not has_holes or retry_raw
         if self.recording is not None and (not regional_eligible or self.dense_fallback is None
                                            or t >= self.next_recording_probe):
             def accept_recording(local, recording_scale):
@@ -117,6 +120,8 @@ class SusuTracker:
                 return self._commit(xy, t, scale)
 
             mask_kwargs = {'terrain_mask': terrain_mask} if terrain_mask is not None else {}
+            if retry_raw:
+                mask_kwargs['allow_raw_fallback'] = True
             _, ok, votes = self.recording.update(frame, t, validate=validate, accept=accept_recording, **mask_kwargs)
             if ok:
                 self.last_method = 'recording'
