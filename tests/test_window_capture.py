@@ -37,10 +37,13 @@ class WindowCapture(unittest.TestCase):
                                     '_grab_roi': lambda *_: np.zeros((40, 40, 3), dtype=np.uint8)}.items():
                     patches.enter_context(patch.object(overlay, name, value))
                 calls = []
-                def update(frame, timestamp):
+                def update(frame, timestamp, *, validate=None):
                     calls.append(frame.size)
                     if frame.size:
                         state[change] = 11 if change == 'focus' else (900, 500)
+                        if validate is not None:
+                            validate()
+                        calls.append('committed')
                         return (8, 9), True, 6
                     return (8, 9), False, 0
                 patches.enter_context(patch.dict(sys.modules, vision=SimpleNamespace(

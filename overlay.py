@@ -347,7 +347,7 @@ def _tracking_worker(settings, shared, stop, results, map_size):
         else:
             tracker = Tracker()
         lost = None
-        previous_pixels = None
+        previous_pixels = previous_context = None
         while not stop.is_set():
             sample_start = start = time.monotonic()
             captured_at = None
@@ -360,9 +360,17 @@ def _tracking_worker(settings, shared, stop, results, map_size):
                     pixels = rgb.tobytes()
                     independent = pixels != previous_pixels
                     previous_pixels = pixels
-                pos, trusted, votes = tracker.update(rgb, captured_at)
                 if context is not None:
-                    _validate_capture(context, shared['excluded'])
+                    if previous_context is not None and context != previous_context:
+                        tracker.reset_tracking()
+                    previous_context = context
+                    def validate():
+                        _validate_capture(context, shared['excluded'])
+                    pos, trusted, votes = tracker.update(rgb, captured_at, validate=validate)
+                    if not trusted:
+                        validate()
+                else:
+                    pos, trusted, votes = tracker.update(rgb, captured_at)
                 valid = trusted and pos is not None and 0 <= pos[0] < map_size[0] and 0 <= pos[1] < map_size[1]
                 if valid:
                     # Tracker verifies two consistent samples before restoring confidence.
@@ -379,6 +387,7 @@ def _tracking_worker(settings, shared, stop, results, map_size):
                 # A short Alt-Tab can fit within the tracker's timestamp gap limit.
                 # An invalid sample explicitly drops its lock, retaining the last position.
                 tracker.update(np.empty((0, 0, 3), dtype=np.uint8), start)
+                previous_context = None
                 lost = None
                 publish(None, str(exc), 0)
             stop.wait(max(.005, sample_interval - (time.monotonic()-start)))

@@ -4,6 +4,7 @@ import math
 import cv2
 import numpy as np
 
+from minimap_evidence import MotionHistory
 from vision import Tracker, load_gray
 
 # RANSAC similarity fit from the 1120x760 recording map to this image revision.
@@ -24,24 +25,25 @@ class SusuTracker:
                                        area['image'].name == VALLEY_IMAGE) else None
         self.sift = cv2.SIFT_create(contrastThreshold=.008)
         self.index = None
-        self.position = self.pending = self.last_time = None
+        self.position = self.pending = self.last_time = self.last_good = None
         self.locked = False
+        self.motion = MotionHistory()
         self.mask = np.zeros((180, 180), np.uint8)
         cv2.circle(self.mask, (90, 90), 76, 255, -1)
         cv2.circle(self.mask, (90, 90), 13, 0, -1)
 
-    def _terrain(self, frame):
-        gray = cv2.cvtColor(cv2.resize(frame, (180, 180)), cv2.COLOR_RGB2GRAY)
+    def _terrain(self, canonical):
+        gray = cv2.cvtColor(canonical, cv2.COLOR_RGB2GRAY)
         enhanced = cv2.createCLAHE(3, (3, 3)).apply(gray)
         keys, descriptors = self.sift.detectAndCompute(enhanced, self.mask)
         if descriptors is None or len(keys) < 6:
-            return None, 0
+            return None, 0, MINIMAP_SCALE
         if self.index is None:
             terrain = load_gray(self.area['image'])
             enhanced_map = cv2.createCLAHE(3, (32, 32)).apply(terrain)
             points, features = self.sift.detectAndCompute(enhanced_map, None)
             if features is None or len(points) < 2:
-                return None, 0
+                return None, 0, MINIMAP_SCALE
             self.points = np.float32([k.pt for k in points])
             self.index = cv2.FlannBasedMatcher(dict(algorithm=1, trees=4), dict(checks=80))
             self.index.add([features])
@@ -49,12 +51,12 @@ class SusuTracker:
         matches = [m for m, n in self.index.knnMatch(descriptors, k=2)
                    if m.distance < .88 * n.distance]
         if len(matches) < 6:
-            return None, 0
+            return None, 0, MINIMAP_SCALE
         offsets = np.float32([keys[m.queryIdx].pt for m in matches]) - 90
         target = self.points[[m.trainIdx for m in matches]]
         # With a north-up camera, independent terrain features vote for a
         # common center. Try nearby scales for region or HUD zoom differences.
-        best_xy, best_votes = None, 0
+        best_xy, best_votes, best_scale = None, 0, MINIMAP_SCALE
         for scale in (MINIMAP_SCALE, MINIMAP_SCALE*.8, MINIMAP_SCALE*1.25,
                       MINIMAP_SCALE*.65, MINIMAP_SCALE*1.6, MINIMAP_SCALE*2):
             centers = target - scale*offsets
@@ -70,29 +72,48 @@ class SusuTracker:
                 continue
             xy = np.median(centers[group], axis=0)
             if 0 <= xy[0] < self.area['width'] and 0 <= xy[1] < self.area['height']:
-                best_xy, best_votes = tuple(map(float, xy)), votes
-        return best_xy, best_votes
+                best_xy, best_votes, best_scale = tuple(map(float, xy)), votes, scale
+        return best_xy, best_votes, best_scale
 
-    def update(self, rgb_numpy_minimap, t_seconds):
+    def reset_tracking(self):
+        self.pending, self.locked, self.last_good = None, False, None
+        self.motion.reset()
+        self.next_recording_probe = -math.inf
+        if self.recording is not None:
+            self.recording.reset_tracking()
+
+    def _commit(self, xy, t, scale):
+        if not self.motion.commit(xy, t, scale):
+            self.pending, self.locked = None, False
+            return False
+        self.position, self.pending, self.locked, self.last_good = xy, None, True, t
+        return True
+
+    def update(self, rgb_numpy_minimap, t_seconds, *, validate=None):
         frame = np.asarray(rgb_numpy_minimap)
         t = float(t_seconds)
         self.last_method = 'none'
         if (not math.isfinite(t) or frame.ndim != 3 or frame.shape[2] != 3 or
                 frame.dtype != np.uint8 or min(frame.shape[:2]) < 40 or
                 (self.last_time is not None and t <= self.last_time)):
-            if self.recording is not None:
-                self.recording.update(frame, t)
-            self.pending, self.locked = None, False
+            self.reset_tracking()
             return self.position, False, 0
-        if self.last_time is not None and t-self.last_time > 1:
-            self.pending, self.locked = None, False
+        if (self.last_time is not None and t-self.last_time > 1
+                or self.motion.shape not in (None, frame.shape)
+                or self.last_good is not None and t-self.last_good >= 3):
+            self.reset_tracking()
         self.last_time = t
+        canonical = cv2.resize(frame, (180, 180))
+        self.motion.advance(canonical, frame.shape)
         if self.recording is not None and (self.dense_fallback is None or t >= self.next_recording_probe):
-            local, ok, votes = self.recording.update(frame, t)
+            def accept_recording(local, recording_scale):
+                xy = tuple((RECORDING_TO_VALLEY @ (*local, 1.)).tolist())
+                scale = recording_scale * math.hypot(*RECORDING_TO_VALLEY[:, 0])
+                return self._commit(xy, t, scale)
+
+            _, ok, votes = self.recording.update(frame, t, validate=validate, accept=accept_recording)
             if ok:
                 self.last_method = 'recording'
-                self.position = tuple((RECORDING_TO_VALLEY @ (*local, 1.)).tolist())
-                self.pending, self.locked = None, True
                 return self.position, True, votes
             # Give the recorded terrain's first observation one confirmation
             # frame before building the larger full-region feature index.
@@ -102,21 +123,26 @@ class SusuTracker:
             # Outside the small reference area, three global template searches
             # cost more than local verification. Probe periodically, not every frame.
             self.next_recording_probe = t + 4.
-        xy, votes = self._terrain(frame)
+        xy, votes, scale = self._terrain(canonical)
         self.last_method = 'sift' if xy is not None else 'none'
         if xy is None and self.dense_fallback is not None:
-            xy, votes = self.dense_fallback(frame, self.position)
+            previous = self.position if self.last_good is not None else None
+            xy, votes = self.dense_fallback(frame, previous)
+            scale = MINIMAP_SCALE  # The verifier samples the map at this fixed scale.
             if xy is not None:
                 self.last_method = 'loftr'
-        if xy is None:
+        if xy is None or not self.motion.gate.agrees(xy, t, self.motion.evidence, scale):
             self.pending, self.locked = None, False
             return self.position, False, votes
-        if not (self.locked and math.dist(self.position, xy) <= 25 or
+        continuous = self.motion.evidence is not None and self.motion.gate.position is not None
+        if not (self.locked and (continuous or math.dist(self.position, xy) <= 25) or
                 self.pending is not None and math.dist(self.pending, xy) <= 15):
             self.pending, self.locked = xy, False
             return self.position, False, votes
-        self.position, self.pending, self.locked = xy, None, True
-        return xy, True, votes
+        if validate is not None:
+            validate()
+        trusted = self._commit(xy, t, scale)
+        return self.position, trusted, votes
 
 
 def tracker_for(area, *, loftr_weights=None, device='cpu'):

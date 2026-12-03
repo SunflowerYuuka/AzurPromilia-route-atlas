@@ -5,6 +5,8 @@ import math
 import cv2
 import numpy as np
 
+from minimap_evidence import MotionHistory
+
 ROOT = Path(__file__).resolve().parent
 ROI = (55, 33, 180, 180)  # 1920 x 1080 client pixels, centered on the player
 DEFAULT_MAP = ROOT / 'assets' / 'map.png'
@@ -38,6 +40,8 @@ class Tracker:
         self.position = self.pending = None
         self.locked = False
         self.last_time = self.last_good = None
+        self.motion = MotionHistory()
+        self.pending_scale = None
 
     def _votes(self, query, scale, anchor):
         if scale not in self.layers:
@@ -82,21 +86,29 @@ class Tracker:
                 best = xy,len(group),quality
         return best
 
-    def update(self, rgb_numpy_minimap, t_seconds):
+    def reset_tracking(self):
+        self.pending, self.locked, self.last_good = None, False, None
+        self.motion.reset()
+
+    def update(self, rgb_numpy_minimap, t_seconds, *, validate=None, accept=None):
+        """Optionally validate capture and an enclosing tracker's candidate before commit."""
         t = float(t_seconds)
         frame = np.asarray(rgb_numpy_minimap)
         valid = (math.isfinite(t) and frame.ndim==3 and frame.shape[2]==3 and
                  min(frame.shape[:2]) >= 40 and frame.dtype==np.uint8)
         if not valid or (self.last_time is not None and t <= self.last_time):
-            self.pending, self.locked = None,False
+            self.reset_tracking()
             return self.position,False,0
-        if self.last_time is not None and t-self.last_time > 1:
-            self.pending,self.locked = None,False
+        if (self.last_time is not None and t-self.last_time > 1
+                or self.motion.shape not in (None, frame.shape)
+                or self.last_good is not None and t-self.last_good >= 3):
+            self.reset_tracking()
         self.last_time = t
-        gray = cv2.cvtColor(cv2.resize(frame,(180,180)),cv2.COLOR_RGB2GRAY)
-        query = detail(gray)
-        anchor = self.position if self.last_good is not None and t-self.last_good<3 else None
-        scales = [self.scale]
+        canonical = cv2.resize(frame, (180, 180))
+        self.motion.advance(canonical, frame.shape)
+        query = detail(cv2.cvtColor(canonical, cv2.COLOR_RGB2GRAY))
+        anchor = self.position if self.last_good is not None else None
+        scales = [self.pending_scale if self.pending is not None else self.scale]
         if anchor is None and self.pending is None:
             scales = list(dict.fromkeys([self.scale,self.base_scale] + [round(self.base_scale*f,3) for f in (0.95,1.05)]))
         options = [(self._votes(query,s,anchor),s) for s in scales]
@@ -105,11 +117,20 @@ class Tracker:
         if not enough:
             self.pending,self.locked = None,False
             return self.position,False,votes
+        if not self.motion.gate.agrees(xy, t, self.motion.evidence, scale):
+            self.pending, self.locked = None, False
+            return self.position, False, votes
+        continuous = self.motion.evidence is not None and self.motion.gate.position is not None
+        if not (self.locked and (continuous or math.dist(xy, self.position) <= 55)
+                or self.pending is not None and math.dist(self.pending, xy) <= 30):
+            self.pending, self.pending_scale, self.locked = xy, scale, False
+            return self.position, False, votes
+        if validate is not None:
+            validate()
+        if accept is not None and not accept(xy, scale):
+            self.pending, self.locked = None, False
+            return self.position, False, votes
+        self.motion.commit(xy, t, scale)
         self.scale = scale
-        if self.locked and math.dist(xy,self.position) > 55:
-            self.locked = False
-        if not self.locked and (self.pending is None or math.dist(self.pending,xy)>30):
-            self.pending = xy
-            return self.position,False,votes
         self.position,self.pending,self.locked,self.last_good = xy,None,True,t
         return xy,True,votes
