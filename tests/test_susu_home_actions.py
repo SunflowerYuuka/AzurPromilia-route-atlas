@@ -49,7 +49,9 @@ class HomeActions(unittest.TestCase):
         self.w._draw()
 
     def button(self, name, parent=None):
-        found = [w for w in children(parent or self.w) if isinstance(w, ttk.Button) and w.cget('text') == name]
+        parent = parent or self.w
+        found = [w for w in children(parent) if w.winfo_toplevel() == parent
+                 and isinstance(w, ttk.Button) and w.cget('text') == name]
         self.assertEqual(len(found), 1, name)
         return found[0]
 
@@ -81,9 +83,86 @@ class HomeActions(unittest.TestCase):
         self.w._switch()
         self.assertTrue(self.button('导出 ZIP').instate(['disabled']))
 
+    def mode_control(self, parent, label):
+        widgets = [w for w in children(parent) if w.winfo_toplevel() == parent]
+        controls = [w for w in widgets if isinstance(w, ttk.Checkbutton) and w.cget('text') == '显示路线']
+        self.assertEqual(len(controls), 1, '显示路线')
+        self.assertTrue(any(w.cget('text') == label for w in widgets if isinstance(w, ttk.Label)), label)
+        return controls[0]
+
+    def test_toggle_preserves_order_and_updates_export_mode(self):
+        control = self.mode_control(self.w, '路线跟随')
+        self.assertTrue(control.instate(['selected']))
+        self.assertTrue(self.w.canvas.find_withtag('route_line'))
+        before = self.files(), self.draft()
+        for checked, label, mode in [(False, '目标导航', 'target_navigation'), (True, '路线跟随', 'route_following')]:
+            with self.subTest(mode=mode):
+                control.invoke()
+                self.assertEqual(control.instate(['selected']), checked)
+                self.assertIs(self.mode_control(self.w, label), control)
+                self.assertEqual(bool(self.w.canvas.find_withtag('route_line')), checked)
+                target = self.tmp / 'export.zip'
+                with patch('app.messagebox.askokcancel', return_value=True), patch('app.filedialog.asksaveasfilename', return_value=target):
+                    self.button('导出 ZIP').invoke()
+                with zipfile.ZipFile(target) as package:
+                    route = json.loads(package.read('manifest.json'))['route']
+                self.assertEqual(route['mode'], mode)
+                self.assertEqual([(p['type'], p['x']) for p in route['points']],
+                                 [('resource', 140), ('waypoint', 170.75), ('resource', 140)])
+                self.assertEqual((self.files(), self.draft()), before)
+
+    def test_home_mode_survives_area_switch_and_reaches_create_and_launch(self):
+        control = self.mode_control(self.w, '路线跟随')
+        control.invoke()
+        self.w.area_menu.current(0)
+        self.w._switch()
+        self.assertTrue(control.instate(['selected']))
+        self.w.area_menu.current(1)
+        self.w._switch()
+        self.assertFalse(control.instate(['selected']))
+        self.assertEqual(self.w.route.size(), 3)
+        self.button('创建路线').invoke()
+        self.assertEqual(self.a.route['mode'], 'target_navigation')
+        self.a.search_catalog()
+        with patch('overlay._keys_worker'), patch('overlay._tracking_worker'):
+            self.button('开始导航').invoke()
+            self.assertIsNotNone(self.a.nav)
+            try:
+                self.assertEqual(self.a.nav.route['mode'], 'target_navigation')
+            finally:
+                self.a.nav.close()
+
+    def test_planner_toggle_preserves_order_progress_and_database(self):
+        self.a.show_legacy()
+        self.root.update()
+        self.a.route['progress'] = ['done']
+        self.a.save(1)
+        control = self.mode_control(self.root, '路线跟随')
+        before = [p['id'] for p in self.a.route['points']]
+        db = self.files()[Path('exploration.sqlite')]
+        self.assertTrue(self.a.canvas.find_withtag('route_line'))
+        control.invoke()
+        self.assertFalse(control.instate(['selected']))
+        self.mode_control(self.root, '目标导航')
+        self.assertFalse(self.a.canvas.find_withtag('route_line'))
+        self.assertEqual(self.a.list.curselection(), (1,))
+        saved, = self.a.lib.all()
+        self.assertEqual(saved['mode'], 'target_navigation')
+        self.assertEqual([p['id'] for p in saved['points']], before)
+        self.assertEqual(saved['progress'], ['done'])
+        self.assertEqual(self.files()[Path('exploration.sqlite')], db)
+        target = self.tmp / 'planner.zip'
+        with patch('app.messagebox.askokcancel', return_value=True), patch('app.filedialog.asksaveasfilename', return_value=target):
+            self.button('导出 ZIP', self.root).invoke()
+        with zipfile.ZipFile(target) as package:
+            route = json.loads(package.read('manifest.json'))['route']
+        self.assertEqual(route['mode'], 'target_navigation')
+        self.assertEqual([p['id'] for p in route['points']], before)
+        self.assertNotIn('progress', route)
+
     def test_import_shows_new_route_then_returns_to_intact_draft(self):
         package = self.tmp / 'import.zip'
-        self.a.lib.export_zip(dict(self.a.route, name='来自 ZIP'), package)
+        self.a.lib.export_zip(dict(self.a.route, name='来自 ZIP', mode='target_navigation'), package)
         before = self.draft()
         with patch('app.filedialog.askopenfilename', return_value=package) as choose, patch('app.messagebox.askokcancel', return_value=True) as confirm:
             self.button('导入 ZIP').invoke()
@@ -91,7 +170,16 @@ class HomeActions(unittest.TestCase):
         self.assertIs(choose.call_args.kwargs['parent'], self.w)
         self.assertIs(confirm.call_args.kwargs['parent'], self.w)
         self.assertIn('来自 ZIP', confirm.call_args.args[1])
+        self.assertIn('目标导航', confirm.call_args.args[1])
         self.assertTrue(self.root.winfo_viewable())
+        control = self.mode_control(self.root, '目标导航')
+        self.assertFalse(control.instate(['selected']))
+        self.assertFalse(self.a.canvas.find_withtag('route_line'))
+        self.a.select(0)
+        self.assertIs(self.mode_control(self.root, '路线跟随'), control)
+        self.assertTrue(control.instate(['selected']))
+        self.a.select(1)
+        self.assertFalse(control.instate(['selected']))
         self.assertEqual(self.a.combo.get(), '来自 ZIP')
         self.assertEqual(len(self.a.lib.all()), 2)
         self.a.search_catalog()

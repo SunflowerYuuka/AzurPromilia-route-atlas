@@ -1,4 +1,4 @@
-"""Version 1 route manifests and a local, file-backed route library.
+"""Version 1/2 route manifests and a local, file-backed route library.
 
 A shareable custom map explicitly names a library image in map['image'].
 A standard map is referenced only by id, version and pixel dimensions.
@@ -26,6 +26,9 @@ MAX_TOTAL = 64 * MiB
 MAX_IMAGE = 16 * MiB
 MAX_PIXELS = 16_000_000
 MAX_MANIFEST = MiB
+ROUTE_FOLLOWING = 'route_following'
+TARGET_NAVIGATION = 'target_navigation'
+MODE_LABELS = {ROUTE_FOLLOWING: '路线跟随', TARGET_NAVIGATION: '目标导航'}
 _IMAGE_NAME = re.compile(r'images/[A-Za-z0-9_-]{1,80}\.(?:png|jpg|jpeg)\Z', re.ASCII)
 
 
@@ -61,10 +64,14 @@ def _image_name(name):
     return name
 
 
-def _route(obj, local):
+def _route(obj, local, *, version=None):
     _require(isinstance(obj, dict), '路线必须是对象')
+    mode = obj.get('mode', None if version == 2 else ROUTE_FOLLOWING)
+    _require(isinstance(mode, str) and mode in MODE_LABELS, '路线模式缺失或无效')
+    # Old clients ignore this field, so v1 must not carry target-navigation semantics.
+    _require(version != 1 or mode == ROUTE_FOLLOWING, '路线模式与清单版本不匹配')
     m = _map(obj.get('map'))
-    out = {'name': _string(obj.get('name'), '路线名'), 'map': m, 'points': []}
+    out = {'name': _string(obj.get('name'), '路线名'), 'map': m, 'mode': mode, 'points': []}
     pts = obj.get('points')
     _require(isinstance(pts, list) and len(pts) <= 4096, '点位列表无效或过长')
     ids = set()
@@ -224,7 +231,7 @@ class Library:
             total += len(data)
             _require(total <= MAX_TOTAL, '分享包解压后总大小超限')
         _rename(shared, names)
-        manifest = _encoded({'version': 1, 'route': shared})
+        manifest = _encoded({'version': 2, 'route': shared})
         _require(total + len(manifest) <= MAX_TOTAL, '分享包解压后总大小超限')
         path = Path(path)
         with tempfile.TemporaryDirectory(dir=path.parent) as stage:
@@ -272,9 +279,9 @@ class Library:
                              and total <= MAX_TOTAL, 'ZIP 解压后大小超限')
                 _require('manifest.json' in archive.namelist(), '缺少路线清单 manifest.json')
                 manifest = _json(_member(archive, 'manifest.json'))
-                _require(isinstance(manifest, dict) and type(manifest.get('version')) is int and manifest['version'] == 1,
+                _require(isinstance(manifest, dict) and type(manifest.get('version')) is int and manifest['version'] in (1, 2),
                          '不支持该路线清单版本')
-                route = _route(manifest.get('route'), local=False)
+                route = _route(manifest.get('route'), local=False, version=manifest['version'])
                 refs = set(_refs(route))
                 included = set(archive.namelist()) - {'manifest.json'}
                 _require(not refs - included, '缺少引用的附图：' + ', '.join(sorted(refs - included)[:3]))
@@ -308,7 +315,7 @@ class Library:
         w = len(route['points']) - n
         images = sum(len(p['images']) for p in route['points'])
         map_type = '随包自定义底图' if 'image' in m else '标准地图包'
-        return (f"{route['name']}\n{map_type}：{m['id']} · {m['version']} · {m['width']} × {m['height']}\n"
+        return (f"{route['name']}\n{MODE_LABELS[route['mode']]}\n{map_type}：{m['id']} · {m['version']} · {m['width']} × {m['height']}\n"
                 f'资源点 {n}，路径点 {w}，附图 {images} 张')
 
     def import_zip(self, path):

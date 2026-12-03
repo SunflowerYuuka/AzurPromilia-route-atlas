@@ -7,7 +7,8 @@ import tkinter as tk
 from tkinter import ttk, messagebox, filedialog, simpledialog
 from uuid import uuid4
 from PIL import Image, ImageTk
-from routes import Library
+from routes import Library, MODE_LABELS, ROUTE_FOLLOWING
+from susu_ui import RouteModeControl
 from point_editor import edit_point, preview
 
 BASE = Path(__file__).resolve().parent
@@ -50,7 +51,7 @@ class App:
         self.lib.installed_maps.extend({key: area[key] for key in ('id','version','width','height')} for area in self.catalog)
         self.items = self.lib.all()
         if not self.items:
-            self.items = [dict(id=uuid4().hex,name='沿岸试走 · 示例路线',map=self.map_info.copy(),progress=[],points=[
+            self.items = [dict(id=uuid4().hex,name='沿岸试走 · 示例路线',map=self.map_info.copy(),mode=ROUTE_FOLLOWING,progress=[],points=[
                 point('示例采集点 · 出发','resource',(560,380),'录屏起点附近。确认采集后手动标记。'),
                 point('示例途经点 · 沿岸','waypoint',(704,345),'沿录屏行进方向向岸边移动。'),
                 point('示例采集点 · 岸边','resource',(883,308),'此处是试走终点。示例标记仅用于验证导航。')])]
@@ -111,6 +112,8 @@ class App:
         self.combo.pack(side='left',fill='x',expand=True)
         self.combo.bind('<<ComboboxSelected>>',lambda _:self.select(self.combo.current()))
         ttk.Button(row,text='新建',width=5,command=self.new).pack(side='left',padx=(4,0))
+        self.route_mode=RouteModeControl(side,self.change_route_mode)
+        self.route_mode.pack(anchor='w')
         ttk.Label(side,textvariable=self.subtitle).pack(anchor='w',pady=4)
         self.list=tk.Listbox(side,exportselection=False,activestyle='none',width=31,height=11,bd=0,highlightthickness=1,highlightbackground='#aec7df',selectbackground='#245da0',font=('Microsoft YaHei UI',10))
         self.list.pack(fill='both',expand=True)
@@ -133,6 +136,7 @@ class App:
 
     def select(self,i):
         self.route=self.items[i]
+        self.route_mode.mode.set(self.route['mode'])
         self.combo.configure(values=[r['name'] for r in self.items]);self.combo.current(i)
         self.settings['active']=self.route['id'];self.save_settings()
         m=self.route['map'];area=self.area_by_id.get(m['id'])
@@ -144,7 +148,7 @@ class App:
             self.img=Image.open(area['image']).convert('RGB');label=f"{area['name']} · 素素地图 · CC BY-NC 4.0"
         else:
             self.img=self.default_map;label='录屏试用区 · 示例点位'
-        self.source_label.configure(text=label+'  /  连线表示访问顺序')
+        self.source_label.configure(text=label)
         self.start_xy=None;self.mode='browse';self.fit();self.refresh();self.set_mode('browse')
 
     def refresh(self,idx=None):
@@ -166,6 +170,16 @@ class App:
 
     def save(self,idx=None):
         self.lib.save(self.route);self.refresh(idx)
+
+    def change_route_mode(self, mode):
+        try:
+            self.lib.save(dict(self.route, mode=mode))
+        except (OSError, ValueError) as exc:
+            self.route_mode.mode.set(self.route['mode'])
+            messagebox.showerror('路线模式保存失败', str(exc), parent=self.root)
+            return
+        self.route['mode'] = mode
+        self.draw()
 
     def permit_structure(self):
         if self.route['progress']:
@@ -194,7 +208,8 @@ class App:
         self.photo=ImageTk.PhotoImage(self.img.transform((w,h),Image.Transform.AFFINE,(1/s,0,-l/s,0,1/s,-t/s),Image.Resampling.BILINEAR,fillcolor='#172e47'))
         c.create_image(0,0,image=self.photo,anchor='nw')
         pts=self.route['points'];coords=[(l+p['x']*s,t+p['y']*s) for p in pts]
-        if len(coords)>1:c.create_line(*[v for xy in coords for v in xy],fill='#ffd471',width=2,dash=(6,3))
+        if len(coords)>1 and self.route['mode']==ROUTE_FOLLOWING:
+            c.create_line(*[v for xy in coords for v in xy],fill='#ffd471',width=2,dash=(6,3),tags='route_line')
         for i,(p,(x,y)) in enumerate(zip(pts,coords)):
             is_way=p['type']=='waypoint'
             if (is_way and self.filter.get()=='仅资源点') or (not is_way and self.filter.get()=='仅路径点'):continue
@@ -259,7 +274,7 @@ class App:
                 on_legacy=self.show_legacy, on_exit=self.close, is_explored=self.is_explored,
                 on_explored=self.mark_explored, on_mark_route=self.mark_route,
                 on_import=self.import_home_route, on_export=self.export_home_route,
-                on_settings=lambda: self.configure(self.home))
+                on_settings=lambda: self.configure(self.home), include_mode=True)
         self.root.withdraw();self.home.deiconify();self.home.lift()
 
     def is_explored(self, area, point):
@@ -303,12 +318,12 @@ class App:
         if getattr(self,'home',None) and self.home.winfo_exists():self.home.withdraw()
         self.root.deiconify();self.root.lift()
 
-    def save_home_route(self,area,name,selected):
-        self.create_catalog_route(area,name,selected)
+    def save_home_route(self,area,name,selected,mode=ROUTE_FOLLOWING):
+        self.create_catalog_route(area,name,selected,mode)
         self.show_legacy()
 
-    def navigate_home(self,area,name,selected):
-        self.create_catalog_route(area,name,selected)
+    def navigate_home(self,area,name,selected,mode=ROUTE_FOLLOWING):
+        self.create_catalog_route(area,name,selected,mode)
         self.home.withdraw()
         try:
             self.navigate(False,return_home=True)
@@ -316,7 +331,7 @@ class App:
             if self.nav is None:self.search_catalog()
 
     @staticmethod
-    def catalog_route(area,name,selected):
+    def catalog_route(area,name,selected,mode=ROUTE_FOLLOWING):
         m={k:area[k] for k in ('id','version','width','height')}
         points=[]
         for entry in selected:
@@ -324,16 +339,16 @@ class App:
             if entry.get('type')=='waypoint':p.update(type='waypoint',note='自定义路径点')
             else:p['resource_id']=str(entry['id'])
             p.update(x=entry['x'], y=entry['y']);points.append(p)
-        return dict(id=uuid4().hex,name=name,map=m,points=points,progress=[])
+        return dict(id=uuid4().hex,name=name,map=m,mode=mode,points=points,progress=[])
 
-    def create_catalog_route(self,area,name,selected):
-        route = self.catalog_route(area, name, selected)
+    def create_catalog_route(self,area,name,selected,mode=ROUTE_FOLLOWING):
+        route = self.catalog_route(area, name, selected, mode)
         self.lib.save(route);self.items.append(route);self.select(len(self.items)-1)
 
     def new(self):
         name=simpledialog.askstring('新建路线','路线名称',parent=self.root)
         if name and name.strip():
-            route=dict(id=uuid4().hex,name=name.strip(),map=self.map_info.copy(),points=[],progress=[]);self.lib.save(route);self.items.append(route);self.select(len(self.items)-1);self.set_mode('resource')
+            route=dict(id=uuid4().hex,name=name.strip(),map=self.map_info.copy(),mode=ROUTE_FOLLOWING,points=[],progress=[]);self.lib.save(route);self.items.append(route);self.select(len(self.items)-1);self.set_mode('resource')
 
     def edit(self):
         i=self.index()
@@ -414,13 +429,13 @@ class App:
     def export(self):
         self.export_route(self.route, self.root)
 
-    def export_home_route(self, area, name, selected):
-        self.export_route(self.catalog_route(area, name, selected), self.home)
+    def export_home_route(self, area, name, selected, mode=ROUTE_FOLLOWING):
+        self.export_route(self.catalog_route(area, name, selected, mode), self.home)
 
     def export_route(self, route, parent):
         pts = route['points']
         n = sum(len(p['images']) for p in pts)
-        summary = (f"{route['name']}\n{len(pts)} 个有序点位，{n} 张关联参考图\n地图包 "
+        summary = (f"{route['name']}\n{MODE_LABELS[route['mode']]}\n{len(pts)} 个有序点位，{n} 张关联参考图\n地图包 "
                    f"{route['map']['id']} @ {route['map']['version']}\n\n请检查附图内的个人信息，并确认具有分享权限。")
         if not messagebox.askokcancel('分享预览', summary, parent=parent):
             return

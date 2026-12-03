@@ -7,6 +7,7 @@ from uuid import uuid4
 from PIL import Image, ImageTk
 
 from marker_style import MarkerRenderer
+from routes import MODE_LABELS, ROUTE_FOLLOWING, TARGET_NAVIGATION
 
 
 SITE = 'https://lsxy.susudesu.com/'
@@ -14,13 +15,31 @@ SITE = 'https://lsxy.susudesu.com/'
 
 def choose_points(parent, areas, on_create, *, on_navigate=None, on_legacy=None, on_exit=None,
                   is_explored=None, on_explored=None, on_mark_route=None,
-                  on_import=None, on_export=None, on_settings=None):
-    """Open a picker; on success pass the area, trimmed name and ordered point dicts."""
+                  on_import=None, on_export=None, on_settings=None, include_mode=False):
+    """Pass area, name and ordered points to route actions, plus mode if requested."""
     if not areas:
         messagebox.showinfo('素素地图', '暂无可用区域。', parent=parent)
         return None
     return _Picker(parent, areas, on_create, on_navigate, on_legacy, on_exit, is_explored, on_explored, on_mark_route,
-                   on_import, on_export, on_settings)
+                   on_import, on_export, on_settings, include_mode)
+
+
+class RouteModeControl(ttk.Frame):
+    """A route mode switch shared by the home draft and saved-route planner."""
+
+    def __init__(self, parent, on_change):
+        super().__init__(parent)
+        self.mode = tk.StringVar(self, value=ROUTE_FOLLOWING)
+        ttk.Checkbutton(self, text='显示路线', variable=self.mode,
+                        onvalue=ROUTE_FOLLOWING, offvalue=TARGET_NAVIGATION,
+                        command=lambda: on_change(self.mode.get())).pack(side='left')
+        self.label = ttk.Label(self)
+        self.label.pack(side='left', padx=8)
+        self.mode.trace_add('write', self._update_label)
+        self._update_label()
+
+    def _update_label(self, *_):
+        self.label.configure(text=MODE_LABELS[self.mode.get()])
 
 
 def _listbox(parent, height):
@@ -68,8 +87,9 @@ def _draw_cover(event):
 
 class _Picker(tk.Toplevel):
     def __init__(self, parent, areas, on_create, on_navigate, on_legacy, on_exit, is_explored, on_explored, on_mark_route,
-                 on_import, on_export, on_settings):
+                 on_import, on_export, on_settings, include_mode):
         super().__init__(parent)
+        self.include_mode = include_mode
         self.title('素素地图 · 路线首页')
         self.on_navigate = on_navigate
         self.on_mark_route = on_mark_route
@@ -184,8 +204,10 @@ class _Picker(tk.Toplevel):
         ttk.Label(label_bar, text='路线名称', background='white').pack(side='left', padx=(0, 6))
         self.name = ttk.Entry(label_bar, textvariable=self.route_name, width=16)
         self.name.pack(side='left', fill='x', expand=True)
+        self.route_mode = RouteModeControl(side, lambda _: self._draw())
+        self.route_mode.grid(row=5, column=0, sticky='w', pady=(0, 4))
         actions = ttk.Frame(side, style='Card.TFrame')
-        actions.grid(row=5, column=0, sticky='ew')
+        actions.grid(row=6, column=0, sticky='ew')
         self.create_button = ttk.Button(actions, text='创建路线', command=self._create)
         self.create_button.pack(side='left', expand=True, fill='x', padx=(0, 4))
         self.navigate_button = ttk.Button(actions, text='开始导航', style='Accent.TButton', command=self._navigate)
@@ -210,10 +232,11 @@ class _Picker(tk.Toplevel):
 
     def _switch(self, *_):
         if self.area is not None:
-            self.drafts[self.area['id']] = self.route_name.get(), self.chosen
+            self.drafts[self.area['id']] = self.route_name.get(), self.chosen, self.route_mode.mode.get()
         self.area = self.areas[self.area_menu.current()]
-        name, self.chosen = self.drafts.get(self.area['id'], ('', []))
+        name, self.chosen, mode = self.drafts.get(self.area['id'], ('', [], ROUTE_FOLLOWING))
         self.route_name.set(name)
+        self.route_mode.mode.set(mode)
         self.photo = self.source = None
         self.image_error = ''
         try:
@@ -411,7 +434,7 @@ class _Picker(tk.Toplevel):
         coords = [self._xy(p) for p in self.chosen]
         if panning:
             c.tag_lower('basemap')
-        if len(coords) > 1 and not panning:
+        if len(coords) > 1 and not panning and self.route_mode.mode.get() == ROUTE_FOLLOWING:
             c.create_line(*coords, fill='#f2c45d', width=3, tags='route_line')
         # Cull before touching Tk or decoding icons. Route pins are painted last.
         chosen_ids = {p.get('id') for p in self.chosen}
@@ -504,9 +527,15 @@ class _Picker(tk.Toplevel):
 
         self.export_button.state(['!disabled' if self.chosen and self.on_export else 'disabled'])
 
+    def _route_action(self, callback, default_name=''):
+        args = (self.area, self.route_name.get().strip() or default_name, list(self.chosen))
+        if self.include_mode:
+            args += (self.route_mode.mode.get(),)
+        callback(*args)
+
     def _export(self):
         if self.chosen and self.on_export:
-            self.on_export(self.area, self.route_name.get().strip() or '临时路线', list(self.chosen))
+            self._route_action(self.on_export, '临时路线')
 
     def _mark_route(self):
         msg = self.on_mark_route(self.area, self.route_name.get().strip() or '当前路线', self.chosen, self)
@@ -515,12 +544,12 @@ class _Picker(tk.Toplevel):
 
     def _navigate(self):
         try:
-            self.on_navigate(self.area, self.route_name.get().strip() or '临时路线', list(self.chosen))
+            self._route_action(self.on_navigate, '临时路线')
         except (ValueError, OSError) as exc:
             messagebox.showerror('无法开始导航', str(exc), parent=self)
 
     def _create(self):
         try:
-            self.on_create(self.area, self.route_name.get().strip(), list(self.chosen))
+            self._route_action(self.on_create)
         except (ValueError, OSError) as exc:
             messagebox.showerror('路线创建失败', str(exc), parent=self)
