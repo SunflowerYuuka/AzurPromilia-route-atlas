@@ -1,7 +1,8 @@
 import re
 import tkinter as tk
-from tkinter import ttk, messagebox
-from overlay import DEFAULT_KEYS, EXIT_KEYS, parse_key
+from tkinter import ttk, filedialog, messagebox
+from overlay import DEFAULT_KEYS, EXIT_KEYS, WINDOWS, parse_key
+from rare_kibo import alert_sound
 from vision import ROI
 
 
@@ -37,7 +38,8 @@ def configure(parent, settings, save):
             if len(set(parse_key(v) for v in keys.values()))!=len(actions):raise ValueError('快捷键不能重复')
             if any(parse_key(v) in set(map(parse_key, EXIT_KEYS)) for k,v in keys.items() if k!='close'):
                 raise ValueError('F12 和 Ctrl+Shift+Q 已保留用于停止导航')
-            settings.update(roi=roi,roi_auto=auto.get(),geometry=data['geometry'],opacity=opacity,keys=keys,game_title=data['game_title']);save();win.destroy()
+            settings.update(roi=roi,roi_auto=auto.get(),geometry=data['geometry'],opacity=opacity,keys=keys,game_title=data['game_title'],
+                            rare_kibo_enabled=rare_enabled.get(),rare_kibo_wav=audio.get().strip());save();win.destroy()
         except (ValueError,OSError) as exc:messagebox.showerror('设置未保存',str(exc),parent=win)
     auto=tk.BooleanVar(value=settings.get('roi_auto',tuple(settings.get('roi',ROI))==tuple(ROI)))
     scale_hint=ttk.Label(panel,text='')
@@ -47,5 +49,27 @@ def configure(parent, settings, save):
     auto.trace_add('write',update_scale_hint)
     ttk.Checkbutton(panel,text='随窗口缩放取景',variable=auto).grid(row=len(values),column=0,sticky='w')
     update_scale_hint()
-    ttk.Button(panel,text='保存',command=commit).grid(row=len(values)+1,column=1,sticky='e',pady=8)
+    row = len(values)+1
+    rare_enabled = tk.BooleanVar(value=settings.get('rare_kibo_enabled') is True)
+    toggle = ttk.Checkbutton(panel, text='稀有奇波提示音', variable=rare_enabled)
+    toggle.grid(row=row, column=0, sticky='w')
+    ttk.Label(panel, text='仅实机导航、游戏在前台且已本机校准时监测').grid(row=row, column=1, sticky='w')
+    audio = tk.StringVar(value=settings.get('rare_kibo_wav') or '')
+    ttk.Label(panel, text='本机 WAV（留空用默认音）').grid(row=row+1, column=0, sticky='w')
+    ttk.Entry(panel, textvariable=audio, width=34).grid(row=row+1, column=1, sticky='ew')
+
+    def choose_audio():
+        path = filedialog.askopenfilename(parent=win, title='选择本机提示音', filetypes=[('WAV', '*.wav')])
+        if path:
+            audio.set(path)
+
+    audio_buttons = ttk.Frame(panel)
+    audio_buttons.grid(row=row+2, column=1, sticky='w')
+    ttk.Button(audio_buttons, text='选择 WAV', command=choose_audio).pack(side='left')
+    preview = ttk.Button(audio_buttons, text='试听', command=lambda: alert_sound.request(audio.get().strip()))
+    preview.pack(side='left')
+    if not WINDOWS:
+        toggle.state(['disabled'])
+        preview.state(['disabled'])
+    ttk.Button(panel,text='保存',command=commit).grid(row=row+3,column=1,sticky='e',pady=8)
     win.grab_set()

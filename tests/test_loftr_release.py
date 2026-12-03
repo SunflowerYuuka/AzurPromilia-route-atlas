@@ -158,7 +158,7 @@ class InstallerRelease(unittest.TestCase):
             base = Path(temp)
             src, work, out = (base / part for part in ('source', 'work', 'release'))
             src.mkdir(); work.mkdir(); out.mkdir()
-            modules = ('app dense_verify exploration marker_style minimap_evidence minimap_symbols navigation_session overlay point_editor routes '
+            modules = ('app dense_verify exploration marker_style minimap_evidence minimap_symbols navigation_session overlay point_editor rare_kibo routes '
                        'route_symbols settings_ui sift_candidates susu_data susu_tracker '
                        'susu_ui theme vision loftr_preflight loftr_startup').split()
             public = ['README.md', 'LICENSE', 'docs/tutorial.md', 'Install-LoFTR.cmd', 'Install-LoFTR.ps1',
@@ -181,7 +181,8 @@ class InstallerRelease(unittest.TestCase):
             subprocess.run(['git', 'init', '-q', str(src)], check=True)
             subprocess.run(['git', '-C', str(src), 'add', 'assets'], check=True)
             for rel in ['assets/susu/private.webp', 'assets/susu/route.db', 'assets/susu/model.ckpt',
-                        'tools/.env', 'python.exe', 'venv/lib.whl', 'loftr_frozen.py']:
+                        'tools/.env', 'python.exe', 'venv/lib.whl', 'loftr_frozen.py',
+                        'private-calibration/rare-kibo.json', 'private-calibration/icon.png', 'private-calibration/alert.wav']:
                 path = src / rel; path.parent.mkdir(parents=True, exist_ok=True); path.touch()
             dist = work / 'dist'; dist.mkdir()
             exes = ['AzurPromilia-Route-Atlas-Windows-x64.exe', 'AzurPromilia-LoFTR-Trial.exe']

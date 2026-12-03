@@ -61,6 +61,18 @@ if WINDOWS:
     async_key_state = native('GetAsyncKeyState', wt.SHORT, ctypes.c_int)
     peek = native('PeekMessageW', wt.BOOL, ptr(wt.MSG), hwnd_t, uint, uint, uint)
     window_at = native('WindowFromPoint', hwnd_t, wt.POINT)
+    prior_window = native('GetWindow', hwnd_t, hwnd_t, uint)
+    window_rect = native('GetWindowRect', wt.BOOL, hwnd_t, ptr(wt.RECT))
+    window_visible = native('IsWindowVisible', wt.BOOL, hwnd_t)
+    window_pid = native('GetWindowThreadProcessId', wt.DWORD, hwnd_t, ptr(wt.DWORD))
+    KERNEL = ctypes.WinDLL('kernel32', use_last_error=True)
+    open_process = KERNEL.OpenProcess
+    open_process.argtypes, open_process.restype = (wt.DWORD, wt.BOOL, wt.DWORD), wt.HANDLE
+    query_process_path = KERNEL.QueryFullProcessImageNameW
+    query_process_path.argtypes = (wt.HANDLE, wt.DWORD, wt.LPWSTR, ptr(wt.DWORD))
+    query_process_path.restype = wt.BOOL
+    close_handle = KERNEL.CloseHandle
+    close_handle.argtypes, close_handle.restype = (wt.HANDLE,), wt.BOOL
     set_capture_dpi = (native('SetThreadDpiAwarenessContext', hwnd_t, hwnd_t)
                        if hasattr(USER, 'SetThreadDpiAwarenessContext') else None)
     get_dc = native('GetDC', wt.HDC, hwnd_t)
@@ -86,14 +98,65 @@ if WINDOWS:
     blit = gdi('BitBlt', wt.BOOL, wt.HDC, ctypes.c_int, ctypes.c_int, ctypes.c_int,
                ctypes.c_int, wt.HDC, ctypes.c_int, ctypes.c_int, wt.DWORD)
     flush_gdi = gdi('GdiFlush', wt.BOOL)
+    make_region = gdi('CreateRectRgn', wt.HANDLE, *([ctypes.c_int]*4))
+    dc_region = gdi('GetRandomRgn', ctypes.c_int, wt.HDC, wt.HANDLE, ctypes.c_int)
+    diff_region = gdi('CombineRgn', ctypes.c_int, wt.HANDLE, wt.HANDLE, wt.HANDLE, ctypes.c_int)
 
 
 def _grab_roi(x, y, w, h):
-    screen = get_dc(None)
+    return _grab_pixels(None, x, y, w, h)
+
+
+def _whole_client_region_visible(dc, box):
+    # BitBlt clips the destination, not the source. Check the entire source
+    # rectangle against Windows' system-visible region, not just sample points.
+    visible = make_region(0, 0, 0, 0)
+    requested = make_region(*box)
+    try:
+        return bool(visible and requested and dc_region(dc, visible, 4) == 1  # SYSRGN, screen coordinates
+                    and diff_region(requested, requested, visible, 4) == 1)   # RGN_DIFF == NULLREGION
+    finally:
+        if requested:
+            free_object(requested)
+        if visible:
+            free_object(visible)
+
+
+def _client_crop_visible(dc, handle, box):
+    # DWM can keep a redirected HWND's GDI surface intact even when another
+    # top-level window covers it. Conservatively reject any visible window
+    # above the game's root whose bounds overlap. No pixels from it are read.
+    above = ancestor(handle, 2)
+    if not above or not _whole_client_region_visible(dc, box):
+        return False
+    for _ in range(512):
+        above = prior_window(above, 3)  # GW_HWNDPREV, higher in Z order
+        if not above:
+            return True
+        if window_visible(above):
+            bounds = wt.RECT()
+            if not window_rect(above, ctypes.byref(bounds)) or _intersection(
+                    box, (bounds.left, bounds.top, bounds.right, bounds.bottom)):
+                return False
+    return False
+
+
+def _grab_client_roi(handle, x, y, w, h):
+    if not handle:
+        raise ValueError('Missing game window')
+    _, (left, top) = _client_geometry(handle)
+    box = (left+x, top+y, left+x+w, top+y+h)
+    return _grab_pixels(handle, x, y, w, h, box)
+
+
+def _grab_pixels(handle, x, y, w, h, client_box=None):
+    screen = get_dc(handle)
     mem = bitmap = original = None
     try:
         if not screen:
-            raise OSError('无法访问屏幕')
+            raise OSError('无法访问取景区域')
+        if client_box is not None and not _client_crop_visible(screen, handle, client_box):
+            raise ValueError('游戏取景区域未完全可见')
         mem = make_dc(screen)
         info = BitmapInfo(ctypes.sizeof(BitmapInfo), w, -h, 1, 32)
         bits = ctypes.c_void_p()
@@ -101,9 +164,14 @@ def _grab_roi(x, y, w, h):
         if not mem or not bitmap or not bits.value:
             raise OSError('无法创建小地图缓冲区')
         original = select_object(mem, bitmap)
-        if not original or not blit(mem, 0, 0, w, h, screen, x, y, 0x40CC0020):
+        # Keep the existing tracker capture unchanged. Alerts use the game's
+        # client DC and do not ask GDI to include layered windows.
+        rop = 0x00CC0020 if client_box is not None else 0x40CC0020
+        if not original or not blit(mem, 0, 0, w, h, screen, x, y, rop):
             raise OSError('无法读取小地图画面')
         flush_gdi()
+        if client_box is not None and not _client_crop_visible(screen, handle, client_box):
+            raise ValueError('游戏取景区域未完全可见')
         data = (ctypes.c_ubyte * (w*h*4)).from_address(bits.value)
         return np.ctypeslib.as_array(data).reshape(h, w, 4)[:, :, 2::-1].copy()
     finally:
@@ -114,7 +182,7 @@ def _grab_roi(x, y, w, h):
         if mem:
             free_dc(mem)
         if screen:
-            release_dc(None, screen)
+            release_dc(handle, screen)
 
 
 def _keys_worker(keys, stop, actions, enqueue=None):
@@ -256,6 +324,131 @@ class LiveSource:
 
     def close(self):
         pass
+
+
+def _window_title(handle):
+    title = ctypes.create_unicode_buffer(512)
+    return title.value if handle and title_of(handle, title, len(title)) else ''
+
+
+def _window_executable(handle):
+    pid = wt.DWORD()
+    if not handle or not window_pid(handle, ctypes.byref(pid)):
+        return ''
+    process = open_process(0x1000, False, pid.value)  # PROCESS_QUERY_LIMITED_INFORMATION, no process memory
+    if not process:
+        return ''
+    try:
+        path = ctypes.create_unicode_buffer(32768)
+        n = wt.DWORD(len(path))
+        return os.path.basename(path.value) if query_process_path(process, 0, path, ctypes.byref(n)) else ''
+    finally:
+        close_handle(process)
+
+
+class RareGameSource:
+    """Foreground-only client crops; no tracking state or access to the desktop DC."""
+
+    def __init__(self, profile, roi, title, auto_scale, shared):
+        self.profile, self.roi, self.auto_scale, self.shared = profile, roi, auto_scale, shared
+        self.titles = tuple(t.casefold() for t in ([str(title)] if title else
+                                                  ['蓝色星原', 'Azur Promilia', 'AzurPromilia']))
+        self.previous = None
+
+    def sample(self):
+        try:
+            return self._sample()
+        except (OSError, ValueError):
+            return None
+
+    def _sample(self):
+        hwnd = foreground()
+        title = _window_title(hwnd)
+        executable = self.profile.window_executable.casefold()
+        if (title.casefold() != self.profile.window_title.casefold()
+                or not any(t in title.casefold() for t in self.titles)
+                or _window_executable(hwnd).casefold() != executable):
+            return None
+        size, origin = _client_geometry(hwnd)
+        if size != self.profile.client_size:
+            return None
+        identity = (hwnd, title, size, origin)
+        changed = self.previous is not None and identity != self.previous
+        self.previous = identity
+        if changed:
+            return None  # break pending hit/absence evidence when the capture context changes
+
+        def eligible():
+            return (foreground() == hwnd and _window_title(hwnd) == title
+                    and _window_executable(hwnd).casefold() == executable
+                    and _client_geometry(hwnd) == (size, origin) and foreground() == hwnd)
+
+        def capture(channel, box):
+            if channel is None:
+                return False, None  # unconfigured channel does not participate
+            if box is None:
+                return None, None
+            x, y, w, h = box
+            if not eligible() or (w, h) != channel.size:
+                return None, None
+            left, top = origin[0]+x, origin[1]+y
+            context = CaptureContext(hwnd, size, (left, top, left+w, top+h), origin)
+            try:
+                _check_crop_visibility(context, self.shared['excluded'])
+                if not eligible():
+                    return None, None
+                frame = _grab_client_roi(hwnd, x, y, w, h)
+                if not eligible():
+                    return None, None
+                _check_crop_visibility(context, self.shared['excluded'])
+                return channel.match(frame), context
+            except (ValueError, OSError):
+                return None, None
+
+        at = time.monotonic()
+        minimap = self.profile.minimap
+        try:
+            map_box = client_roi(self.roi, size, self.auto_scale) if minimap else None
+        except ValueError:
+            map_box = None  # do not suppress a separately calibrated viewport
+        mini_hit, mini_context = capture(minimap, map_box)
+        view_hit, view_context = capture(self.profile.viewport, self.profile.viewport_box)
+        if not eligible() or (mini_context is None and view_context is None):
+            return None
+
+        def validate():
+            try:
+                if time.monotonic() - at > 1. or not eligible():
+                    return False
+                for context in (mini_context, view_context):
+                    if context is not None:
+                        _validate_capture(context, self.shared['excluded'])
+                return eligible()
+            except (OSError, ValueError):
+                return False
+
+        return at, mini_hit, view_hit, validate
+
+
+def _rare_worker(settings, shared, stop):
+    # Fail closed for planning, replay, missing/invalid calibrations and non-Windows.
+    if not WINDOWS or settings.get('video') or settings.get('rare_kibo_enabled') is not True:
+        return
+    from rare_kibo import alert_sound, load_profile, monitor
+    from vision import ROI
+    try:
+        profile = load_profile(os.environ.get('AZUR_RARE_KIBO_CALIBRATION'))
+        if profile is None or stop.is_set():
+            return
+        roi = tuple(map(int, settings.get('roi') or ROI))
+        if set_capture_dpi:
+            set_capture_dpi(-4)
+        source = RareGameSource(profile, roi, settings.get('game_title'),
+                                settings.get('roi_auto', roi == tuple(ROI)), shared)
+        monitor(stop, source.sample, lambda eligible: alert_sound.request(settings.get('rare_kibo_wav'), eligible))
+    except Exception as exc:
+        # Optional alert errors cannot suspend the tracking worker or publish results.
+        logging.getLogger(__name__).warning('Rare Kibo monitoring paused (%s)', type(exc).__name__)
 
 
 class ReplaySource:
@@ -521,6 +714,9 @@ class Navigator:
         self._bounds()
         self.threads = [threading.Thread(target=_tracking_worker, args=(dict(settings), self.shared, self.stop, self.results, map_image.size), daemon=True)]
         if WINDOWS:
+            if settings.get('rare_kibo_enabled') is True and not settings.get('video'):
+                self.threads.append(threading.Thread(target=_rare_worker, args=(dict(settings), self.shared, self.stop),
+                                                     daemon=True, name='rare-kibo-monitor'))
             self.threads.append(threading.Thread(target=_keys_worker, args=(self.keys, self.stop, self.actions, self._queue_action), daemon=True))
         else:
             self.interactive = True
