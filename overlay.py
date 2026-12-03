@@ -8,9 +8,13 @@ import threading
 import time
 import tkinter as tk
 from tkinter import ttk
+from typing import NamedTuple
 
 import numpy as np
 from PIL import Image, ImageOps, ImageTk
+
+from navigation_session import NavigationSession, visible_route
+from routes import ROUTE_FOLLOWING
 
 
 DEFAULT_KEYS = dict(done='F6', skip='F7', undo='F8', interact='F9', view='F10', hide='F11', close='F12')
@@ -256,15 +260,30 @@ def tracking_profile(area, env):
     return ('LoFTR CUDA', .16) if env.get('AZUR_LOFTR_DEVICE') == 'cuda' else ('LoFTR CPU 慢速', .8)
 
 
+class TrackingResult(NamedTuple):
+    position: tuple | None
+    status: str
+    votes: int
+    sample_start: float | None  # local monotonic clock, for latency and in-flight samples
+    trusted: bool
+    captured_at: float | None   # source clock: native capture time or replay frame time
+    sequence: int               # each published result, including suspensions
+
+
 def _tracking_worker(settings, shared, stop, results, map_size):
     source = None
-    sample_start = None
-    def publish(pos, status, votes):
+    sample_start = captured_at = None
+    sequence = 0
+
+    def publish(pos, status, votes, trusted=False):
+        nonlocal sequence
+        sequence += 1
+        result = TrackingResult(pos, status, votes, sample_start, trusted, captured_at, sequence)
         try:
             results.get_nowait()
         except queue.Empty:
             pass
-        results.put_nowait((pos, status, votes, sample_start))
+        results.put_nowait(result)
     try:
         from vision import Tracker, ROI
         roi = tuple(map(int, settings.get('roi') or ROI))
@@ -286,16 +305,16 @@ def _tracking_worker(settings, shared, stop, results, map_size):
             tracker = Tracker()
         lost = None
         while not stop.is_set():
-            start = time.monotonic()
+            sample_start = start = time.monotonic()
+            captured_at = None
             try:
-                rgb, seconds = source.read(shared['excluded'])
-                sample_start = start
-                pos, trusted, votes = tracker.update(rgb, seconds)
+                rgb, captured_at = source.read(shared['excluded'])
+                pos, trusted, votes = tracker.update(rgb, captured_at)
                 valid = trusted and pos is not None and 0 <= pos[0] < map_size[0] and 0 <= pos[1] < map_size[1]
                 if valid:
                     # Tracker verifies two consistent samples before restoring confidence.
                     lost = None
-                    publish((float(pos[0]), float(pos[1])), '已定位', votes)
+                    publish((float(pos[0]), float(pos[1])), '已定位', votes, trusted=True)
                 else:
                     lost = start if lost is None else lost
                     publish(None, '定位中 · 请重新校准' if start-lost >= 3 else '定位中', votes)
@@ -349,11 +368,28 @@ def _hud_text(canvas, x, y, text, width, *, backing=None, **style):
         canvas.tag_lower(plate, item)
 
 
+def _clip_ray(cx, cy, tx, ty, w, h):
+    dx, dy = tx-cx, ty-cy
+    t = min(1., (w-cx if dx > 0 else -cx)/dx if dx else 1.,
+            (h-cy if dy > 0 else -cy)/dy if dy else 1.)
+    return cx + dx*t, cy + dy*t
+
+
 class Navigator:
     """Owns two aligned top-level windows, a viewer and two stoppable workers."""
-    def __init__(self, root, route, map_image, image_path, on_progress, on_close, settings):
+    def __init__(self, root, route, map_image, image_path, on_progress, on_close, settings, *, on_indexed_progress=None):
         self.root, self.route, self.map = root, route, map_image
         self.image_path, self.on_progress, self.on_close = image_path, on_progress, on_close
+        self.on_indexed_progress = on_indexed_progress
+        # Saved manual actions can be sparse when a prior target was reached
+        # automatically. Only a contiguous manual prefix can be resumed.
+        history = route.get('progress', [])
+        start = next((i for i, action in enumerate(history) if action is None), len(history))
+        self.session = NavigationSession(route['points'], route.get('mode', ROUTE_FOLLOWING),
+                                         settings.get('arrival_radius', 18), start)
+        self.steps = [(None, False)] * self.session.index
+        self.last_sequence = None
+        self.target_changed_at = None
         self.settings = settings
         self.keys = {**DEFAULT_KEYS, **settings.get('keys', {})}
         self.actions, self.results = queue.Queue(), queue.Queue(maxsize=1)
@@ -474,13 +510,8 @@ class Navigator:
         dirty = False
         sample_start = None
         self._bounds()
-        try:
-            pos, self.status, self.votes, sample_start = self.results.get_nowait()
-            if pos is not None:
-                self.position = pos
-            dirty = True
-        except queue.Empty:
-            pass
+        # A key already queued refers to the target shown to the user, not
+        # the next target an unread capture could automatically select.
         while not self.actions.empty():
             kind, value = self.actions.get_nowait()
             if kind == 'error':
@@ -490,6 +521,29 @@ class Navigator:
                 self._act(value)
                 if self.closed:
                     return
+        try:
+            result = self.results.get_nowait()
+        except queue.Empty:
+            pass
+        else:
+            sample_start = result.sample_start
+            if self.last_sequence is not None and result.sequence != self.last_sequence+1:
+                # The overwritten sample could have lost lock or left the radius.
+                self.session.reset_arrival()
+            self.last_sequence = result.sequence
+            fresh = self.session.is_fresh(result.captured_at)
+            trusted = result.trusted and result.position is not None
+            if trusted and fresh:
+                self.position = result.position
+            if fresh or not trusted:
+                self.status, self.votes = result.status, result.votes
+            in_flight = (sample_start is not None and self.target_changed_at is not None and
+                         sample_start <= self.target_changed_at)
+            if self.session.observe(result.position, trusted and not (self.viewer or in_flight), result.captured_at):
+                self.steps.append(None)
+                self.feedback = '已到达 · 未标记探索'
+                self.feedback_until = time.monotonic() + 3
+            dirty = True
         if dirty and not self.hidden:
             self._draw()
             if sample_start is not None and self.status.startswith(('定位中', '已定位')):
@@ -503,7 +557,7 @@ class Navigator:
         self.after_id = self.root.after(40, self._tick)
 
     def _target(self):
-        i = len(self.route.get('progress', []))
+        i = self.session.index
         points = self.route['points']
         return i, points[i] if i < len(points) else None
 
@@ -528,11 +582,45 @@ class Navigator:
             self.interactive = not self.interactive
             self._style(self.hud, not self.interactive)
         elif action in ('done', 'skip', 'undo') and not self.viewer:
-            i, target = self._target()
-            if (action == 'undo' and i) or (action != 'undo' and target):
-                self.feedback = self.on_progress(action) or ''
-                self.feedback_until = time.monotonic() + 3
+            self._advance_manually(action)
         self._draw()
+
+    def _advance_manually(self, action):
+        index, target = self._target()
+        if action == 'undo':
+            if not index:
+                return
+            index -= 1
+        elif target is None:
+            return
+
+        change = None
+        feedback = {'done': '已完成', 'skip': '已跳过', 'undo': '已撤销'}[action]
+        if action != 'undo' or self.steps[-1] is not None:
+            if self.on_indexed_progress:
+                # Save before moving the cursor; a failed transaction must not
+                # move the HUD. Storing the exact change enables mixed undo.
+                success, feedback, change = self.on_indexed_progress(
+                    action, index, self.steps[-1] if action == 'undo' else None)
+            else:
+                # Legacy one-argument callbacks still work for a consecutive
+                # manual run; their indices cannot represent automatic gaps.
+                success = True
+                if self.on_progress and (index == len(self.route.get('progress', [])) - (action == 'undo')):
+                    feedback = self.on_progress(action) or feedback
+                    change = action
+        else:
+            success = True
+        self.feedback = feedback
+        self.feedback_until = time.monotonic() + 3
+        if success:
+            self.target_changed_at = time.monotonic()
+            if action == 'undo':
+                self.session.undo()
+                self.steps.pop()
+            else:
+                self.session.skip()
+                self.steps.append(change)
 
     def _draw(self):
         if self.hidden or self.closed:
@@ -554,26 +642,33 @@ class Navigator:
             c.create_image(0, 0, anchor='nw', image=self.photo)
         # Canvas clips the polyline, including segments crossing the crop with both ends outside.
         points = self.route['points']
-        if len(points) >= 2:
-            path = [coord for point in points for coord in (point['x']-left, point['y']-top)]
+        pins, vertices = visible_route(points, i, self.session.mode)
+        if vertices:
+            path = [coord for point in vertices for coord in (point['x']-left, point['y']-top)]
             c.create_line(*path, fill='#533e30', width=4)
             c.create_line(*path, fill=HUD_GOLD, width=2)
         trusted = self.status == '已定位'
-        if target:
+        symbols = self.settings.get('route_symbols', {})
+        if target and trusted and self.position:
             tx, ty = target['x']-left, target['y']-top
-            if self.position:
-                c.create_line(cx, cy, tx, ty, fill='#fff1c2', width=2, dash=(6,4))
-            symbol = self.settings.get('route_symbols', {}).get(target.get('id'))
-            if symbol and 0 <= tx <= w and 0 <= ty <= h:
+            c.create_line(cx, cy, *_clip_ray(cx, cy, tx, ty, w, h), fill='#fff1c2', width=2, dash=(6,4))
+        for p in reversed(pins):  # keep the current target on top of coincident future pins
+            x, y = p['x']-left, p['y']-top
+            if not (0 <= x <= w and 0 <= y <= h):
+                continue
+            if p is not target:
+                c.create_oval(x-3, y-3, x+3, y+3, fill=HUD_GOLD, outline='#593f29')
+                continue
+            symbol = symbols.get(p.get('id'))
+            if symbol:
                 from marker_style import MarkerRenderer
                 if not hasattr(self, 'symbol_renderer'):
                     self.symbol_renderer = MarkerRenderer(c)
-                self.symbol_renderer.draw(tx, ty, symbol)
+                self.symbol_renderer.draw(x, y, symbol)
             else:
-                c.create_polygon(tx, ty-10, tx+10, ty, tx, ty+10, tx-10, ty, fill='#593f29', outline=HUD_GOLD)
-                c.create_oval(tx-4, ty-4, tx+4, ty+4, fill=HUD_GOLD, outline='')
-            if 0 <= tx <= w and 0 <= ty <= h:
-                _hud_text(c, tx+15, ty, target['name'], w-tx-21, fill='#fff2c7', backing='#342e23')
+                c.create_polygon(x, y-10, x+10, y, x, y+10, x-10, y, fill='#593f29', outline=HUD_GOLD)
+                c.create_oval(x-4, y-4, x+4, y+4, fill=HUD_GOLD, outline='')
+            _hud_text(c, x+15, y, p['name'], w-x-21, fill='#fff2c7', backing='#342e23')
         if self.position:
             c.create_oval(cx-6, cy-6, cx+6, cy+6, fill=HUD_ICE if trusted else '#a8b1c4', outline='#16324c', width=2)
         status_color = HUD_ICE if trusted else HUD_GOLD if self.status.startswith('定位中') else '#ffb4a7'
@@ -588,7 +683,7 @@ class Navigator:
         votes = f'  {self.votes} 票' if self.votes else ''
         _hud_text(c, 12, 11, f'{self.status} · {mode}{votes}{stats}', w-20-close_width, fill=status_color)
         if target:
-            hint = (symbol or {}).get('level_hint', '')
+            hint = symbols.get(target.get('id'), {}).get('level_hint', '')
             title = ' '.join(part for part in (hint, target['name']) if part)
             label = f'{i+1}/{len(points)}   {title}'
         else:
@@ -607,7 +702,9 @@ class Navigator:
             _hud_text(c, w-10, h-39, self.keys['view'], 72, anchor='e', fill='#fff2d6', tags=view_tag)
         c.create_rectangle(0, h-24, w, h, fill=HUD_BAR, outline='')
         feedback = self.feedback if time.monotonic() < self.feedback_until else ''
-        footer = feedback or self.warning or f'{self.keys["done"]} 完成/标已探索  {self.keys["interact"]} {"恢复穿透" if self.interactive else "交互"}  {self.keys["view"]} 看图  {self.keys["hide"]} 隐藏'
+        footer = feedback or self.warning or (f'{self.keys["done"]} 确认探索  {self.keys["skip"]} 跳过  '
+                  f'{self.keys["undo"]} 撤回  {self.keys["view"]} 看图  '
+                  f'{self.keys["interact"]} {"恢复穿透" if self.interactive else "交互"}  {self.keys["hide"]} 隐藏')
         _hud_text(c, 12, h-14, footer, w-20, fill=HUD_GOLD if self.warning else '#d6e9f8', tags=('act:interact',))
 
     def _view(self):
@@ -620,6 +717,7 @@ class Navigator:
             self.stop_button.configure(text='无参考图 · 停止导航')
             return
         self.stop_button.configure(text='■   停止导航   F12')
+        self.session.reset_arrival()
         win = self.viewer = tk.Toplevel(self.root)
         win.title(target['name'] + ' · 参考图')
         win.attributes('-topmost', True)

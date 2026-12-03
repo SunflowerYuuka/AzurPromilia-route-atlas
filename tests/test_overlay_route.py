@@ -30,26 +30,138 @@ class RouteHudTest(unittest.TestCase):
         self.photo_patch = photo
         photo.start()
         self.addCleanup(photo.stop)
+        self.reset_session()
 
-    def test_entire_plan_including_crossing_with_offscreen_endpoints(self):
+    def test_remaining_plan_including_crossing_with_offscreen_endpoints(self):
         self.nav._draw()
         # Both endpoints of the first segment lie outside the 100px viewport.
         paths = [call.args for call in self.nav.canvas.create_line.call_args_list]
         self.assertIn((-50, 40, 150, 40, 60, 50), paths)
         self.assertEqual(self.nav.cached_map, (150, 160, 100, 80))
 
+    def test_route_hides_walked_segments_and_clears_at_finish(self):
+        a, b, c = self.nav.route['points']
+        for index, pins, line in ((0, [a, b, c], [a, b, c]),
+                                  (1, [b, c], [a, b, c]),
+                                  (2, [c], [b, c]), (3, [], [])):
+            self.assertEqual(overlay.visible_route([a, b, c], index, 'route_following'), (pins, line))
+        self.assertEqual(overlay.visible_route([a, b, c], 1, 'target_navigation'), ([b], []))
+        self.assertEqual(overlay.visible_route([a], 0, 'route_following'), ([a], []))
+
+    def test_hud_shows_only_remaining_pins_and_next_segment(self):
+        nav = self.nav
+        for p, x in zip(nav.route['points'], (180, 190, 220)):
+            p.update(x=x, y=200)
+        self.reset_session()
+        nav.session.skip()
+        nav._draw()
+        self.assertEqual([call.args for call in nav.canvas.create_line.call_args_list],
+                         [(40, 40, 70, 40), (40, 40, 70, 40), (50, 40, 70, 40)])
+        self.assertEqual(nav.canvas.create_polygon.call_args.args, (70, 30, 80, 40, 70, 50, 60, 40))
+        self.assertEqual(nav.canvas.create_polygon.call_count, 1)
+        nav.session.skip()
+        nav.canvas.reset_mock()
+        nav._draw()
+        nav.canvas.create_line.assert_not_called()
+        nav.canvas.create_polygon.assert_not_called()
+        self.assertIn('路线已完成', [call.kwargs.get('text') for call in nav.canvas.create_text.call_args_list])
+
+    def test_capture_already_in_flight_before_manual_action_cannot_count_for_next_target(self):
+        nav = self.nav
+        self.start_tick()
+        nav.target_changed_at = None
+        nav.steps = [(None, 'done')]
+        nav.on_progress = None
+        nav.on_indexed_progress = None
+        with patch.object(overlay.time, 'monotonic', return_value=10):
+            nav._act('skip')
+        for t, sample_start in ((0, 9), (.25, 10.25), (.5, 10.5)):
+            self.track((210, 210), captured_at=t, sample_start=sample_start)
+            self.assertEqual(nav.session.index, 2)
+        self.track((210, 210), captured_at=.75, sample_start=10.75)
+        self.assertEqual(nav.session.index, 3)
+
+    def test_target_ray_is_clipped_and_requires_trust(self):
+        nav = self.nav
+        nav.route['mode'] = 'target_navigation'
+        self.reset_session()
+        nav._draw()
+        self.assertEqual([call.args for call in nav.canvas.create_line.call_args_list], [(50, 40, 100, 40)])
+        nav.canvas.reset_mock()
+        nav.status = '定位中'
+        nav._draw()
+        nav.canvas.create_line.assert_not_called()
+
+    def test_focus_and_crop_discontinuities_reset_partial_arrival(self):
+        for status in ('已暂停 · 请切回游戏', '取景已更新 · 正在重新定位'):
+            with self.subTest(status=status):
+                nav = self.nav
+                self.reset_session()
+                self.start_tick()
+                for stamp in (0, .25):
+                    self.track((300, 200), captured_at=stamp)
+                self.track(None, status=status, trusted=False)
+                for stamp in (.5, .75):
+                    self.track((300, 200), captured_at=stamp)
+                    self.assertEqual(nav.session.index, 1)
+                self.track((300, 200), captured_at=1)
+                self.assertEqual(nav.session.index, 2)
+
+    def test_missing_capture_may_have_left_radius(self):
+        nav = self.nav
+        self.start_tick()
+        self.track((300, 200), captured_at=0, sequence=1)
+        self.track((300, 200), captured_at=.25, sequence=2)
+        for stamp, sequence in ((.75, 4), (1, 5)):
+            self.track((300, 200), captured_at=stamp, sequence=sequence)
+            self.assertEqual(nav.session.index, 1)
+        self.track((300, 200), captured_at=1.25, sequence=6)
+        self.assertEqual(nav.session.index, 2)
+
+    def test_stale_trusted_capture_cannot_thaw_frozen_position(self):
+        nav = self.nav
+        self.start_tick()
+        self.track((8, 9), captured_at=2)
+        self.track(None, status='定位中', captured_at=2.25, trusted=False)
+        self.track((300, 200), captured_at=2.25)
+        self.track((300, 200), captured_at=1.5)
+        self.assertEqual(nav.position, (8, 9))
+        self.assertNotEqual(nav.status, '已定位')
+        self.assertEqual(nav.session.index, 1)
+
+    def reset_session(self):
+        from navigation_session import NavigationSession
+        nav = self.nav
+        nav.session = NavigationSession(nav.route['points'], nav.route.get('mode', 'route_following'),
+                                        18, len(nav.route['progress']))
+
+    def start_tick(self):
+        nav = self.nav
+        nav.root, nav.actions, nav.results = Mock(), queue.Queue(), queue.Queue()
+        nav._bounds = lambda: None
+        nav.last_sequence = nav.target_changed_at = None
+        nav.steps = [(None, action) for action in nav.route['progress']]
+        nav.viewer = None
+        nav.hud = Mock()
+        nav.timings = []
+
+    def track(self, pos, *, status='已定位', captured_at=None, trusted=True, sample_start=None, sequence=None):
+        if sequence is None:
+            sequence = (self.nav.last_sequence or 0)+1
+        self.nav.results.put(overlay.TrackingResult(pos, status, 4, sample_start, trusted, captured_at, sequence))
+        self.nav._tick()
+
     def test_first_fix_and_freeze(self):
         nav = self.nav
+        nav.route['mode'] = 'target_navigation'
+        self.reset_session()
         nav.position, nav.status = None, '定位中'
         nav._draw()
         self.assertEqual(nav.canvas.create_oval.call_count, 1)  # target only
-        nav.root, nav.actions, nav.results = Mock(), queue.Queue(), queue.Queue()
-        nav._bounds = lambda: None
-        nav.results.put(((8, 9), '已定位', 4, None))
-        nav._tick()
+        self.start_tick()
+        self.track((8, 9), captured_at=0)
         self.assertEqual(nav.cached_map, (-42, -31, 100, 80))
-        nav.results.put((None, '定位中', 0, None))
-        nav._tick()
+        self.track(None, status='定位中', captured_at=.25, trusted=False)
         self.assertEqual(nav.position, (8, 9))
         self.assertEqual(nav.cached_map, (-42, -31, 100, 80))
         self.assertEqual(nav.canvas.create_oval.call_args.args, (44, 34, 56, 46))
@@ -68,6 +180,28 @@ class RouteHudTest(unittest.TestCase):
             self.assertAlmostEqual(nav.background.attributes('-alpha'), .66, places=2)
             for win in (nav.background, nav.hud):
                 self.assertTrue(int(win.attributes('-topmost')))
+
+    def test_worker_publishes_source_clock_and_never_trusts_frozen_result(self):
+        rgb = object()
+        for area, weights in ((None, ''), ({'id': 'area-x'}, ''), ({'id': 'area-x'}, 'fixture')):
+            with self.subTest(area=area, weights=weights):
+                source = Mock()
+                source.read.side_effect = [(rgb, 0), (rgb, .25), ValueError('取景已更新'), (rgb, .75)]
+                stop = Mock()
+                stop.is_set.side_effect = [False]*4 + [True]
+                tracker = Mock()
+                tracker.update.side_effect = [((8, 9), True, 4), ((8, 9), False, 1), ((8, 9), False, 0), ((9, 10), True, 5)]
+                results = queue.Queue(maxsize=1)
+                published = []
+                stop.wait.side_effect = lambda _: published.append(results.get_nowait())
+                modules = {'vision': SimpleNamespace(Tracker=lambda: tracker, ROI=(0, 0, 40, 40)),
+                           'susu_tracker': SimpleNamespace(tracker_for=lambda area, **kw: tracker)}
+                with patch.dict(sys.modules, modules), patch.object(overlay, 'ReplaySource', return_value=source), \
+                     patch.dict(overlay.os.environ, AZUR_LOFTR_WEIGHTS=weights):
+                    overlay._tracking_worker({'susu_area': area, 'video': 'fixture'}, {'excluded': ()}, stop, results, (50, 50))
+                self.assertEqual([(r.position, r.trusted, r.captured_at, r.sequence) for r in published],
+                                 [((8, 9), True, 0, 1), (None, False, .25, 2),
+                                  (None, False, None, 3), ((9, 10), True, .75, 4)])
 
     def test_worker_selects_area_or_default_tracker(self):
         for area in ({'id': 'area-x'}, {}, None):

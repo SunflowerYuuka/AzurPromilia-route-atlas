@@ -155,7 +155,8 @@ class App:
         if idx is None:idx=self.index()
         pts=self.route['points'];prog=self.route['progress'];self.list.delete(0,'end')
         for i,p in enumerate(pts):
-            mark=('✓' if prog[i]=='done' else '↷') if i<len(prog) else ('◆' if p['type']=='waypoint' else '●')
+            action = prog[i] if i < len(prog) else None
+            mark = '✓' if action == 'done' else '↷' if action == 'skip' else '◆' if p['type']=='waypoint' else '●'
             hint = getattr(self, 'route_symbols', {}).get(p['id'], {}).get('level_hint', '')
             title = ' '.join(part for part in (hint, p['name']) if part)
             self.list.insert('end',f" {mark}   {i+1:02}   {title}" + (f"  [{len(p['images'])}图]" if p['images'] else ''))
@@ -221,7 +222,8 @@ class App:
                 self.symbol_renderer.draw(x,y,symbol,number=i+1,explored=self.is_explored(self.route['map'],symbol))
                 if i==self.index():c.create_oval(x-17,y-17,x+17,y+17,outline='white',width=2)
                 continue
-            color='#a5b6c9' if i<len(self.route['progress']) else ('#ffd482' if is_way else '#95dfff')
+            hist = self.route['progress']
+            color='#a5b6c9' if i<len(hist) and hist[i] is not None else ('#ffd482' if is_way else '#95dfff')
             if i==self.index():c.create_oval(x-14,y-14,x+14,y+14,outline='white',width=2)
             if is_way:c.create_polygon(x,y-12,x+12,y,x,y+12,x-12,y,fill=color,outline='#19344f')
             else:c.create_oval(x-10,y-10,x+10,y+10,fill=color,outline='#19344f')
@@ -384,44 +386,72 @@ class App:
         if self.start_xy is None:self.set_mode('start');self.status.set('先在地图上点出发位置，再点击最近邻排序。');return
         if messagebox.askyesno('重排路线','按距出发位置最近的点依次访问，替换当前顺序？',parent=self.root):self.route['points']=nearest(self.route['points'],self.start_xy);self.save(0)
 
-    def progress(self,action):
+    def progress(self, action):
+        """Manual progress from the planner, outside a navigation session."""
+        hist = self.route['progress']
+        if action == 'undo' and hist:
+            _, feedback, _ = self.navigation_progress(action, len(hist)-1, (None, False))
+        elif action in ('done', 'skip'):
+            index = next((i for i, value in enumerate(hist) if value is None), len(hist))
+            if index >= len(self.route['points']):
+                return
+            _, feedback, _ = self.navigation_progress(action, index, None)
+        else:
+            return
+        return feedback
+
+    def navigation_progress(self, action, index, change):
+        """Apply an indexed manual change and return its undo token on success."""
         from contextlib import nullcontext
         import sqlite3
         from route_symbols import symbols_for
-        hist = self.route['progress']
-        if action == 'undo' and hist:
-            index, previous, updated = len(hist)-1, hist[-1], hist[:-1]
-        elif action in ('done', 'skip') and len(hist) < len(self.route['points']):
-            index, previous, updated = len(hist), action, hist + [action]
-        else:
-            return
+
+        history = self.route['progress']
+        previous = history[index] if index < len(history) else None
+        # An already confirmed point can be revisited after an automatic gap.
+        # Skipping it again must not erase prior confirmation or its source.
+        current = change[0] if action == 'undo' else 'done' if previous == 'done' else action
         p = self.route['points'][index]
         area = self.area_by_id.get(self.route['map']['id'])
-        symbol = symbols_for(self.route, area).get(p['id']) if previous == 'done' else None
-        transaction = nullcontext()
+        symbol = symbols_for(self.route, area).get(p['id']) if 'done' in (previous, current) else None
+        source = self.route['id']+'/'+p['id']
         feedback = {'done': '已完成', 'skip': '已跳过', 'undo': '已撤销'}[action]
-        if symbol:
-            transaction = self.exploration.changing(area['id'], symbol['id'], action == 'done', self.route['id']+'/'+p['id'])
-            if action == 'done':
-                feedback = '已完成 · 已探索'
+        if symbol and action == 'done':
+            feedback += ' · 已探索'
+        feedback += ' · ' + p['name']
+
+        # Gaps represent the absence of manual action, not saved arrivals.
+        updated = history.copy()
+        updated.extend([None] * (index+1-len(updated)))
+        updated[index] = current
+        while updated and updated[-1] is None:
+            updated.pop()
         saved = False
+        had_mark = False
         try:
+            transaction = nullcontext()
+            if symbol and action == 'done':
+                had_mark = self.exploration.contains_source(area['id'], symbol['id'], source)
+                transaction = self.exploration.changing(area['id'], symbol['id'], True, source)
+            elif symbol and action == 'undo' and previous == 'done' and change[1] is not None:
+                transaction = self.exploration.changing(area['id'], symbol['id'], change[1], source)
             with transaction:
-                self.lib.save(dict(self.route, progress=updated))
-                saved = True
+                if updated != history:
+                    self.lib.save(dict(self.route, progress=updated))
+                    saved = True
         except (OSError, ValueError, sqlite3.Error) as exc:
             if saved:  # SQLite commit failed after the route file was replaced.
                 self.lib.save(self.route)
             feedback = f'保存失败：{exc}'
             self.status.set(feedback)
-            return feedback
-        self.route['progress'] = updated
-        self.refresh(len(updated))
+            return False, feedback, None
+        if saved:
+            self.route['progress'] = updated
+            self.refresh(index if action == 'undo' else index+1)
         if symbol and getattr(self, 'home', None) and self.home.winfo_exists():
             self.home.refresh_explored()
-        feedback += ' · ' + p['name']
         self.status.set(feedback)
-        return feedback
+        return True, feedback, (previous, had_mark if action == 'done' else None)
 
     def reset(self):
         if messagebox.askyesno('重置进度','重新开始这条路线的采集？',parent=self.root):self.route['progress']=[];self.save(0)
@@ -496,7 +526,8 @@ class App:
             self.nav=None;self.refresh()
             if return_home:self.search_catalog()
             else:self.root.deiconify()
-        self.nav=Navigator(self.root,self.route,self.img,self.lib.image_path,self.progress,back,cfg)
+        self.nav=Navigator(self.root,self.route,self.img,self.lib.image_path,None,back,cfg,
+                           on_indexed_progress=self.navigation_progress)
         self.root.withdraw()
 
     def close(self):

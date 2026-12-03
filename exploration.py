@@ -13,6 +13,11 @@ class Exploration:
     def contains(self, area, point):
         return (str(area), str(point)) in self.marked
 
+    def contains_source(self, area, point, source):
+        with closing(sqlite3.connect(self.path)) as db:
+            return db.execute('SELECT 1 FROM marks WHERE area=? AND point=? AND source=?',
+                              (str(area), str(point), source)).fetchone() is not None
+
     def mark_many(self, area, points):
         """Add manual flags for previously unmarked resources in one transaction."""
         keys = [(str(area), p) for p in dict.fromkeys(map(str, points))]

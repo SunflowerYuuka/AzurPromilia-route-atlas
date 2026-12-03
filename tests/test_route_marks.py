@@ -1,5 +1,6 @@
 import sqlite3
 import tempfile
+import time
 import tkinter as tk
 import unittest
 from contextlib import closing
@@ -70,6 +71,138 @@ class RouteMarks(unittest.TestCase):
         self.assertFalse(Exploration(self.path / 'exploration.sqlite').contains(self.area['id'], self.a['id']))
         self.planner.progress('done')
         self.assertTrue(self.planner.is_explored(self.area, self.a))
+
+    def feed_arrival(self, nav, point, start=0):
+        from overlay import TrackingResult
+        for t in (start, start+.25, start+.5):
+            sequence = (nav.last_sequence or 0)+1
+            nav.results.put(TrackingResult((point['x'], point['y']), '已定位', 4, None, True, t, sequence))
+            nav.root.after_cancel(nav.after_id)
+            nav._tick()
+
+    def test_automatic_arrival_does_not_write_exploration(self):
+        from copy import deepcopy
+        from routes import ROUTE_FOLLOWING, TARGET_NAVIGATION
+        for mode in (ROUTE_FOLLOWING, TARGET_NAVIGATION):
+            with self.subTest(mode=mode):
+                self.planner.create_catalog_route(self.area, '导航', [self.a, self.b], mode)
+                route = self.planner.route
+                points = deepcopy(route['points'])
+                zip_path = self.path / 'shared.zip'
+                self.planner.lib.export_zip(route, zip_path)
+                original_zip = zip_path.read_bytes()
+                with patch('overlay._keys_worker'), patch('overlay._tracking_worker'):
+                    self.planner.navigate(False)
+                nav = self.planner.nav
+                try:
+                    self.feed_arrival(nav, self.a)
+                    self.assertEqual(nav.session.index, 1)
+                    self.feed_arrival(nav, self.b, 1)
+                    self.assertEqual(nav.session.index, 2)
+                    self.assertEqual(route['progress'], [])
+                    saved = next(r for r in self.planner.lib.all() if r['id'] == route['id'])
+                    self.assertEqual(saved['progress'], [])
+                    self.assertEqual(route['points'], points)
+                    self.assertEqual(zip_path.read_bytes(), original_zip)
+                    for p in (self.a, self.b):
+                        self.assertFalse(self.planner.is_explored(self.area, p))
+                        self.assertFalse(Exploration(self.path / 'exploration.sqlite').contains(self.area['id'], p['id']))
+                finally:
+                    nav.close()
+                with patch('overlay._keys_worker'), patch('overlay._tracking_worker'):
+                    self.planner.navigate(False)
+                self.addCleanup(self.planner.nav.close)
+                self.assertEqual(self.planner.nav.session.index, 0)
+                self.planner.nav.close()
+
+    def test_manual_confirmation_and_undo_use_actual_target_after_automatic_arrivals(self):
+        c = self.area['points'][2]
+        self.planner.create_catalog_route(self.area, '混合导航', [self.a, self.b, c, self.free])
+        with patch('overlay._keys_worker'), patch('overlay._tracking_worker'):
+            self.planner.navigate(False)
+        nav = self.planner.nav
+        self.addCleanup(nav.close)
+        self.feed_arrival(nav, self.a)
+        self.feed_arrival(nav, self.b, 1)
+        self.assertEqual(nav.session.index, 2)
+        with patch.object(self.planner.lib, 'save', side_effect=OSError('disk full')):
+            nav._act('done')
+        self.assertEqual(nav.session.index, 2)
+        self.assertFalse(self.planner.is_explored(self.area, c))
+        nav._act('done')
+        self.assertEqual(nav.session.index, 3)
+        dbpath = self.path / 'exploration.sqlite'
+        self.assertTrue(Exploration(dbpath).contains(self.area['id'], c['id']))
+        self.assertEqual(self.planner.route['progress'], [None, None, 'done'])
+        self.assertFalse(Exploration(dbpath).contains(self.area['id'], self.a['id']))
+        self.assertFalse(Exploration(dbpath).contains(self.area['id'], self.b['id']))
+        self.feed_arrival(nav, self.free, 2)
+        self.assertEqual(nav.session.index, 4)
+        nav._act('undo')  # Reverses the transient arrival at the free waypoint, not the manual transaction.
+        self.assertEqual(nav.session.index, 3)
+        self.assertTrue(Exploration(dbpath).contains(self.area['id'], c['id']))
+        with patch.object(self.planner.lib, 'save', side_effect=OSError('disk full')):
+            nav._act('undo')
+        self.assertEqual(nav.session.index, 3)
+        self.assertTrue(Exploration(dbpath).contains(self.area['id'], c['id']))
+        nav._act('undo')
+        self.assertEqual(nav.session.index, 2)
+        self.assertFalse(Exploration(dbpath).contains(self.area['id'], c['id']))
+        nav._act('undo')
+        self.assertEqual(nav.session.index, 1)
+        nav._act('skip')
+        self.assertEqual(nav.session.index, 2)
+        nav._act('undo')
+        self.assertEqual(nav.session.index, 1)
+        self.assertEqual(self.planner.route['progress'], [])
+
+    def test_queued_manual_confirmation_cannot_apply_to_an_unshown_next_target(self):
+        self.planner.create_catalog_route(self.area, '同时到达', [self.a, self.b])
+        with patch('overlay._keys_worker'), patch('overlay._tracking_worker'):
+            self.planner.navigate(False)
+        nav = self.planner.nav
+        self.addCleanup(nav.close)
+        from overlay import TrackingResult
+        start = time.monotonic() - 1
+        for sequence, t in enumerate((0, .25, .5), 1):
+            if sequence == 3:
+                nav.actions.put(('action', 'done'))
+            nav.results.put(TrackingResult((self.a['x'], self.a['y']), '已定位', 4, start+t, True, t, sequence))
+            nav.root.after_cancel(nav.after_id)
+            nav._tick()
+        self.assertEqual(nav.session.index, 1)
+        self.assertTrue(self.planner.is_explored(self.area, self.a))
+        self.assertFalse(self.planner.is_explored(self.area, self.b))
+
+    def test_reopening_revisits_automatic_targets_without_erasing_saved_manual_mark(self):
+        self.planner.create_catalog_route(self.area, '继续导航', [self.a, self.b])
+        with patch('overlay._keys_worker'), patch('overlay._tracking_worker'):
+            self.planner.navigate(False)
+            nav = self.planner.nav
+            self.addCleanup(nav.close)
+            self.feed_arrival(nav, self.a)
+            self.assertEqual(nav.session.index, 1)
+            nav._act('done')
+            self.assertTrue(self.planner.is_explored(self.area, self.b))
+            nav.close()
+            self.planner.navigate(False)
+        nav = self.planner.nav
+        self.addCleanup(nav.close)
+        self.assertEqual(nav.session.index, 0)
+        self.feed_arrival(nav, self.a)
+        for action in ('skip', 'undo', 'done', 'undo'):
+            nav._act(action)
+            self.assertTrue(self.planner.is_explored(self.area, self.b))
+            self.assertEqual(self.planner.route['progress'], [None, 'done'])
+        self.planner.mark_explored(self.area, self.b, False)
+        self.assertFalse(self.planner.is_explored(self.area, self.b))
+        nav._act('done')
+        self.assertEqual(nav.session.index, 2)
+        self.assertTrue(self.planner.is_explored(self.area, self.b))
+        nav._act('undo')
+        self.assertEqual(nav.session.index, 1)
+        self.assertFalse(self.planner.is_explored(self.area, self.b))
+        self.assertEqual(self.planner.route['progress'], [None, 'done'])
 
     def test_navigation_action_feedback_and_undo(self):
         self.planner.create_catalog_route(self.area, '导航', [self.a, self.b, self.free])
