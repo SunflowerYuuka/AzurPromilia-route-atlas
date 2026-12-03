@@ -166,7 +166,7 @@ class RouteMarks(unittest.TestCase):
         start = time.monotonic() - 1
         for sequence, t in enumerate((0, .25, .5), 1):
             if sequence == 3:
-                nav.actions.put(('action', 'done'))
+                nav._queue_action('done')
             nav.results.put(TrackingResult((self.a['x'], self.a['y']), '已定位', 4, start+t, True, t, sequence))
             nav.root.after_cancel(nav.after_id)
             nav._tick()
@@ -203,6 +203,58 @@ class RouteMarks(unittest.TestCase):
         self.assertEqual(nav.session.index, 1)
         self.assertFalse(self.planner.is_explored(self.area, self.b))
         self.assertEqual(self.planner.route['progress'], [None, 'done'])
+
+    def test_double_save_failure_reports_inconsistency_and_blocks_stale_progress(self):
+        self.planner.create_catalog_route(self.area, '恢复证据', [self.a, self.b])
+        route = self.planner.route
+        dbpath = self.path / 'exploration.sqlite'
+        # Defer the failure until SQLite commits, after the JSON replacement.
+        connect = sqlite3.connect
+        def fk_connect(*args, **kwargs):
+            db = connect(*args, **kwargs)
+            db.execute('PRAGMA foreign_keys=ON')
+            return db
+        with closing(connect(dbpath)) as db, db:
+            db.executescript('CREATE TABLE expected (id INTEGER PRIMARY KEY); '
+                             'CREATE TABLE deferred (id INTEGER REFERENCES expected(id) DEFERRABLE INITIALLY DEFERRED); '
+                             'CREATE TRIGGER fail_commit AFTER INSERT ON marks BEGIN INSERT INTO deferred VALUES (1); END;')
+        with patch('overlay._keys_worker'), patch('overlay._tracking_worker'):
+            self.planner.navigate(False)
+        nav = self.planner.nav
+        self.addCleanup(nav.close)
+        save = self.planner.lib.save
+        attempts = []
+        def fail_restore(value):
+            attempts.append(value['progress'].copy())
+            if len(attempts) == 2:
+                raise OSError('rollback disk full')
+            save(value)
+        with patch.object(sqlite3, 'connect', side_effect=fk_connect), patch.object(self.planner.lib, 'save', side_effect=fail_restore):
+            nav._act('done')
+            self.assertIn('不一致', nav.feedback)
+            self.assertIn('FOREIGN KEY constraint failed', nav.feedback)
+            self.assertIn('rollback disk full', nav.feedback)
+            nav._act('skip')
+            nav._act('done')
+            nav._act('undo')
+            self.planner.progress('done')
+            with patch('app.messagebox.askyesno', return_value=True):
+                self.planner.reset()
+            self.assertEqual(nav.session.index, 0)
+            self.feed_arrival(nav, self.a)
+            self.assertEqual(nav.session.index, 1)  # arrival itself remains read-only
+            nav._act('undo')  # even transient manual actions are locked
+            self.assertEqual(nav.session.index, 1)
+            self.assertIn('不一致', nav.feedback)
+        self.assertEqual(attempts, [['done'], []])
+        self.assertEqual(route['progress'], [])
+        self.assertEqual(next(r for r in self.planner.lib.all() if r['id'] == route['id'])['progress'], ['done'])
+        self.assertFalse(Exploration(dbpath).contains(self.area['id'], self.a['id']))
+        nav.close()
+        with patch('overlay._keys_worker'), patch('overlay._tracking_worker'):
+            self.planner.navigate(False)
+        self.assertIsNone(self.planner.nav)
+        self.assertIn('不一致', self.planner.status.get())
 
     def test_navigation_action_feedback_and_undo(self):
         self.planner.create_catalog_route(self.area, '导航', [self.a, self.b, self.free])

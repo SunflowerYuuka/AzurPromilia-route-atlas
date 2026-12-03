@@ -18,6 +18,7 @@ from routes import ROUTE_FOLLOWING
 
 
 DEFAULT_KEYS = dict(done='F6', skip='F7', undo='F8', interact='F9', view='F10', hide='F11', close='F12')
+PROGRESS_ACTIONS = ('done', 'skip', 'undo')
 EXIT_KEYS = ('F12', 'Ctrl+Shift+Q')
 MODS = {'ALT': 1, 'CTRL': 2, 'SHIFT': 4, 'WIN': 8}
 WINDOWS = os.name == 'nt'
@@ -59,6 +60,8 @@ if WINDOWS:
     async_key_state = native('GetAsyncKeyState', wt.SHORT, ctypes.c_int)
     peek = native('PeekMessageW', wt.BOOL, ptr(wt.MSG), hwnd_t, uint, uint, uint)
     window_at = native('WindowFromPoint', hwnd_t, wt.POINT)
+    set_capture_dpi = (native('SetThreadDpiAwarenessContext', hwnd_t, hwnd_t)
+                       if hasattr(USER, 'SetThreadDpiAwarenessContext') else None)
     get_dc = native('GetDC', wt.HDC, hwnd_t)
     release_dc = native('ReleaseDC', ctypes.c_int, hwnd_t, wt.HDC)
     GDI = ctypes.WinDLL('gdi32', use_last_error=True)
@@ -113,7 +116,10 @@ def _grab_roi(x, y, w, h):
             release_dc(None, screen)
 
 
-def _keys_worker(keys, stop, actions):
+def _keys_worker(keys, stop, actions, enqueue=None):
+    if enqueue is None:
+        def enqueue(action):
+            actions.put(('action', action))
     bindings, polled, previous, seen = {}, {}, {}, {}
     exits = {parse_key(key) for key in EXIT_KEYS}
     configured = [(a, k) for a, k in keys.items() if a in DEFAULT_KEYS]
@@ -146,14 +152,14 @@ def _keys_worker(keys, stop, actions):
         while not stop.wait(.012):
             while peek(ctypes.byref(msg), None, 0x312, 0x312, 1):
                 if msg.wParam in bindings:
-                    actions.put(('action', bindings[msg.wParam]))
+                    enqueue(bindings[msg.wParam])
             for vk, chords in polled.items():
                 pressed = bool(async_key_state(vk) & 0x8000)
                 if pressed and not previous[vk]:
                     mods = sum(mask for mask, keys_ in ((1,(0x12,)), (2,(0x11,)), (4,(0x10,)), (8,(0x5B,0x5C)))
                                if any(async_key_state(k) & 0x8000 for k in keys_))
                     if mods in chords:
-                        actions.put(('action', chords[mods]))
+                        enqueue(chords[mods])
                 previous[vk] = pressed
     finally:
         for number in bindings:
@@ -173,44 +179,79 @@ def client_roi(roi, size, auto_scale=True):
     return x,y,w,h
 
 
+class CaptureContext(NamedTuple):
+    handle: int
+    size: tuple[int, int]
+    box: tuple[int, int, int, int]
+    origin: tuple[int, int]
+
+
+def _client_geometry(handle):
+    rect, origin = wt.RECT(), wt.POINT()
+    if not client_rect(handle, ctypes.byref(rect)) or not screen_point(handle, ctypes.byref(origin)):
+        raise ValueError('已暂停 · 获取客户区失败')
+    return (rect.right, rect.bottom), (origin.x, origin.y)
+
+
+def _check_crop_visibility(context, excluded):
+    left, top, right, bottom = context.box
+    if any(_intersection(context.box, region) for region in excluded):
+        raise ValueError('已暂停 · 悬浮窗遮挡小地图，请调整窗口位置')
+    for x, y in ((left, top), (right-1, top), (left, bottom-1), (right-1, bottom-1),
+                 ((left+right)//2, (top+bottom)//2)):
+        if ancestor(window_at(wt.POINT(x, y)), 2) != context.handle:
+            raise ValueError('已暂停 · 小地图被遮挡')
+
+
+def _validate_capture(context, excluded):
+    # Context is immutable and transferable; only the capture thread owns
+    # LiveSource. Use the same physical-pixel DPI context on either thread.
+    previous_dpi = set_capture_dpi(-4) if set_capture_dpi else None
+    try:
+        if foreground() != context.handle:
+            raise ValueError('已暂停 · 请切回游戏')
+        size, origin = _client_geometry(context.handle)
+        if size != context.size or origin != context.origin:
+            raise ValueError('取景已更新 · 正在重新定位')
+        _check_crop_visibility(context, excluded)
+        if foreground() != context.handle:
+            raise ValueError('已暂停 · 请切回游戏')
+    finally:
+        if previous_dpi:
+            set_capture_dpi(previous_dpi)
+
+
 class LiveSource:
     def __init__(self, roi, title, auto_scale=True):
         self.roi = roi
         self.auto_scale = auto_scale
         self.title = [str(title)] if title else ['蓝色星原', 'Azur Promilia', 'AzurPromilia']
-        self.handle = self.size = None
+        self.handle = self.size = self.capture_context = None
         if not WINDOWS:
             raise ValueError('实机捕获需要 Windows')
         # Capture thread only. Screen coordinates match Pillow physical pixels on HiDPI.
-        if hasattr(USER, 'SetThreadDpiAwarenessContext'):
-            native('SetThreadDpiAwarenessContext', hwnd_t, hwnd_t)(-4)
+        if set_capture_dpi:
+            set_capture_dpi(-4)
 
     def read(self, excluded):
         handle = foreground()
         title = ctypes.create_unicode_buffer(512)
-        title_of(handle, title, len(title))
-        if not handle or not any(t.casefold() in title.value.casefold() for t in self.title):
+        if not handle or not title_of(handle, title, len(title)) or not any(t.casefold() in title.value.casefold() for t in self.title):
             raise ValueError('已暂停 · 请切回游戏')
-        rect, origin = wt.RECT(), wt.POINT()
-        if not client_rect(handle, ctypes.byref(rect)) or not screen_point(handle, ctypes.byref(origin)):
-            raise ValueError('已暂停 · 获取客户区失败')
-        size = rect.right, rect.bottom
+        size, (origin_x, origin_y) = _client_geometry(handle)
         x, y, w, h = client_roi(self.roi, size, self.auto_scale)
         changed = self.handle is not None and (self.handle, self.size) != (handle, size)
         self.handle, self.size = handle, size
         if changed:
             raise ValueError('取景已更新 · 正在重新定位')
-        left, top = origin.x+x, origin.y+y
-        box = left, top, left+w, top+h
-        if any(_intersection(box, region) for region in excluded):
-            raise ValueError('已暂停 · 悬浮窗遮挡小地图，请调整窗口位置')
-        for dx, dy in [(0, 0), (w-1, 0), (0, h-1), (w-1, h-1), (w//2, h//2)]:
-            if ancestor(window_at(wt.POINT(left+dx, top+dy)), 2) != handle:
-                raise ValueError('已暂停 · 小地图被遮挡')
+        left, top = origin_x+x, origin_y+y
+        context = CaptureContext(handle, size, (left, top, left+w, top+h), (origin_x, origin_y))
+        _check_crop_visibility(context, excluded)
         rgb = _grab_roi(left, top, w, h)
-        if foreground() != handle:
-            raise ValueError('已暂停 · 请切回游戏')
-        return np.asarray(rgb), time.monotonic()
+        captured_at = time.monotonic()
+        _validate_capture(context, excluded)
+        self.capture_context = context
+        return np.asarray(rgb), captured_at
 
     def close(self):
         pass
@@ -268,6 +309,8 @@ class TrackingResult(NamedTuple):
     trusted: bool
     captured_at: float | None   # source clock: native capture time or replay frame time
     sequence: int               # each published result, including suspensions
+    independent: bool = True
+    context: CaptureContext | None = None
 
 
 def _tracking_worker(settings, shared, stop, results, map_size):
@@ -275,10 +318,10 @@ def _tracking_worker(settings, shared, stop, results, map_size):
     sample_start = captured_at = None
     sequence = 0
 
-    def publish(pos, status, votes, trusted=False):
+    def publish(pos, status, votes, trusted=False, *, independent=True, context=None):
         nonlocal sequence
         sequence += 1
-        result = TrackingResult(pos, status, votes, sample_start, trusted, captured_at, sequence)
+        result = TrackingResult(pos, status, votes, sample_start, trusted, captured_at, sequence, independent, context)
         try:
             results.get_nowait()
         except queue.Empty:
@@ -304,17 +347,28 @@ def _tracking_worker(settings, shared, stop, results, map_size):
         else:
             tracker = Tracker()
         lost = None
+        previous_pixels = None
         while not stop.is_set():
             sample_start = start = time.monotonic()
             captured_at = None
             try:
                 rgb, captured_at = source.read(shared['excluded'])
+                context = None if video else source.capture_context
+                independent = True
+                if not video:
+                    # One previous raw crop only. Compare before any tracker preprocessing.
+                    pixels = rgb.tobytes()
+                    independent = pixels != previous_pixels
+                    previous_pixels = pixels
                 pos, trusted, votes = tracker.update(rgb, captured_at)
+                if context is not None:
+                    _validate_capture(context, shared['excluded'])
                 valid = trusted and pos is not None and 0 <= pos[0] < map_size[0] and 0 <= pos[1] < map_size[1]
                 if valid:
                     # Tracker verifies two consistent samples before restoring confidence.
                     lost = None
-                    publish((float(pos[0]), float(pos[1])), '已定位', votes, trusted=True)
+                    publish((float(pos[0]), float(pos[1])), '已定位', votes, trusted=True,
+                            independent=independent, context=context)
                 else:
                     lost = start if lost is None else lost
                     publish(None, '定位中 · 请重新校准' if start-lost >= 3 else '定位中', votes)
@@ -377,10 +431,12 @@ def _clip_ray(cx, cy, tx, ty, w, h):
 
 class Navigator:
     """Owns two aligned top-level windows, a viewer and two stoppable workers."""
-    def __init__(self, root, route, map_image, image_path, on_progress, on_close, settings, *, on_indexed_progress=None):
+    def __init__(self, root, route, map_image, image_path, on_progress, on_close, settings, *,
+                 on_indexed_progress=None, progress_error=None):
         self.root, self.route, self.map = root, route, map_image
         self.image_path, self.on_progress, self.on_close = image_path, on_progress, on_close
         self.on_indexed_progress = on_indexed_progress
+        self.progress_error = progress_error
         # Saved manual actions can be sparse when a prior target was reached
         # automatically. Only a contiguous manual prefix can be resumed.
         history = route.get('progress', [])
@@ -388,8 +444,9 @@ class Navigator:
         self.session = NavigationSession(route['points'], route.get('mode', ROUTE_FOLLOWING),
                                          settings.get('arrival_radius', 18), start)
         self.steps = [(None, False)] * self.session.index
-        self.last_sequence = None
+        self.last_sequence = self.last_context = None
         self.target_changed_at = None
+        self.displayed_target = None  # Tk publishes one immutable (generation, index) snapshot
         self.settings = settings
         self.keys = {**DEFAULT_KEYS, **settings.get('keys', {})}
         self.actions, self.results = queue.Queue(), queue.Queue(maxsize=1)
@@ -432,7 +489,7 @@ class Navigator:
         self._bounds()
         self.threads = [threading.Thread(target=_tracking_worker, args=(dict(settings), self.shared, self.stop, self.results, map_image.size), daemon=True)]
         if WINDOWS:
-            self.threads.append(threading.Thread(target=_keys_worker, args=(self.keys, self.stop, self.actions), daemon=True))
+            self.threads.append(threading.Thread(target=_keys_worker, args=(self.keys, self.stop, self.actions, self._queue_action), daemon=True))
         else:
             self.interactive = True
             for action, key in self.keys.items():
@@ -504,6 +561,12 @@ class Navigator:
                 win.geometry(geo)
             self.settings['geometry'] = self.geometry = geo
 
+    def _queue_action(self, action):
+        if action in PROGRESS_ACTIONS:
+            self.actions.put(('progress', (action, self.displayed_target)))
+        else:
+            self.actions.put(('action', action))
+
     def _tick(self):
         if self.closed:
             return
@@ -517,7 +580,11 @@ class Navigator:
             if kind == 'error':
                 self.warning = value
                 dirty = True
-            else:
+            elif kind == 'progress':
+                action, target_stamp = value
+                if target_stamp == (self.session.generation, self.session.index):
+                    self._act(action)
+            elif value not in PROGRESS_ACTIONS:
                 self._act(value)
                 if self.closed:
                     return
@@ -531,15 +598,25 @@ class Navigator:
                 # The overwritten sample could have lost lock or left the radius.
                 self.session.reset_arrival()
             self.last_sequence = result.sequence
+            if self.last_context != result.context:
+                self.session.reset_arrival()
+                self.last_context = result.context
             fresh = self.session.is_fresh(result.captured_at)
             trusted = result.trusted and result.position is not None
+            status, votes = result.status, result.votes
+            if trusted and result.context is not None:
+                try:
+                    _validate_capture(result.context, self.shared['excluded'])
+                except (OSError, ValueError) as exc:
+                    trusted, status, votes = False, str(exc), 0
             if trusted and fresh:
                 self.position = result.position
             if fresh or not trusted:
-                self.status, self.votes = result.status, result.votes
+                self.status, self.votes = status, votes
             in_flight = (sample_start is not None and self.target_changed_at is not None and
                          sample_start <= self.target_changed_at)
-            if self.session.observe(result.position, trusted and not (self.viewer or in_flight), result.captured_at):
+            if self.session.observe(result.position, trusted and not (self.viewer or in_flight),
+                                    result.captured_at, independent=result.independent):
                 self.steps.append(None)
                 self.feedback = '已到达 · 未标记探索'
                 self.feedback_until = time.monotonic() + 3
@@ -581,11 +658,15 @@ class Navigator:
         elif action == 'interact' and not self.viewer:
             self.interactive = not self.interactive
             self._style(self.hud, not self.interactive)
-        elif action in ('done', 'skip', 'undo') and not self.viewer:
+        elif action in PROGRESS_ACTIONS and not self.viewer:
             self._advance_manually(action)
         self._draw()
 
     def _advance_manually(self, action):
+        if self.progress_error and (feedback := self.progress_error()):
+            self.feedback = feedback
+            self.feedback_until = time.monotonic() + 3
+            return
         index, target = self._target()
         if action == 'undo':
             if not index:
@@ -702,10 +783,15 @@ class Navigator:
             _hud_text(c, w-10, h-39, self.keys['view'], 72, anchor='e', fill='#fff2d6', tags=view_tag)
         c.create_rectangle(0, h-24, w, h, fill=HUD_BAR, outline='')
         feedback = self.feedback if time.monotonic() < self.feedback_until else ''
-        footer = feedback or self.warning or (f'{self.keys["done"]} 确认探索  {self.keys["skip"]} 跳过  '
+        progress_error = self.progress_error() if self.progress_error else None
+        footer = progress_error or feedback or self.warning or (f'{self.keys["done"]} 确认探索  {self.keys["skip"]} 跳过  '
                   f'{self.keys["undo"]} 撤回  {self.keys["view"]} 看图  '
                   f'{self.keys["interact"]} {"恢复穿透" if self.interactive else "交互"}  {self.keys["hide"]} 隐藏')
         _hud_text(c, 12, h-14, footer, w-20, fill=HUD_GOLD if self.warning else '#d6e9f8', tags=('act:interact',))
+        stamp = (self.session.generation, i)
+        if stamp != self.displayed_target:
+            self.hud.update_idletasks()
+            self.displayed_target = stamp
 
     def _view(self):
         if self.viewer:

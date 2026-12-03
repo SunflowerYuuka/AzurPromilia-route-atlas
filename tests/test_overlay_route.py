@@ -15,7 +15,8 @@ class RouteHudTest(unittest.TestCase):
     def setUp(self):
         nav = self.nav = object.__new__(overlay.Navigator)
         nav.hidden = nav.closed = nav.interactive = False
-        nav.canvas, nav.base = Mock(), Mock()
+        nav.canvas, nav.base, nav.hud = Mock(), Mock(), Mock()
+        nav.displayed_target = nav.progress_error = None
         nav.canvas.winfo_width.return_value = 100
         nav.canvas.winfo_height.return_value = 80
         nav.position, nav.status = (200, 200), '已定位'
@@ -139,7 +140,8 @@ class RouteHudTest(unittest.TestCase):
         nav = self.nav
         nav.root, nav.actions, nav.results = Mock(), queue.Queue(), queue.Queue()
         nav._bounds = lambda: None
-        nav.last_sequence = nav.target_changed_at = None
+        nav.shared = {'excluded': ()}
+        nav.last_sequence = nav.last_context = nav.target_changed_at = None
         nav.steps = [(None, action) for action in nav.route['progress']]
         nav.viewer = None
         nav.hud = Mock()
@@ -202,6 +204,76 @@ class RouteHudTest(unittest.TestCase):
                 self.assertEqual([(r.position, r.trusted, r.captured_at, r.sequence) for r in published],
                                  [((8, 9), True, 0, 1), (None, False, .25, 2),
                                   (None, False, None, 3), ((9, 10), True, .75, 4)])
+
+    def test_live_duplicate_pixels_cannot_confirm_arrival_but_changed_pixels_at_same_position_can(self):
+        self.start_tick()
+        frames = [overlay.np.full((40, 40, 3), n, dtype='uint8') for n in (1, 1, 1, 2, 3, 4)]
+        source = Mock(capture_context=None)
+        source.read.side_effect = zip(frames, (0, .25, .5, .75, 1, 1.25))
+        stop = Mock()
+        stop.is_set.side_effect = [False]*6 + [True]
+        tracker = Mock()
+        tracker.update.return_value = (300, 200), True, 4
+        indexes = []
+        def consume(_):
+            self.nav._tick()
+            indexes.append(self.nav.session.index)
+        stop.wait.side_effect = consume
+        modules = {'vision': SimpleNamespace(Tracker=lambda: tracker, ROI=(0, 0, 40, 40))}
+        with patch.dict(sys.modules, modules), patch.object(overlay, 'LiveSource', return_value=source):
+            overlay._tracking_worker({}, {'excluded': ()}, stop, self.nav.results, (400, 400))
+        self.assertEqual(indexes, [1, 1, 1, 1, 1, 2])
+
+    @unittest.skipUnless(overlay.WINDOWS, 'Windows capture')
+    def test_hud_revalidates_live_context_after_publish_before_consuming(self):
+        self.start_tick()
+        self.track((300, 200), captured_at=0)
+        self.track((300, 200), captured_at=.25)
+        self.nav.canvas.reset_mock()
+        context = overlay.CaptureContext(10, (800, 450), (20, 20, 60, 60), (0, 0))
+        result = overlay.TrackingResult((302, 200), '已定位', 4, None, True, .5, 3, context=context)
+        with patch.object(overlay, 'foreground', return_value=11):
+            self.nav.results.put(result)
+            self.nav._tick()
+        self.assertEqual(self.nav.position, (300, 200))
+        self.assertEqual(self.nav.session.index, 1)
+        self.assertNotEqual(self.nav.status, '已定位')
+        self.assertNotIn('#fff1c2', [c.kwargs['fill'] for c in self.nav.canvas.create_line.call_args_list])
+        for t in (.75, 1):
+            self.track((300, 200), captured_at=t)
+            self.assertEqual(self.nav.session.index, 1)
+        self.track((300, 200), captured_at=1.25)
+        self.assertEqual(self.nav.session.index, 2)
+
+    def test_new_valid_crop_context_starts_a_new_arrival_streak(self):
+        self.start_tick()
+        first = overlay.CaptureContext(10, (800, 450), (20, 20, 60, 60), (0, 0))
+        moved = overlay.CaptureContext(10, (800, 450), (30, 20, 70, 60), (10, 0))
+        with patch.object(overlay, '_validate_capture'):
+            for sequence, (t, context) in enumerate(((0, first), (.25, first), (.5, moved), (.75, moved), (1, moved)), 1):
+                self.nav.results.put(overlay.TrackingResult((300, 200), '已定位', 4, None, True, t, sequence, context=context))
+                self.nav._tick()
+                self.assertEqual(self.nav.session.index, 1 if t < 1 else 2)
+
+    def test_hotkey_enqueued_between_drain_and_redraw_is_not_applied_to_the_next_target(self):
+        self.start_tick()
+        nav = self.nav
+        nav.on_indexed_progress = None
+        nav.on_progress = None
+        nav._draw()
+        self.track((300, 200), captured_at=0)
+        self.track((300, 200), captured_at=.25)
+        original_draw = nav._draw
+        def draw_after_auto():
+            nav._queue_action('done')  # key worker sees the old displayed target
+            original_draw()
+        with patch.object(nav, '_draw', side_effect=draw_after_auto):
+            self.track((300, 200), captured_at=.5)
+        nav._tick()
+        self.assertEqual(nav.session.index, 2)
+        nav._queue_action('done')  # key now refers to the newly displayed target
+        nav._tick()
+        self.assertEqual(nav.session.index, 3)
 
     def test_worker_selects_area_or_default_tracker(self):
         for area in ({'id': 'area-x'}, {}, None):

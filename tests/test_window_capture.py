@@ -14,6 +14,45 @@ class WindowCapture(unittest.TestCase):
         self.assertEqual(overlay.client_roi(ROI,(1600,900),False),ROI)
         with self.assertRaises(ValueError):overlay.client_roi(ROI,(128,72))
 
+    @unittest.skipUnless(overlay.WINDOWS, 'Windows capture')
+    def test_worker_revalidates_focus_and_size_changed_during_matching(self):
+        from contextlib import ExitStack
+        import queue
+        import sys
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+
+        for change in ('focus', 'size'):
+            with self.subTest(change=change), ExitStack() as patches:
+                state = {'focus': 10, 'size': (800, 450)}
+                patches.enter_context(patch.object(overlay, 'foreground', side_effect=lambda: state['focus']))
+                def title(_handle, name, _limit):
+                    name.value = 'Test Game'
+                    return len(name.value)
+                def client_rect(_handle, rect):
+                    rect._obj.right, rect._obj.bottom = state['size']
+                    return True
+                for name, value in {'title_of': title, 'client_rect': client_rect, 'screen_point': lambda *_: True,
+                                    'window_at': lambda _: 10, 'ancestor': lambda hwnd, _: hwnd,
+                                    '_grab_roi': lambda *_: np.zeros((40, 40, 3), dtype=np.uint8)}.items():
+                    patches.enter_context(patch.object(overlay, name, value))
+                calls = []
+                def update(frame, timestamp):
+                    calls.append(frame.size)
+                    if frame.size:
+                        state[change] = 11 if change == 'focus' else (900, 500)
+                        return (8, 9), True, 6
+                    return (8, 9), False, 0
+                patches.enter_context(patch.dict(sys.modules, vision=SimpleNamespace(
+                    Tracker=lambda: SimpleNamespace(update=update), ROI=(0, 0, 40, 40))))
+                stop, results = Mock(), queue.Queue(maxsize=1)
+                stop.is_set.side_effect = [False, True]
+                overlay._tracking_worker({'game_title': 'Test Game', 'roi_auto': False}, {'excluded': ()}, stop, results, (50, 50))
+                result = results.get_nowait()
+                self.assertFalse(result.trusted)
+                self.assertIsNone(result.position)
+                self.assertEqual(calls, [4800, 0])
+
     @unittest.skipUnless(overlay.WINDOWS,'Windows capture')
     def test_real_window_move_resize_and_resume(self):
         import ctypes

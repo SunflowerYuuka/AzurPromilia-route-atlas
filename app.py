@@ -62,6 +62,7 @@ class App:
         except (OSError,ValueError):
             self.settings={}
         self.nav=None
+        self.progress_errors = {}
         self.route=self.items[0]
         self.mode='browse'
         self.zoom=1.0
@@ -169,10 +170,20 @@ class App:
     def index(self):
         selected=self.list.curselection();return selected[0] if selected else None
 
+    def _progress_error(self):
+        feedback = self.progress_errors.get(self.route['id'])
+        if feedback:
+            self.status.set(feedback)
+        return feedback
+
     def save(self,idx=None):
-        self.lib.save(self.route);self.refresh(idx)
+        if not self._progress_error():
+            self.lib.save(self.route);self.refresh(idx)
 
     def change_route_mode(self, mode):
+        if self._progress_error():
+            self.route_mode.mode.set(self.route['mode'])
+            return
         try:
             self.lib.save(dict(self.route, mode=mode))
         except (OSError, ValueError) as exc:
@@ -183,6 +194,8 @@ class App:
         self.draw()
 
     def permit_structure(self):
+        if self._progress_error():
+            return False
         if self.route['progress']:
             messagebox.showinfo('路线进行中','请先重置本趟进度，再调整路线结构。',parent=self.root);return False
         return True
@@ -259,7 +272,7 @@ class App:
         if not self.drag:return
         i,oldx,oldy=self.drag
         if i is None:self.pan[0]+=e.x-oldx;self.pan[1]+=e.y-oldy
-        elif not self.route['progress']:
+        elif not self.route['progress'] and not self._progress_error():
             x,y=self.world(e.x,e.y);self.route['points'][i].update(x=max(0,min(self.img.width-1,round(x))),y=max(0,min(self.img.height-1,round(y))))
         self.drag=(i,e.x,e.y);self.draw()
 
@@ -354,7 +367,7 @@ class App:
 
     def edit(self):
         i=self.index()
-        if i is None:return
+        if i is None or self._progress_error():return
         def commit(p):self.route['points'][i]=p;self.save(i)
         edit_point(self.root,self.route['points'][i],self.lib,commit)
 
@@ -388,6 +401,8 @@ class App:
 
     def progress(self, action):
         """Manual progress from the planner, outside a navigation session."""
+        if feedback := self._progress_error():
+            return feedback
         hist = self.route['progress']
         if action == 'undo' and hist:
             _, feedback, _ = self.navigation_progress(action, len(hist)-1, (None, False))
@@ -406,6 +421,8 @@ class App:
         import sqlite3
         from route_symbols import symbols_for
 
+        if feedback := self._progress_error():
+            return False, feedback, None
         history = self.route['progress']
         previous = history[index] if index < len(history) else None
         # An already confirmed point can be revisited after an automatic gap.
@@ -440,9 +457,14 @@ class App:
                     self.lib.save(dict(self.route, progress=updated))
                     saved = True
         except (OSError, ValueError, sqlite3.Error) as exc:
-            if saved:  # SQLite commit failed after the route file was replaced.
-                self.lib.save(self.route)
             feedback = f'保存失败：{exc}'
+            if saved:  # SQLite commit failed after the route file was replaced.
+                try:
+                    self.lib.save(self.route)
+                except (OSError, ValueError, sqlite3.Error) as rollback_exc:
+                    feedback = (f'路线进度与探索记录可能不一致；已暂停手动推进，请先备份并核对路线与探索库。'
+                                f'提交失败：{exc}；恢复路线失败：{rollback_exc}')
+                    self.progress_errors[self.route['id']] = feedback
             self.status.set(feedback)
             return False, feedback, None
         if saved:
@@ -454,6 +476,8 @@ class App:
         return True, feedback, (previous, had_mark if action == 'done' else None)
 
     def reset(self):
+        if self._progress_error():
+            return
         if messagebox.askyesno('重置进度','重新开始这条路线的采集？',parent=self.root):self.route['progress']=[];self.save(0)
 
     def export(self):
@@ -509,6 +533,8 @@ class App:
 
     def navigate(self,replay,return_home=False):
         from overlay import Navigator
+        if self._progress_error():
+            return
         if not self.route['points']:self.status.set('先添加至少一个点位。');return
         area=self.area_by_id.get(self.route['map']['id'])
         if self.route['map'].get('image') or (area is None and self.route['map']['id']!=self.map_info['id']):
@@ -527,7 +553,7 @@ class App:
             if return_home:self.search_catalog()
             else:self.root.deiconify()
         self.nav=Navigator(self.root,self.route,self.img,self.lib.image_path,None,back,cfg,
-                           on_indexed_progress=self.navigation_progress)
+                           on_indexed_progress=self.navigation_progress, progress_error=self._progress_error)
         self.root.withdraw()
 
     def close(self):

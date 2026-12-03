@@ -60,6 +60,19 @@ class ArrivalTests(unittest.TestCase):
             self.assertFalse(nav.observe((15, 10), True, t))
         self.assertTrue(nav.observe((15, 10), True, 3.25))
 
+    def test_nonindependent_capture_breaks_streak_and_cannot_supply_exit(self):
+        nav = self.session()
+        for t in (0, .25):
+            self.assertFalse(nav.observe((10, 10), True, t))
+        self.assertFalse(nav.observe((10, 10), True, .5, independent=False))
+        for t in (.75, 1):
+            self.assertFalse(nav.observe((10, 10), True, t))
+        self.assertTrue(nav.observe((10, 10), True, 1.25))
+        self.assertTrue(nav.undo())
+        self.assertFalse(nav.observe((100, 10), True, 1.5, independent=False))
+        for t in (1.75, 2, 2.25):
+            self.assertFalse(nav.observe((10, 10), True, t))
+
     def test_exit_clears_partial_arrival(self):
         nav = self.session()
         for t, x in ((0, 10), (.25, 10), (.5, 16), (.75, 10), (1, 10)):

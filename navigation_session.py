@@ -10,6 +10,7 @@ class NavigationSession:
         self.mode = mode
         self.arrival_radius = arrival_radius
         self.index = min(len(points), max(0, start_index))
+        self.generation = 0
         self._last_capture = None
         self._position = None
         self._await_exit = False
@@ -27,7 +28,7 @@ class NavigationSession:
         target = self.points[self.index]
         return math.dist(position, (target['x'], target['y'])) <= self.arrival_radius
 
-    def observe(self, position, trusted, captured_at):
+    def observe(self, position, trusted, captured_at, *, independent=True):
         if not trusted or position is None:
             self._position = None
             self.reset_arrival()
@@ -35,6 +36,10 @@ class NavigationSession:
             return False
         self._last_capture = captured_at
         if not trusted or position is None:
+            return False
+        if not independent:
+            # A repeat is neither a fresh arrival vote nor proof of an exit.
+            self.reset_arrival()
             return False
         self._position = position
         if self.index == len(self.points):
@@ -56,6 +61,7 @@ class NavigationSession:
         if self.index == len(self.points):
             return False
         self.index += 1
+        self.generation += 1
         self._await_exit = False
         self.reset_arrival()
         return True
@@ -64,6 +70,7 @@ class NavigationSession:
         if not self.index:
             return False
         self.index -= 1
+        self.generation += 1
         # After a loss of trust, only a fresh outside sample can prove exit.
         self._await_exit = self._position is None or self._inside(self._position)
         self.reset_arrival()
