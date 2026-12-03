@@ -174,6 +174,66 @@ class RouteMarks(unittest.TestCase):
         self.assertTrue(self.planner.is_explored(self.area, self.a))
         self.assertFalse(self.planner.is_explored(self.area, self.b))
 
+    def test_immediate_native_confirm_then_undo_reverses_that_confirmation(self):
+        self.planner.create_catalog_route(self.area, '立即撤回', [self.a, self.b])
+        with patch('overlay._keys_worker'), patch('overlay._tracking_worker'):
+            self.planner.navigate(False)
+        nav = self.planner.nav
+        self.addCleanup(nav.close)
+        nav._queue_action('done')
+        nav._queue_action('undo')
+        nav.root.after_cancel(nav.after_id)
+        nav._tick()
+        self.assertEqual(nav.session.index, 0)
+        self.assertEqual(self.planner.route['progress'], [])
+        self.assertFalse(self.planner.is_explored(self.area, self.a))
+        nav._act('done')
+        nav._act('done')
+        nav._queue_action('undo')
+        nav._queue_action('undo')
+        nav._queue_action('undo')  # no valid step remains by the time this is drained
+        nav._queue_action('done')  # stamped at completion, so cannot confirm restored A
+        nav.root.after_cancel(nav.after_id)
+        nav._tick()
+        self.assertEqual(nav.session.index, 0)
+        self.assertEqual(self.planner.route['progress'], [])
+        self.assertFalse(self.planner.is_explored(self.area, self.a))
+        self.assertFalse(self.planner.is_explored(self.area, self.b))
+
+    def test_hidden_hud_undo_uses_latest_step_without_exposing_unseen_target_to_confirm(self):
+        self.planner.create_catalog_route(self.area, '隐藏撤回', [self.a, self.b])
+        with patch('overlay._keys_worker'), patch('overlay._tracking_worker'):
+            self.planner.navigate(False)
+        nav = self.planner.nav
+        self.addCleanup(nav.close)
+        nav._act('hide')
+        nav._queue_action('done')
+        nav.root.after_cancel(nav.after_id)
+        nav._tick()
+        self.assertEqual(nav.session.index, 1)
+        nav._queue_action('done')  # B has never been displayed.
+        nav._queue_action('undo')
+        nav.root.after_cancel(nav.after_id)
+        nav._tick()
+        self.assertEqual(nav.session.index, 0)
+        self.assertFalse(self.planner.is_explored(self.area, self.a))
+        self.assertFalse(self.planner.is_explored(self.area, self.b))
+        nav._act('hide')
+        nav._act('done')
+        nav._queue_action('undo')
+        nav.close()
+        nav._tick()
+        self.assertEqual(self.planner.route['progress'], ['done'])
+        self.assertTrue(self.planner.is_explored(self.area, self.a))
+        with patch('overlay._keys_worker'), patch('overlay._tracking_worker'):
+            self.planner.navigate(False)
+        reopened = self.planner.nav
+        self.addCleanup(reopened.close)
+        reopened.root.after_cancel(reopened.after_id)
+        reopened._tick()
+        self.assertEqual(reopened.session.index, 1)
+        self.assertTrue(self.planner.is_explored(self.area, self.a))
+
     def test_reopening_revisits_automatic_targets_without_erasing_saved_manual_mark(self):
         self.planner.create_catalog_route(self.area, '继续导航', [self.a, self.b])
         with patch('overlay._keys_worker'), patch('overlay._tracking_worker'):

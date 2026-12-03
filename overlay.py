@@ -562,7 +562,7 @@ class Navigator:
             self.settings['geometry'] = self.geometry = geo
 
     def _queue_action(self, action):
-        if action in PROGRESS_ACTIONS:
+        if action in ('done', 'skip'):
             self.actions.put(('progress', (action, self.displayed_target)))
         else:
             self.actions.put(('action', action))
@@ -573,8 +573,8 @@ class Navigator:
         dirty = False
         sample_start = None
         self._bounds()
-        # A key already queued refers to the target shown to the user, not
-        # the next target an unread capture could automatically select.
+        # Confirm/skip refer to the displayed target. Undo instead operates
+        # in FIFO order on the latest valid session step, even while hidden.
         while not self.actions.empty():
             kind, value = self.actions.get_nowait()
             if kind == 'error':
@@ -584,7 +584,7 @@ class Navigator:
                 action, target_stamp = value
                 if target_stamp == (self.session.generation, self.session.index):
                     self._act(action)
-            elif value not in PROGRESS_ACTIONS:
+            elif value not in ('done', 'skip'):
                 self._act(value)
                 if self.closed:
                     return
