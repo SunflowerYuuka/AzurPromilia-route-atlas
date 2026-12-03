@@ -4,7 +4,7 @@ import math
 import cv2
 import numpy as np
 
-from minimap_evidence import MotionHistory
+from minimap_evidence import MotionHistory, canonical_mask
 from vision import Tracker, load_gray
 
 # RANSAC similarity fit from the 1120x760 recording map to this image revision.
@@ -89,7 +89,7 @@ class SusuTracker:
         self.position, self.pending, self.locked, self.last_good = xy, None, True, t
         return True
 
-    def update(self, rgb_numpy_minimap, t_seconds, *, validate=None):
+    def update(self, rgb_numpy_minimap, t_seconds, *, validate=None, terrain_mask=None):
         frame = np.asarray(rgb_numpy_minimap)
         t = float(t_seconds)
         self.last_method = 'none'
@@ -104,14 +104,16 @@ class SusuTracker:
             self.reset_tracking()
         self.last_time = t
         canonical = cv2.resize(frame, (180, 180))
-        self.motion.advance(canonical, frame.shape)
+        mask = canonical_mask(terrain_mask, frame.shape)
+        self.motion.advance(canonical, frame.shape, mask)
         if self.recording is not None and (self.dense_fallback is None or t >= self.next_recording_probe):
             def accept_recording(local, recording_scale):
                 xy = tuple((RECORDING_TO_VALLEY @ (*local, 1.)).tolist())
                 scale = recording_scale * math.hypot(*RECORDING_TO_VALLEY[:, 0])
                 return self._commit(xy, t, scale)
 
-            _, ok, votes = self.recording.update(frame, t, validate=validate, accept=accept_recording)
+            mask_kwargs = {'terrain_mask': terrain_mask} if terrain_mask is not None else {}
+            _, ok, votes = self.recording.update(frame, t, validate=validate, accept=accept_recording, **mask_kwargs)
             if ok:
                 self.last_method = 'recording'
                 return self.position, True, votes
@@ -123,6 +125,12 @@ class SusuTracker:
             # Outside the small reference area, three global template searches
             # cost more than local verification. Probe periodically, not every frame.
             self.next_recording_probe = t + 4.
+        # SIFT's CLAHE/pyramid and LoFTR's proposal, receptive field and
+        # attention have no exact per-pixel exclusion contract. Abstain on
+        # this capture rather than manufacture evidence from filled pixels.
+        if mask is not None and not mask.all():
+            self.pending, self.locked = None, False
+            return self.position, False, 0
         xy, votes, scale = self._terrain(canonical)
         self.last_method = 'sift' if xy is not None else 'none'
         if xy is None and self.dense_fallback is not None:

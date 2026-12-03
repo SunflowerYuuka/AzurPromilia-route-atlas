@@ -13,6 +13,71 @@ class TrackingReacquireTests(unittest.TestCase):
     def setUp(self):
         self.frame = texture()
 
+    def test_fully_masked_texture_cannot_localize_in_any_absolute_path(self):
+        from susu_data import areas
+        from vision import load_gray
+        import cv2
+        area = next(a for a in areas() if a['id'] == '100000')
+        map_gray = load_gray(area['image'])
+        regional = cv2.cvtColor(cv2.resize(map_gray[973:1076, 1135:1238], (180, 180)), cv2.COLOR_GRAY2RGB)
+        mask = np.zeros((180, 180), np.uint8)
+        for dense in (False, True):
+            tracker = SusuTracker(area)
+            tracker.recording = None
+            if dense:
+                tracker.dense_fallback = lambda *_: ((1186., 1024.), 12)
+            for t in (0, .2):
+                self.assertEqual(tracker.update(regional, t, terrain_mask=mask)[:2], (None, False))
+        tracker = Tracker()
+        with patch.object(tracker, '_votes', side_effect=AssertionError('fully masked tile must not vote')):
+            for t in (0, .2):
+                self.assertEqual(tracker.update(self.frame, t, terrain_mask=mask)[:2], (None, False))
+
+    def test_partial_mask_retains_clean_tiles_and_ignores_hidden_values(self):
+        import cv2
+        tracker = Tracker(scale=1.)
+        gray = tracker.map[230:410, 300:480]
+        frame = cv2.cvtColor(gray, cv2.COLOR_GRAY2RGB)
+        mask = np.ones((180, 180), np.uint8)
+        mask[72:108, 125:165] = 0
+        altered = frame.copy()
+        altered[mask == 0] = texture(121)[mask == 0]
+        first = tracker.update(frame, 0, terrain_mask=mask)
+        second = tracker.update(altered, .2, terrain_mask=mask)
+        self.assertFalse(first[1])
+        self.assertTrue(second[1])
+        self.assertAlmostEqual(second[0][0], 390, delta=2)
+        self.assertAlmostEqual(second[0][1], 320, delta=2)
+        self.assertEqual(first[2], second[2])
+
+    def test_partial_mask_abstains_from_sift_and_dense_after_recording_miss(self):
+        tracker = SusuTracker({'id': 'test', 'image': Path('unused')})
+        tracker.recording = Tracker()
+        mask = np.ones((180, 180), np.uint8)
+        mask[35:45, 40:50] = 0
+        with patch.object(tracker.recording, '_votes', return_value=(None, 0, 0.)) as votes, \
+                patch.object(tracker, '_terrain', side_effect=AssertionError('masked SIFT')), \
+                patch.object(tracker, 'dense_fallback', side_effect=AssertionError('masked LoFTR')):
+            self.assertEqual(tracker.update(self.frame, 0, terrain_mask=mask)[:2], (None, False))
+        self.assertTrue(votes.called)
+        self.assertFalse(votes.call_args.kwargs['usable'][35:45, 40:50].any())
+
+    def test_motion_history_uses_both_capture_masks(self):
+        from minimap_evidence import MotionHistory
+        history = MotionHistory()
+        pm, cm = np.ones((180, 180), np.uint8), np.ones((180, 180), np.uint8)
+        pm[:70] = 0
+        cm[110:] = 0
+        history.advance(self.frame, self.frame.shape, pm)
+        history.commit((100, 100), 0, 1.)
+        with patch('minimap_evidence.estimate_translation') as estimate:
+            history.advance(self.frame, self.frame.shape, cm)
+        _, _, old, new = estimate.call_args.args
+        self.assertFalse(old[:70].any())
+        self.assertTrue(old[115:130].any())
+        self.assertFalse(new[110:].any())
+        self.assertTrue(new[55:65].any())
+
     def test_default_conflict_does_not_commit_position_scale_or_anchor(self):
         tracker = Tracker()
         with patch.object(tracker, '_votes', side_effect=[((100., 100.), 7, .9)]*4):

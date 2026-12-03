@@ -313,7 +313,8 @@ class TrackingResult(NamedTuple):
     context: CaptureContext | None = None
 
 
-def _tracking_worker(settings, shared, stop, results, map_size):
+def _tracking_worker(settings, shared, stop, results, map_size, *, terrain_mask_for=None):
+    """Optionally accept a per-capture mask producer (rgb, timestamp) -> native mask."""
     source = None
     sample_start = captured_at = None
     sequence = 0
@@ -354,23 +355,24 @@ def _tracking_worker(settings, shared, stop, results, map_size):
             try:
                 rgb, captured_at = source.read(shared['excluded'])
                 context = None if video else source.capture_context
-                independent = True
-                if not video:
-                    # One previous raw crop only. Compare before any tracker preprocessing.
-                    pixels = rgb.tobytes()
-                    independent = pixels != previous_pixels
-                    previous_pixels = pixels
+                # Live and replay both require independent raw image content.
+                # Capture clock/index differences alone cannot confirm arrival.
+                pixels = (rgb.shape, rgb.tobytes())
+                independent = pixels != previous_pixels
+                previous_pixels = pixels
+                mask = terrain_mask_for(rgb, captured_at) if terrain_mask_for is not None else None
+                mask_kwargs = {'terrain_mask': mask} if mask is not None else {}
                 if context is not None:
                     if previous_context is not None and context != previous_context:
                         tracker.reset_tracking()
                     previous_context = context
                     def validate():
                         _validate_capture(context, shared['excluded'])
-                    pos, trusted, votes = tracker.update(rgb, captured_at, validate=validate)
+                    pos, trusted, votes = tracker.update(rgb, captured_at, validate=validate, **mask_kwargs)
                     if not trusted:
                         validate()
                 else:
-                    pos, trusted, votes = tracker.update(rgb, captured_at)
+                    pos, trusted, votes = tracker.update(rgb, captured_at, **mask_kwargs)
                 valid = trusted and pos is not None and 0 <= pos[0] < map_size[0] and 0 <= pos[1] < map_size[1]
                 if valid:
                     # Tracker verifies two consistent samples before restoring confidence.

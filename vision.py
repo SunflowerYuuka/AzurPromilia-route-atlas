@@ -5,7 +5,7 @@ import math
 import cv2
 import numpy as np
 
-from minimap_evidence import MotionHistory
+from minimap_evidence import MotionHistory, canonical_mask
 
 ROOT = Path(__file__).resolve().parent
 ROI = (55, 33, 180, 180)  # 1920 x 1080 client pixels, centered on the player
@@ -19,9 +19,14 @@ def load_gray(path):
     return image
 
 
+# For CV_32F, OpenCV's automatic sigma=4 kernel is 33x33. Make
+# that same footprint explicit so no admitted pixel samples excluded input.
+_DETAIL_WIDTH = 33
+
+
 def detail(gray):
     gray = gray.astype(np.float32)
-    return gray - cv2.GaussianBlur(gray, (0, 0), 4.0)
+    return gray - cv2.GaussianBlur(gray, (_DETAIL_WIDTH, _DETAIL_WIDTH), 4.0)
 
 
 class Tracker:
@@ -43,7 +48,7 @@ class Tracker:
         self.motion = MotionHistory()
         self.pending_scale = None
 
-    def _votes(self, query, scale, anchor):
+    def _votes(self, query, scale, anchor, *, usable=None):
         if scale not in self.layers:
             layer = cv2.resize(self.map, None, fx=1/scale, fy=1/scale, interpolation=cv2.INTER_AREA)
             self.layers[scale] = detail(layer)
@@ -62,6 +67,8 @@ class Tracker:
             angle = index * math.pi / 6
             dx, dy = round(54*math.cos(angle)), round(54*math.sin(angle))
             tx, ty = 90+dx-15, 90+dy-15
+            if usable is not None and not usable[ty:ty+31, tx:tx+31].all():
+                continue
             tile = query[ty:ty+31, tx:tx+31]
             if tile.std() < 0.8:
                 continue
@@ -90,7 +97,7 @@ class Tracker:
         self.pending, self.locked, self.last_good = None, False, None
         self.motion.reset()
 
-    def update(self, rgb_numpy_minimap, t_seconds, *, validate=None, accept=None):
+    def update(self, rgb_numpy_minimap, t_seconds, *, validate=None, accept=None, terrain_mask=None):
         """Optionally validate capture and an enclosing tracker's candidate before commit."""
         t = float(t_seconds)
         frame = np.asarray(rgb_numpy_minimap)
@@ -105,13 +112,23 @@ class Tracker:
             self.reset_tracking()
         self.last_time = t
         canonical = cv2.resize(frame, (180, 180))
-        self.motion.advance(canonical, frame.shape)
+        mask = canonical_mask(terrain_mask, frame.shape)
+        self.motion.advance(canonical, frame.shape, mask)
+        usable = None
+        if mask is not None and not mask.all():
+            usable = cv2.erode(mask, np.ones((_DETAIL_WIDTH, _DETAIL_WIDTH), np.uint8),
+                               borderType=cv2.BORDER_CONSTANT, borderValue=0)
+            if not usable.any():
+                self.pending, self.locked = None, False
+                return self.position, False, 0
+            canonical = canonical * mask[:, :, None]
         query = detail(cv2.cvtColor(canonical, cv2.COLOR_RGB2GRAY))
         anchor = self.position if self.last_good is not None else None
         scales = [self.pending_scale if self.pending is not None else self.scale]
         if anchor is None and self.pending is None:
             scales = list(dict.fromkeys([self.scale,self.base_scale] + [round(self.base_scale*f,3) for f in (0.95,1.05)]))
-        options = [(self._votes(query,s,anchor),s) for s in scales]
+        vote_kwargs = {'usable': usable} if usable is not None else {}
+        options = [(self._votes(query, s, anchor, **vote_kwargs), s) for s in scales]
         (xy,votes,quality),scale = max(options,key=lambda o:o[0][1:])
         enough = votes>=4 and quality>=0.48
         if not enough:

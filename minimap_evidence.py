@@ -15,6 +15,47 @@ class MotionEvidence:
     residual: float  # RMS in crop pixels
 
 
+def canonical_mask(mask, shape):
+    """Project a native positive/zero terrain mask without admitting mixed pixels."""
+    if mask is None:
+        return None
+    mask = np.asarray(mask)
+    if mask.shape != tuple(shape[:2]):
+        raise ValueError('地形遮罩与小地图取景尺寸不符')
+    usable = np.float32(mask > 0)
+    if usable.shape != (180, 180):
+        usable = cv2.resize(usable, (180, 180), interpolation=cv2.INTER_LINEAR)
+    return np.uint8(usable == 1.)
+
+
+# Integer-aligned windows avoid an unobservable subpixel/pyramid footprint.
+_PATCH_RADIUS = 5
+_SEARCH_RADIUS = 4
+
+
+def _safe_windows(mask):
+    width = 2*_PATCH_RADIUS+1
+    return cv2.erode(mask, np.ones((width, width), np.uint8),
+                     borderType=cv2.BORDER_CONSTANT, borderValue=0)
+
+
+def _track(old, new, point, seed, valid_target):
+    x, y = point
+    gx, gy = np.rint(seed).astype(int)
+    r, s = _PATCH_RADIUS, _SEARCH_RADIUS
+    h, w = old.shape
+    x0, x1 = max(r, gx-s), min(w-r-1, gx+s)
+    y0, y1 = max(r, gy-s), min(h-r-1, gy+s)
+    if x0 > x1 or y0 > y1 or not valid_target[y0:y1+1, x0:x1+1].any():
+        return None
+    tile = old[y-r:y+r+1, x-r:x+r+1]
+    region = new[y0-r:y1+r+1, x0-r:x1+r+1]
+    scores = cv2.matchTemplate(region, tile, cv2.TM_CCOEFF_NORMED)
+    scores[valid_target[y0:y1+1, x0:x1+1] == 0] = -1
+    _, score, _, (dx, dy) = cv2.minMaxLoc(scores)
+    return (x0+dx, y0+dy) if score >= .84 else None
+
+
 def estimate_translation(previous_rgb, current_rgb, previous_mask, current_mask):
     """Fit a translation to distributed terrain tracks present in both masks.
 
@@ -28,38 +69,30 @@ def estimate_translation(previous_rgb, current_rgb, previous_mask, current_mask)
         return None
     old = cv2.cvtColor(previous_rgb, cv2.COLOR_RGB2GRAY)
     new = cv2.cvtColor(current_rgb, cv2.COLOR_RGB2GRAY)
-    # Corners too close to HUD/occlusion boundaries include non-terrain in the LK window.
-    kernel = np.ones((13, 13), np.uint8)
-    pm, cm = (cv2.erode(np.uint8(mask != 0), kernel, borderType=cv2.BORDER_CONSTANT, borderValue=0)
-              for mask in (previous_mask, current_mask))
+    masks = tuple(np.uint8(mask > 0) for mask in (previous_mask, current_mask))
+    # Zero excluded pixels before corner/phase calculations and even before
+    # scoring invalid template windows. Only fully valid source and target
+    # windows may vote in either direction; no interpolation or pyramid.
+    old, new = (image * mask for image, mask in zip((old, new), masks))
+    pm, cm = map(_safe_windows, masks)
     points = cv2.goodFeaturesToTrack(old, 96, .025, 8, mask=pm)
-    if points is None or len(points) < 8:
-        return None
-    # A coarse masked phase estimate seeds LK for fast motion. It is never
-    # evidence on its own; the actual terrain tracks must independently fit.
-    if not cm.any():
+    if points is None or len(points) < 8 or not cm.any():
         return None
     a, b = (np.where(mask, image.astype(np.float32) - image[mask != 0].mean(dtype=np.float32), 0.)
-            for image, mask in ((old, pm), (new, cm)))
+            for image, mask in zip((old, new), masks))
     shift, response = cv2.phaseCorrelate(a, b)
     if response < .15 or not all(map(math.isfinite, shift)):
         shift = (0., 0.)
-    lk = dict(winSize=(15, 15), maxLevel=2, flags=cv2.OPTFLOW_USE_INITIAL_FLOW)
-    target, status, error = cv2.calcOpticalFlowPyrLK(old, new, points, points + np.float32(shift), **lk)
+    points = np.rint(points[:, 0]).astype(int)
+    pairs = []
+    for src in points:
+        dst = _track(old, new, src, src + shift, cm)
+        if dst is not None and _track(new, old, dst, src, pm) == tuple(src):
+            pairs.append((src, dst))
+    if len(pairs) < 8:
+        return None
+    p, q = np.float32(pairs).transpose(1, 0, 2)
     h, w = old.shape
-    q = target.reshape(-1, 2)
-    finite = np.isfinite(q).all(axis=1)
-    inside = finite & (q >= 0).all(axis=1) & (q < (w-1, h-1)).all(axis=1)
-    idx = np.flatnonzero(inside & (status.ravel() != 0) & (error.ravel() < 15))
-    xy = np.rint(q[idx]).astype(int)
-    idx = idx[cm[xy[:, 1], xy[:, 0]] != 0]
-    if len(idx) < 8:
-        return None
-    back, status, _ = cv2.calcOpticalFlowPyrLK(new, old, target[idx], points[idx], **lk)
-    idx = idx[(status.ravel() != 0) & (np.linalg.norm((back-points[idx])[:, 0], axis=1) < 1.5)]
-    if len(idx) < 8:
-        return None
-    p, q = points[idx, 0], q[idx]
     delta = q-p
     neighbors = (np.square(delta[:, None]-delta).sum(axis=2) <= 2.25**2)
     inliers = neighbors[neighbors.sum(axis=1).argmax()]
@@ -69,7 +102,7 @@ def estimate_translation(previous_rgb, current_rgb, previous_mask, current_mask)
     n = int(inliers.sum())
     # Losing most otherwise visible points is not proof that the surviving
     # patch describes the entire scene (e.g. separate moving layers).
-    projected = np.rint(points[:, 0] + center).astype(int)
+    projected = np.rint(points + center).astype(int)
     inside = ((projected >= 0) & (projected < (w, h))).all(axis=1)
     x, y = projected[inside].T
     visible = np.count_nonzero(cm[y, x])
@@ -126,13 +159,15 @@ class MotionHistory:
 
     def reset(self):
         self.gate.reset()
-        self.previous = self.shape = self.evidence = None
+        self.previous = self.previous_mask = self.shape = self.evidence = None
         self.linked = False
 
-    def advance(self, canonical_rgb, shape):
+    def advance(self, canonical_rgb, shape, terrain_mask=None):
+        mask = _terrain_mask()
+        if terrain_mask is not None:
+            mask = np.where(terrain_mask > 0, mask, 0)
         if self.linked:
-            mask = _terrain_mask()
-            pair = estimate_translation(self.previous, canonical_rgb, mask, mask)
+            pair = estimate_translation(self.previous, canonical_rgb, self.previous_mask, mask)
             p = self.evidence
             if pair is None:
                 self.evidence = None  # A missing link cannot imply zero motion.
@@ -142,7 +177,7 @@ class MotionHistory:
             else:
                 self.evidence = MotionEvidence(p.dx+pair.dx, p.dy+pair.dy, min(p.support, pair.support),
                                                math.hypot(p.residual, pair.residual))
-        self.previous, self.shape = canonical_rgb, shape
+        self.previous, self.previous_mask, self.shape = canonical_rgb, mask, shape
 
     def commit(self, xy, t, scale):
         if not self.gate.check(xy, t, self.evidence, scale):

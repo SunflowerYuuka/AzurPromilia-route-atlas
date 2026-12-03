@@ -19,7 +19,7 @@ from vision import Tracker, load_gray
 
 class NoMotionHistory(MotionHistory):
     """Replay-only control: same matcher/reset policy, without motion evidence."""
-    def advance(self, canonical_rgb, shape):
+    def advance(self, canonical_rgb, shape, terrain_mask=None):
         self.shape = shape
 
     def commit(self, xy, t, scale):

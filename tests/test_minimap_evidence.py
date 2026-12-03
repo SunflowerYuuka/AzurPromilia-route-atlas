@@ -61,6 +61,21 @@ class MotionEvidenceTests(unittest.TestCase):
         gate.check((100, 200), 0, None, 1.75)
         self.assertTrue(gate.check((150, 200), .2, None, 1.75))
 
+    def test_excluded_pixels_cannot_affect_translation(self):
+        from minimap_evidence import estimate_translation
+        moved = translated(self.frame, -19, 9)
+        pm, cm = self.mask.copy(), self.mask.copy()
+        pm[67:112, 68:111] = 0
+        cm[54:99, 77:123] = 0
+        old_noisy, new_noisy = self.frame.copy(), moved.copy()
+        old_noisy[pm == 0] = texture(111)[pm == 0]
+        new_noisy[cm == 0] = texture(112)[cm == 0]
+        original = estimate_translation(self.frame, moved, pm, cm)
+        self.assertIsNotNone(original)
+        self.assertAlmostEqual(original.dx, -19, delta=.6)
+        self.assertAlmostEqual(original.dy, 9, delta=.6)
+        self.assertEqual(original, estimate_translation(old_noisy, new_noisy, pm, cm))
+
     def test_inconsistent_motion_abstains(self):
         from minimap_evidence import estimate_translation
         pulled = translated(self.frame, -14, 0)

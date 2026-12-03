@@ -184,7 +184,7 @@ class RouteHudTest(unittest.TestCase):
                 self.assertTrue(int(win.attributes('-topmost')))
 
     def test_worker_publishes_source_clock_and_never_trusts_frozen_result(self):
-        rgb = object()
+        rgb = overlay.np.zeros((40, 40, 3), dtype='uint8')
         for area, weights in ((None, ''), ({'id': 'area-x'}, ''), ({'id': 'area-x'}, 'fixture')):
             with self.subTest(area=area, weights=weights):
                 source = Mock()
@@ -204,6 +204,30 @@ class RouteHudTest(unittest.TestCase):
                 self.assertEqual([(r.position, r.trusted, r.captured_at, r.sequence) for r in published],
                                  [((8, 9), True, 0, 1), (None, False, .25, 2),
                                   (None, False, None, 3), ((9, 10), True, .75, 4)])
+
+    def test_replay_excludes_duplicate_pixels_and_passes_per_frame_mask(self):
+        self.start_tick()
+        frames = [overlay.np.full((40, 40, 3), n, dtype='uint8') for n in (1, 1, 1, 2, 3, 4)]
+        masks = [overlay.np.full((40, 40), n, dtype='uint8') for n in (1, 2, 3, 4, 5, 6)]
+        source = Mock()
+        source.read.side_effect = zip(frames, (0, .25, .5, .75, 1, 1.25))
+        stop = Mock()
+        stop.is_set.side_effect = [False]*6 + [True]
+        indexes, received = [], []
+        def update(_rgb, _time, *, terrain_mask=None):
+            received.append(terrain_mask)
+            return (300, 200), True, 4
+        def consume(_):
+            self.nav._tick()
+            indexes.append(self.nav.session.index)
+        stop.wait.side_effect = consume
+        modules = {'vision': SimpleNamespace(Tracker=lambda: SimpleNamespace(update=update), ROI=(0, 0, 40, 40))}
+        with patch.dict(sys.modules, modules), patch.object(overlay, 'ReplaySource', return_value=source):
+            overlay._tracking_worker({'video': 'fixture'}, {'excluded': ()}, stop, self.nav.results, (400, 400),
+                                     terrain_mask_for=Mock(side_effect=masks))
+        self.assertEqual(indexes, [1, 1, 1, 1, 1, 2])
+        self.assertTrue(all(a is b for a, b in zip(received, masks)))
+        self.assertEqual(len(received), 6)
 
     def test_live_duplicate_pixels_cannot_confirm_arrival_but_changed_pixels_at_same_position_can(self):
         self.start_tick()
