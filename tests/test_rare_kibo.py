@@ -186,7 +186,8 @@ class AudioTests(unittest.TestCase):
         import io
         import rare_kibo
         calls = []
-        rare_kibo._default_sound(custom=calls.append)
+        with patch('rare_kibo._resolve_backend', return_value=calls.append):
+            self.assertTrue(rare_kibo.play_sound(''))
         self.assertEqual(len(calls), 1)
         with wave.open(io.BytesIO(calls[0]), 'rb') as clip:
             self.assertEqual(clip.getnchannels(), 1)
@@ -213,11 +214,12 @@ class AudioTests(unittest.TestCase):
     @unittest.skipUnless(overlay.WINDOWS, 'native WinSound API')
     def test_native_synchronous_playback_flags_are_supported(self):
         import winsound
-        from rare_kibo import _default_sound
+        from rare_kibo import play_sound
         with patch.object(winsound, 'PlaySound') as api:
-            _default_sound()
+            self.assertTrue(play_sound(''))
         api.assert_called_once()
-        data, flags = api.call_args.args
+        data, = api.call_args.args
+        flags = api.call_args.kwargs['flags']
         self.assertTrue(data.startswith(b'RIFF'))
         self.assertTrue(flags & winsound.SND_MEMORY)
         self.assertFalse(flags & winsound.SND_ASYNC)
@@ -245,7 +247,7 @@ class AudioTests(unittest.TestCase):
         from rare_kibo import SoundPlayer
         start, finish = threading.Event(), threading.Event()
         events = []
-        def play(path, eligible):
+        def play(path, *, eligible):
             events.append((path, eligible()))
             start.set()
             finish.wait(2)
@@ -268,6 +270,7 @@ class AudioTests(unittest.TestCase):
                 return b'validated'
             def record(_):
                 played.append(now[0])
+                now[0] += 2.  # blocking WinSound may begin late and only returns after playback
             class InlineThread:
                 def __init__(self, *, target, **kwargs):
                     self.run = target
@@ -276,7 +279,7 @@ class AudioTests(unittest.TestCase):
             with (patch('rare_kibo.threading.Thread', InlineThread),
                   patch('rare_kibo.time.monotonic', side_effect=lambda: now[0]),
                   patch('rare_kibo._wave_bytes', side_effect=slow_load),
-                  patch('rare_kibo._custom_sound', side_effect=record)):
+                  patch('rare_kibo._resolve_backend', return_value=record)):
                 player = SoundPlayer()
                 player.request(path, lambda: True, automatic=True)
                 now[0] = 12.99
@@ -284,7 +287,81 @@ class AudioTests(unittest.TestCase):
                 self.assertEqual(played, [10.])
                 now[0] = 13.
                 player.request('', lambda: True, automatic=True)
-                self.assertEqual(played, [10., 13.])
+                self.assertEqual(played, [10.])
+                now[0] = 15.
+                player.request('', lambda: True, automatic=True)
+                self.assertEqual(played, [10., 15.])
+
+    @unittest.skipUnless(overlay.WINDOWS, 'native WinSound backend resolution')
+    def test_lost_eligibility_during_winsound_resolution_aborts_custom_and_bell(self):
+        import builtins
+        import winsound
+        from rare_kibo import play_sound
+        with tempfile.TemporaryDirectory() as tmp:
+            path = str(make_wave(Path(tmp)/'local.wav'))
+            for override in ('', path):
+                with self.subTest(override=bool(override)):
+                    ready = [True]
+                    original = builtins.__import__
+                    def load(name, *args, **kwargs):
+                        if name == 'winsound':
+                            ready[0] = False  # focus/freshness was lost during import
+                        return original(name, *args, **kwargs)
+                    with patch('builtins.__import__', side_effect=load), patch.object(winsound, 'PlaySound') as api:
+                        play_sound(override, eligible=lambda: ready[0])
+                        self.assertEqual(api.call_count, 0)
+                    self.assertFalse(ready[0])
+
+    def test_preview_and_automatic_success_cooldowns_are_independent(self):
+        import rare_kibo as alert
+        rejected, played, now = [], [], [0.]
+        def backend(data):
+            played.append(now[0])
+        class InlineThread:
+            def __init__(self, *, target, **kwargs):
+                self.run = target
+            def start(self):
+                self.run()
+        with (patch('rare_kibo.threading.Thread', InlineThread),
+              patch('rare_kibo.time.monotonic', side_effect=lambda: now[0]),
+              patch('rare_kibo._resolve_backend', return_value=backend)):
+            player = alert.SoundPlayer()
+            for at, automatic in ((0., True), (.1, False), (2., False), (2.9, True), (3., True), (3.05, False), (3.1, False)):
+                now[0] = at
+                player.request('', automatic=automatic)
+        self.assertEqual(played, [0., .1, 2., 3., 3.05])
+
+    def test_rearmed_encounter_after_total_backend_failure_can_play(self):
+        import rare_kibo as alert
+        stop = threading.Event()
+        played, now = [], [0.]
+        # First presence at .25; 2s sampled absence rearms, next presence at 3.0,
+        # less than three seconds after the previous rejected automatic request.
+        frames = iter(i*.25 for i in range(13))
+        def sample():
+            try:
+                now[0] = next(frames)
+            except StopIteration:
+                stop.set()
+                return None
+            return now[0], now[0] <= .25 or now[0] >= 2.75, False, lambda: True
+        def backend(data):
+            played.append((now[0], data == alert._BELL))
+            if now[0] == .25:
+                raise RuntimeError('both custom and fallback rejected')
+        class InlineThread:
+            def __init__(self, *, target, **kwargs):
+                self.run = target
+            def start(self):
+                self.run()
+        with (patch.object(stop, 'wait', return_value=False),
+              patch('rare_kibo.threading.Thread', InlineThread),
+              patch('rare_kibo.time.monotonic', side_effect=lambda: now[0]),
+              patch('rare_kibo._wave_bytes', return_value=b'validated'),
+              patch('rare_kibo._resolve_backend', return_value=backend)):
+            player = alert.SoundPlayer()
+            alert.monitor(stop, sample, lambda check: player.request('local.wav', check, automatic=True))
+        self.assertEqual(played, [(.25, False), (.25, True), (3., False)])
 
     def test_loss_of_eligibility_during_failed_override_suppresses_fallback(self):
         from rare_kibo import play_sound

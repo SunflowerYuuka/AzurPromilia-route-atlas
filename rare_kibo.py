@@ -1,5 +1,6 @@
 """Opt-in in-memory rare Kibo recognition and one-shot sound playback."""
 from dataclasses import dataclass
+from functools import partial
 import io
 import json
 import math
@@ -21,8 +22,9 @@ MAX_WAV_BYTES = 1_048_576
 class RareKiboAlert:
     """Only a pair of consecutive hits on one channel can start a presence."""
 
-    def __init__(self, *, enabled=True):
+    def __init__(self, *, enabled=True, notification_interval=3.):
         self.enabled = enabled
+        self.notification_interval = notification_interval
         self.reset()
 
     def reset(self):
@@ -58,7 +60,7 @@ class RareKiboAlert:
         if not self._present and max(self._hits) >= 2:
             # A presence detected during cooldown is latched, not played late.
             self._present = True
-            if captured_at - self._last_alert >= 3.:
+            if captured_at - self._last_alert >= self.notification_interval:
                 self._last_alert = captured_at
                 return True
         return False
@@ -211,7 +213,7 @@ def load_profile(value):
 
 def monitor(stop, sample, notify):
     """No queue or tracking dependency; one in-memory sample at a time."""
-    gate = RareKiboAlert()
+    gate = RareKiboAlert(notification_interval=0.)  # SoundPlayer alone knows whether playback succeeded.
     while not stop.is_set():
         shot = sample()
         if shot is None:
@@ -243,10 +245,10 @@ def _wave_bytes(value):
     return clean.getvalue()
 
 
-def _custom_sound(data):
+def _resolve_backend():
     import winsound
     # Synchronous is Win32's zero/default flag (not exported by older Python).
-    winsound.PlaySound(data, winsound.SND_MEMORY | winsound.SND_NODEFAULT)
+    return partial(winsound.PlaySound, flags=winsound.SND_MEMORY | winsound.SND_NODEFAULT)
 
 
 def _bell_bytes():
@@ -271,41 +273,45 @@ def _bell_bytes():
 _BELL = _bell_bytes()
 
 
-def _default_sound(custom=None):
-    (custom or _custom_sound)(_BELL)
-
-
 def _always():
     return True
 
 
-def play_sound(path, default=None, custom=None, *, eligible=_always, begin=None):
-    default = default or _default_sound
-    custom = custom or _custom_sound
+def play_sound(path, default=None, custom=None, *, eligible=_always):
+    """Return True only when a synchronous backend accepted one sound."""
     if not eligible():
-        return
+        return False
     data = None
     if path:
         try:
             data = _wave_bytes(path)
         except (OSError, ValueError, TypeError, RuntimeError, EOFError, wave.Error):
             pass
-    if not eligible() or (begin is not None and not begin()):
-        return
+    try:
+        if default is None or (data is not None and custom is None):
+            backend = _resolve_backend()
+            if default is None:
+                default = partial(backend, _BELL)
+            if custom is None:
+                custom = backend
+    except (OSError, RuntimeError, ImportError):
+        return False
     if data is not None:
         try:
-            custom(data)
-            return
-        except (OSError, RuntimeError, ImportError):
-            # A rejected custom WAV and its single fallback share one attempt.
             if not eligible():
-                return
-            if begin is not None:
-                begin(fallback=True)
+                return False
+            custom(data)
+            return True
+        except (OSError, RuntimeError, ImportError):
+            # Rejected custom WAV and its single fallback share one event.
+            pass
     try:
+        if not eligible():
+            return False
         default()
+        return True
     except (OSError, RuntimeError, ImportError):
-        pass
+        return False
 
 
 class SoundPlayer:
@@ -314,25 +320,27 @@ class SoundPlayer:
     def __init__(self, play=None):
         self._play = play
         self._busy = threading.Lock()
-        self._last_start = -math.inf
+        self._last_automatic_success = self._last_preview_start = -math.inf
 
     def request(self, path, eligible=_always, *, automatic=False):
         if not self._busy.acquire(blocking=False):
             return False
 
-        def begin(*, fallback=False):
-            now = time.monotonic()
-            if not fallback and now - self._last_start < (3. if automatic else 1.):
-                return False
-            self._last_start = now
-            return True
-
         def run():
             try:
-                if self._play is None:
-                    play_sound(path, eligible=eligible, begin=begin)
-                elif eligible() and begin():
-                    self._play(path, eligible)
+                now = time.monotonic()
+                if automatic:
+                    if now - self._last_automatic_success < 3.:
+                        return
+                else:
+                    if now - self._last_preview_start < 1.:
+                        return
+                    self._last_preview_start = now
+                play = self._play or play_sound
+                if play(path, eligible=eligible) and automatic:
+                    # Synchronous successful return is an upper bound on actual start.
+                    # Failures, cancellations and previews never advance this clock.
+                    self._last_automatic_success = time.monotonic()
             finally:
                 self._busy.release()
 
