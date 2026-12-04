@@ -612,7 +612,10 @@ def _tracking_worker(settings, shared, stop, results, map_size, *, terrain_mask_
         results.put_nowait(result)
     try:
         from vision import Tracker, ROI
-        from minimap_symbols import MinimapCalibration, character_heading, load_calibration, terrain_mask
+        from minimap_evidence import canonical_mask, enough_terrain
+        from minimap_symbols import (MinimapCalibration, character_heading, load_calibration,
+                                     load_minigame_templates, minigame_mask, terrain_mask)
+        minigames = load_minigame_templates() if terrain_mask_for is None else ()
         try:
             symbols = load_calibration(settings.get('minimap_symbols') or os.environ.get('AZUR_MINIMAP_SYMBOLS'))
         except (OSError, ValueError, RuntimeError, Image.DecompressionBombError) as exc:
@@ -656,9 +659,12 @@ def _tracking_worker(settings, shared, stop, results, map_size, *, terrain_mask_
                     mask = terrain_mask_for(rgb, captured_at)
                     if mask is not None:
                         mask_kwargs['terrain_mask'] = mask
-                elif symbols.icons:
-                    mask = terrain_mask(rgb, symbols.icons)
-                    if not mask.all():
+                elif minigames or symbols.icons:
+                    mask = minigame_mask(rgb, minigames) if minigames else None
+                    if symbols.icons:
+                        local_mask = terrain_mask(rgb, symbols.icons)
+                        mask = local_mask if mask is None else np.minimum(mask, local_mask)
+                    if not mask.all() and enough_terrain(canonical_mask(mask, rgb.shape)):
                         mask_kwargs.update(terrain_mask=mask, allow_raw_fallback=True)
                 if context is not None:
                     if previous_context is not None and context != previous_context:

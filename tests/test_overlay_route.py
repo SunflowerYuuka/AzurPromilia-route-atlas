@@ -8,6 +8,7 @@ from unittest.mock import Mock, patch
 
 from PIL import Image
 
+import minimap_symbols
 import overlay
 
 
@@ -271,6 +272,44 @@ class RouteHudTest(unittest.TestCase):
                 self.assertEqual([(r.position, r.trusted, r.captured_at, r.sequence) for r in published],
                                  [((8, 9), True, 0, 1), (None, False, .25, 2),
                                   (None, False, None, 3), ((9, 10), True, .75, 4)])
+
+    def test_worker_passes_builtin_mask_and_unmodified_pixels_to_tracking(self):
+        from tests.test_minimap_symbols import MinigameSymbolsTest
+        from PIL import Image
+        bg = Image.new('RGB', (180, 180), (63, 75, 69))
+        marked = bg.copy()
+        with Image.open(MinigameSymbolsTest.assets / 'mapnode_wumi.webp') as icon:
+            icon = icon.convert('RGBA')
+            marked.paste(icon, (42, 46), icon)
+        frames = [overlay.np.array(f) for f in (bg, marked, marked)]
+        local = Mock()
+        source = Mock()
+        source.read.side_effect = zip(frames, (0, .25, .5))
+        stop = Mock()
+        stop.is_set.side_effect = [False]*3 + [True]
+        tracker = Mock()
+        tracker.update.return_value = (90, 90), True, 8
+        modules = {'vision': SimpleNamespace(Tracker=lambda: tracker, ROI=(55, 33, 180, 180))}
+        import minimap_symbols as symbols
+        with patch.dict(sys.modules, modules), patch.object(overlay, 'ReplaySource', return_value=source), \
+             patch.object(symbols, 'load_calibration', side_effect=[symbols.MinimapCalibration(),
+                          symbols.MinimapCalibration(icons=(local,))]):
+            overlay._tracking_worker({'video': 'fixture'}, {'excluded': ()}, stop, queue.Queue(1), (180, 180))
+            self.assertEqual(len(tracker.update.call_args_list), 3)
+            self.assertEqual(tracker.update.call_args_list[0].kwargs, {})
+            for call in tracker.update.call_args_list[1:]:
+                self.assertTrue(overlay.np.array_equal(call.args[0], overlay.np.array(marked)))
+                self.assertEqual(call.kwargs['terrain_mask'][46, 42], 0)
+                self.assertTrue(call.kwargs['allow_raw_fallback'])
+            tracker.reset_mock()
+            stop.is_set.side_effect = [False, True]
+            source.read.side_effect = iter([(frames[1], 0)])
+            local_mask = overlay.np.full((180, 180), 255, dtype='uint8')
+            local_mask[114:120, 118:128] = 0
+            with patch.object(symbols, 'terrain_mask', return_value=local_mask):
+                overlay._tracking_worker({'video': 'fixture'}, {'excluded': ()}, stop, queue.Queue(1), (180, 180))
+            keep = tracker.update.call_args.kwargs['terrain_mask']
+            self.assertEqual((keep[46, 42], keep[116, 120]), (0, 0))
 
     def test_replay_excludes_duplicate_pixels_and_passes_per_frame_mask(self):
         self.start_tick()
