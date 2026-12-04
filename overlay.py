@@ -692,8 +692,9 @@ class TrackingDiagnostic(NamedTuple):
 
 
 _TRACKING_LABELS = {
-    'indexing': '建索引', 'searching': '搜索中', 'no_candidate': '无候选',
-    'rejected': '复核失败', 'no_frame': '无新帧',
+    'indexing': '建索引', 'searching': '搜索中', 'waiting': '等待搜索',
+    'no_candidate': '无候选', 'search_failed': '搜索失败', 'expired': '候选过期',
+    'rejected': '复核失败', 'duplicate': '重复画面', 'no_frame': '无新帧',
 }
 
 
@@ -829,14 +830,14 @@ def _tracking_worker(settings, shared, stop, results, map_size, *, terrain_mask_
                     publish((float(pos[0]), float(pos[1])), '已定位', votes, trusted=True,
                             independent=independent, context=context, heading=heading,
                             arrival_epoch=source.arrival_epoch if context is not None else None,
-                            stage='locked')
+                            stage='locked' if independent else 'duplicate')
                 else:
                     lost = start if lost is None else lost
                     stage = getattr(tracker, 'last_stage', 'searching') if fast else 'searching'
                     if not independent:
-                        stage = 'no_frame'
+                        stage = 'duplicate'
                     elif stage == 'locked':  # Rejected by the worker's existing output bounds check.
-                        stage = 'rejected'
+                        stage = 'unavailable'
                     publish(None, '定位中 · 请重新校准' if start-lost >= 3 else '定位中', votes, stage=stage)
             except NoNewWindowFrame:
                 # A short poll miss is telemetry, not a position sample or a tracker reset.

@@ -223,8 +223,12 @@ class SusuTracker:
 class TrackingStage(StrEnum):
     INDEXING = 'indexing'
     SEARCHING = 'searching'
+    WAITING = 'waiting'
     NO_CANDIDATE = 'no_candidate'
+    SEARCH_FAILED = 'search_failed'
+    EXPIRED = 'expired'
     REJECTED = 'rejected'
+    DUPLICATE = 'duplicate'
     LOCKED = 'locked'
 
 
@@ -282,6 +286,7 @@ class FastSusuTracker:
         independent = pixels != self.previous_pixels
         self.previous_pixels = pixels
         if not independent:
+            self.last_stage = TrackingStage.DUPLICATE
             return self.position, False, 0
         canonical = cv2.resize(frame, (180, 180))
         mask = canonical_mask(terrain_mask, frame.shape)
@@ -304,13 +309,15 @@ class FastSusuTracker:
         if self.pending is not None:
             anchor, scale, votes, seen = self.pending
             self.pending = None
-            outcome = TrackingStage.REJECTED
             if 0 < t - seen <= .8:
+                outcome = TrackingStage.REJECTED
                 xy = self.local.match(canonical, anchor, scale, 16, mask)
                 if xy is not None:
                     result = self._accept(xy, t, scale, votes, validate, 'relock')
                     if result[1]:
                         return result
+            else:
+                outcome = TrackingStage.EXPIRED
         if self.job is not None and self.job[0].done():
             future, epoch, seen = self.job
             self.job = None
@@ -319,6 +326,7 @@ class FastSusuTracker:
                     xy, scale, votes = future.result()
                 except Exception:
                     logging.getLogger(__name__).exception('Background map search failed')
+                    outcome = outcome or TrackingStage.SEARCH_FAILED
                 else:
                     if xy is None:
                         outcome = outcome or TrackingStage.NO_CANDIDATE
@@ -330,22 +338,24 @@ class FastSusuTracker:
                             return self.position, False, votes
                         outcome = TrackingStage.REJECTED
             elif epoch == self.epoch:
-                outcome = TrackingStage.REJECTED
+                outcome = outcome or TrackingStage.EXPIRED
         if self.warming is not None:
             if not self.warming.done():
                 self.last_stage = TrackingStage.INDEXING
                 return self.position, False, 0
             try:
-                self.warming.result()
+                if self.warming.result() is False:
+                    outcome = outcome or TrackingStage.SEARCH_FAILED
             except Exception:
                 logging.getLogger(__name__).exception('Map index preparation failed')
+                outcome = outcome or TrackingStage.SEARCH_FAILED
             self.warming = None
         if (self.job is None and t >= self.next_search
                 and (mask is None or mask.all() or (allow_raw_fallback and enough_terrain(mask)))):
             self.job = self.pool.submit(self.search, frame.copy()), self.epoch, t
             self.next_search = t + .5
-        self.last_stage = outcome or (TrackingStage.SEARCHING if self.job is not None
-                                      else TrackingStage.NO_CANDIDATE)
+        searching = self.job is not None and self.job[1] == self.epoch
+        self.last_stage = outcome or (TrackingStage.SEARCHING if searching else TrackingStage.WAITING)
         return self.position, False, 0
 
 

@@ -274,6 +274,9 @@ class RouteHudTest(unittest.TestCase):
                                  [((8, 9), True, 0, 1), (None, False, .25, 2),
                                   (None, False, None, 3), ((9, 10), True, .75, 4)])
 
+                self.assertEqual(published[1].diagnostic.stage, 'duplicate')
+                self.assertIsNotNone(published[1].diagnostic.update_ms)
+
     def test_worker_passes_optional_native_color_mask_and_unmodified_pixels(self):
         plain = overlay.np.full((180, 180, 3), (63, 75, 69), dtype='uint8')
         marked = plain.copy()
@@ -515,7 +518,9 @@ class RouteHudTest(unittest.TestCase):
         self.start_tick()
         nav = self.nav
         for sequence, (stage, label) in enumerate((('indexing', '建索引'), ('searching', '搜索中'),
-                                                   ('no_candidate', '无候选'), ('rejected', '复核失败')), 1):
+                                                   ('waiting', '等待搜索'), ('no_candidate', '无候选'),
+                                                   ('search_failed', '搜索失败'), ('expired', '候选过期'),
+                                                   ('rejected', '复核失败'), ('duplicate', '重复画面')), 1):
             with self.subTest(stage=stage):
                 nav.canvas.reset_mock()
                 result = overlay.TrackingResult(None, '定位中', 0, None, False, sequence*.25, sequence)
@@ -604,6 +609,8 @@ class RouteHudTest(unittest.TestCase):
             overlay._tracking_worker({}, {'excluded': ()}, stop, results, (400, 400))
         self.assertEqual(events, [10., 10.25, 'reset', 10.5, 'reset', 11.])
         self.assertEqual([r.independent for r in published if r.trusted], [True, False, True, True])
+        self.assertEqual([r.diagnostic.stage for r in published if r.trusted],
+                         ['locked', 'duplicate', 'locked', 'locked'])
 
     def test_hotkey_enqueued_between_drain_and_redraw_is_not_applied_to_the_next_target(self):
         self.start_tick()

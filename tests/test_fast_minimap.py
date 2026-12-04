@@ -30,6 +30,72 @@ class AsyncTrackingTests(unittest.TestCase):
         self.assertEqual(sample(202, .7), (None, False, 0))
         self.assertEqual(tr.last_stage, 'rejected')
 
+    def test_empty_completion_then_cooldown_are_distinct(self):
+        from concurrent.futures import Future
+        from unittest.mock import Mock
+        import susu_tracker as st
+
+        pool = Mock()
+        empty, retry = Future(), Future()
+        pool.submit.side_effect = [empty, retry]
+        tr = st.FastSusuTracker(Mock(), lambda _: None, pool)
+        tr.update(np.full((40, 40, 3), 1, np.uint8), 0.)
+        empty.set_result((None, 1., 0))
+        observed = []
+        for i, t in enumerate((.1, .2, .5), 2):
+            self.assertEqual(tr.update(np.full((40, 40, 3), i, np.uint8), t), (None, False, 0))
+            observed.append(tr.last_stage)
+        self.assertEqual(observed, ['no_candidate', 'waiting', 'searching'])
+
+    def test_failed_future_is_not_a_search_for_which_no_candidate_exists(self):
+        from concurrent.futures import Future
+        from unittest.mock import Mock
+        import susu_tracker as st
+
+        pool = Mock()
+        failed = Future()
+        pool.submit.return_value = failed
+        tr = st.FastSusuTracker(Mock(), lambda _: None, pool)
+        tr.update(np.zeros((40, 40, 3), np.uint8), 0.)
+        failed.set_exception(RuntimeError('test search failure'))
+        with self.assertLogs('susu_tracker', 'ERROR'):
+            self.assertEqual(tr.update(np.ones((40, 40, 3), np.uint8), .1), (None, False, 0))
+        self.assertEqual(tr.last_stage, 'search_failed')
+
+    def test_index_exception_does_not_masquerade_as_active_search(self):
+        from concurrent.futures import Future
+        from unittest.mock import Mock
+        import susu_tracker as st
+
+        pool = Mock()
+        prepare, search = Future(), Future()
+        pool.submit.side_effect = [prepare, search]
+        tr = st.FastSusuTracker(Mock(), lambda _: None, pool, prepare=lambda: False)
+        prepare.set_exception(RuntimeError('test index failure'))
+        with self.assertLogs('susu_tracker', 'ERROR'):
+            self.assertEqual(tr.update(np.zeros((40, 40, 3), np.uint8), 0.), (None, False, 0))
+        self.assertEqual(tr.last_stage, 'search_failed')
+        self.assertEqual(tr.update(np.ones((40, 40, 3), np.uint8), .1), (None, False, 0))
+        self.assertEqual(tr.last_stage, 'searching')
+
+    def test_expired_pending_candidate_is_not_checked_against_latest_pixels(self):
+        from concurrent.futures import Future
+        from unittest.mock import Mock
+        import susu_tracker as st
+
+        pool = Mock()
+        first, retry = Future(), Future()
+        pool.submit.side_effect = [first, retry]
+        local = Mock()
+        local.match.return_value = 200., 210.
+        tr = st.FastSusuTracker(local, lambda _: None, pool)
+        tr.update(np.zeros((40, 40, 3), np.uint8), 0.)
+        first.set_result(((200, 210), 1., 8))
+        self.assertEqual(tr.update(np.ones((40, 40, 3), np.uint8), .1), (None, False, 8))
+        self.assertEqual(tr.update(np.full((40, 40, 3), 2, np.uint8), 1.), (None, False, 0))
+        local.match.assert_called_once()  # first recheck only
+        self.assertEqual(tr.last_stage, 'expired')
+
     def test_reports_pending_candidate_rejected_on_second_distinct_frame(self):
         from concurrent.futures import Future
         from unittest.mock import Mock
@@ -68,6 +134,7 @@ class AsyncTrackingTests(unittest.TestCase):
         future.set_result(((200, 210), 1., 8))
         self.assertFalse(tr.update(frame(201), .2)[1])
         self.assertFalse(tr.update(frame(201), .4)[1])
+        self.assertEqual(tr.last_stage, 'duplicate')
         self.assertEqual(tr.update(frame(202), .6), ((202., 210.), True, 8))
         self.assertEqual(getattr(tr, 'last_stage', None), 'locked')
         xy, trusted, _ = tr.update(frame(204), .8)
@@ -111,6 +178,7 @@ class AsyncTrackingTests(unittest.TestCase):
             self.assertFalse(sample(n, t)[1])
         first.set_result(((200, 210), 1., 8))
         self.assertFalse(sample(9, 2.1)[1])
+        self.assertEqual(tr.last_stage, 'expired')
         self.assertEqual(pool.submit.call_count, 2)
         local.match.assert_not_called()
 
