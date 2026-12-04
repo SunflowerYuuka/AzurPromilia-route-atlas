@@ -15,6 +15,54 @@ RECORDING_TO_VALLEY = np.array([[.326512, .00013335, 554.3774],
 MINIMAP_SCALE = 1.75 * .326512
 
 
+class LocalTerrain:
+    """Check current terrain against a bounded neighborhood in atlas pixels."""
+    def __init__(self, gray):
+        self.gray = np.ascontiguousarray(gray)
+        self.support = np.zeros((180, 180), np.uint8)
+        cv2.circle(self.support, (90, 90), 76, 1, -1)
+        cv2.circle(self.support, (90, 90), 13, 0, -1)
+
+    def match(self, canonical, anchor, scale, radius, mask):
+        if not .3 <= scale <= 1.3 or not 0 < radius <= 64:
+            return None
+        half = math.ceil(76 * scale)
+        size = 2 * half + 1
+        gray = cv2.cvtColor(canonical, cv2.COLOR_RGB2GRAY)
+        keep = self.support if mask is None else self.support & (mask > 0)
+        # Reserve source support for all interpolation taps. At subpixel
+        # scales the area prefilter also needs a fully clean neighborhood.
+        footprint = 2 * math.ceil(1 / scale) + 1
+        keep = cv2.erode(np.uint8(keep), np.ones((footprint, footprint), np.uint8),
+                         borderType=cv2.BORDER_CONSTANT, borderValue=0)
+        if scale < 1:
+            gray = cv2.blur(gray, (footprint, footprint))
+        transform = np.float32([[scale, 0, half - 90 * scale], [0, scale, half - 90 * scale]])
+        mask = cv2.warpAffine(keep, transform, (size, size), flags=cv2.INTER_NEAREST)
+        if np.count_nonzero(mask) < .42 * math.pi * (76 * scale)**2:
+            return None
+        tpl = cv2.warpAffine(gray, transform, (size, size))
+        if float(tpl[mask != 0].std()) < 5:
+            return None
+        ax, ay = anchor
+        pad = math.ceil(radius) + half
+        x0, y0 = max(0, math.floor(ax) - pad), max(0, math.floor(ay) - pad)
+        x1, y1 = min(self.gray.shape[1], math.ceil(ax) + pad + 1), min(self.gray.shape[0], math.ceil(ay) + pad + 1)
+        if min(x1 - x0, y1 - y0) < size:
+            return None
+        scores = cv2.matchTemplate(self.gray[y0:y1, x0:x1], tpl, cv2.TM_CCOEFF_NORMED, mask=mask)
+        scores[~np.isfinite(scores) | (scores > 1.001)] = -np.inf
+        yy, xx = np.ogrid[:scores.shape[0], :scores.shape[1]]
+        scores[(xx+x0+half-ax)**2 + (yy+y0+half-ay)**2 > radius**2] = -np.inf
+        _, peak, _, (x, y) = cv2.minMaxLoc(scores)
+        if peak < .68:
+            return None
+        scores[(xx-x)**2 + (yy-y)**2 <= max(3, round(10 * scale))**2] = -np.inf
+        if peak - cv2.minMaxLoc(scores)[1] < .09:
+            return None
+        return (float(x0 + x + half), float(y0 + y + half))
+
+
 class SusuTracker:
     def __init__(self, area):
         self.area = area
