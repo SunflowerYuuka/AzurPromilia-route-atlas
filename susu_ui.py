@@ -8,7 +8,8 @@ from PIL import Image, ImageTk
 
 from marker_style import MarkerRenderer
 from routes import MODE_LABELS, ROUTE_FOLLOWING, TARGET_NAVIGATION
-from theme import draw_emblem, theme_manager
+from theme import (build_home_cover_layout, cover_fit, cover_palette_fallback, cover_path,
+                   draw_emblem, theme_manager)
 
 
 SITE = 'https://lsxy.susudesu.com/'
@@ -57,32 +58,23 @@ def _listbox(parent, height):
 
 
 def _draw_cover(c, t):
-    """Paint only the decorative jacket, independent of the map canvas."""
+    """Render the entire generated image with contain semantics and no overlay."""
     w, h = c.winfo_width(), c.winfo_height()
-    c.configure(background=t.cover)
-    c.delete('all')
     if w < 2 or h < 2:
         return
-    if t.decoration == 'atlas':
-        c.create_oval(w*.51-25, 6, w*.51+25, 56, fill=t.detail, outline='')
-        for fill, offset in ((t.hover, 0), (t.line, 12)):
-            c.create_polygon(0,h, w*.27,h*.9, w*.39,28+offset, w*.45,49+offset,
-                             w*.53,26+offset, w*.65,58+offset, w,h*.65, w,h, fill=fill, outline='')
-        c.create_polygon(12,8, 285,8, 274,h-8, 12,h-8, fill=t.heading, outline='')
-    elif t.decoration == 'terminal':
-        for x in range(14, w, 12):
-            c.create_line(x,h-3,x,h-(11 if x % 60 == 14 else 7),fill=t.line)
-        c.create_rectangle(12,8,279,h-15,fill=t.heading,outline=t.detail)
-    elif t.decoration == 'stickers':
-        c.create_oval(w*.39,8,w*.39+48,56,fill=t.detail,outline=t.line)
-        c.create_oval(w*.48,25,w*.48+30,55,fill=t.hover,outline=t.line)
-        c.create_line(34,h/2,254,h/2,fill=t.heading,width=h-18,capstyle='round')
-    else:
-        c.create_rectangle(0,h-12,w,h-5,fill=t.detail,outline='')
-        c.create_polygon(12,8, 290,8, 279,h/2, 290,h-16, 12,h-16, fill=t.heading, outline=t.line)
-    draw_emblem(c, 35, h*.45, t)
-    c.create_text(54,h*.28,anchor='w',text='素素地图',font=('Microsoft YaHei UI',10),fill=t.heading_text)
-    c.create_text(54,h*.62,anchor='w',text=t.name,font=('Microsoft YaHei UI',19,'bold'),fill=t.heading_text)
+    path = cover_path(t.id, Path(__file__).resolve().parent / 'assets')
+    try:
+        with Image.open(path) as source:
+            size = source.size
+            x, y, iw, ih = cover_fit(size, (w, h))
+            rendered = source.convert('RGB').resize((iw, ih), Image.Resampling.LANCZOS)
+        photo = ImageTk.PhotoImage(rendered, master=c)
+        c.configure(background=t.cover)
+        c.delete('theme_cover')
+        c._theme_cover_photo = photo
+        c.create_image(x, y, anchor='nw', image=photo, tags='theme_cover')
+    except (OSError, ValueError, tk.TclError):
+        cover_palette_fallback(c, t, (w, h))
 
 
 class _Picker(tk.Toplevel):
@@ -111,6 +103,7 @@ class _Picker(tk.Toplevel):
         self.chosen = []
         self.visible = []
         self.source = self.photo = None
+        self._theme_cover_photo = None
         self.search_text = tk.StringVar(self)
         self.route_name = tk.StringVar(self)
         self.count = tk.StringVar(self)
@@ -119,26 +112,30 @@ class _Picker(tk.Toplevel):
         panel = ttk.Frame(self, padding=(14, 10))
         panel.pack(fill='both', expand=True)
         panel.columnconfigure(0, weight=1)
-        panel.rowconfigure(1, weight=1)
-        cover = tk.Canvas(panel, height=76, highlightthickness=0)
-        cover.grid(row=0, column=0, columnspan=2, sticky='ew', pady=(0, 10))
+        panel.rowconfigure(2, weight=1)
+        self.cover_layout = build_home_cover_layout()
+        cover = tk.Canvas(panel, height=220, highlightthickness=0)
+        cover.grid(row=self.cover_layout['cover_row'], column=0, columnspan=2, sticky='nsew', pady=(0, 8))
         cover.bind('<Configure>', lambda _: _draw_cover(cover, manager.current))
         manager.bind(cover, lambda t: _draw_cover(cover, t))
-        toolbar = ttk.Frame(cover, style='Cover.TFrame')
-        toolbar.place(relx=1, x=-12, rely=.5, anchor='e')
+        toolbar = ttk.Frame(panel, style='Cover.TFrame')
+        toolbar.grid(row=self.cover_layout['toolbar_row'], column=0, columnspan=2, sticky='ew', pady=(0, 10))
+        for column in range(2):
+            toolbar.columnconfigure(column, weight=1)
         self.on_export = on_export
-        for label, callback in [('导入 ZIP', on_import), ('导出 ZIP', self._export), ('设置', on_settings)]:
+        for index, (label, callback) in enumerate([('导入 ZIP', on_import), ('导出 ZIP', self._export),
+                                                   ('设置', on_settings)]):
             button = ttk.Button(toolbar, text=label, command=callback)
-            button.pack(side='left', padx=2)
+            button.grid(row=index // 2, column=index % 2, sticky='ew', padx=2, pady=1)
             if label == '导出 ZIP':
                 self.export_button = button
             elif callback is None:
                 button.state(['disabled'])
         self.legacy_button = ttk.Button(toolbar, text='原规划器', command=on_legacy or self.destroy)
-        self.legacy_button.pack(side='left', padx=2)
+        self.legacy_button.grid(row=1, column=0, sticky='ew', padx=2, pady=1)
 
         map_panel = ttk.Frame(panel, padding=10, style='Card.TFrame')
-        map_panel.grid(row=1, column=0, sticky='nsew', padx=(0, 10))
+        map_panel.grid(row=self.cover_layout['content_row'], column=0, sticky='nsew', padx=(0, 10))
         top = ttk.Frame(map_panel, style='Card.TFrame')
         top.pack(fill='x', pady=(0, 8))
         ttk.Label(top, text='区域地图', style='Card.TLabel', font=('Microsoft YaHei UI', 13, 'bold')).pack(side='left')
@@ -161,7 +158,7 @@ class _Picker(tk.Toplevel):
         self.pan_redraw = None
 
         side = ttk.Frame(panel, padding=(10, 8), style='Card.TFrame')
-        side.grid(row=1, column=1, sticky='nsew')
+        side.grid(row=self.cover_layout['content_row'], column=1, sticky='nsew')
         side.columnconfigure(0, weight=1)
         side.rowconfigure(0, weight=1)
         side.rowconfigure(2, weight=1)
@@ -229,7 +226,7 @@ class _Picker(tk.Toplevel):
         self.navigate_button.pack(side='left', expand=True, fill='x')
 
         footer = ttk.Frame(panel)
-        footer.grid(row=2, column=0, columnspan=2, sticky='ew', pady=(6, 0))
+        footer.grid(row=3, column=0, columnspan=2, sticky='ew', pady=(6, 0))
         ttk.Label(footer, text='素素地图 · 站点原创内容 CC BY-NC 4.0 · 游戏素材归原权利人', style='Muted.TLabel').pack(side='left')
         ttk.Button(footer, text='访问原站 ↗', command=lambda: webbrowser.open(SITE)).pack(side='right')
         self.canvas.bind('<Configure>', self._draw)

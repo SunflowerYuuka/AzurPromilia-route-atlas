@@ -28,6 +28,7 @@ WGC_LICENSE = WGC_DIST + 'licenses/LICENCE'
 WGC_NOTICE = 'windows-capture-2.0.1-LICENCE.txt'
 LOCK = 'requirements-loftr-win.txt'
 CPU_LOCK = 'requirements-loftr-cpu-win.txt'
+THEME_ASSETS = tuple(f'assets/themes/{key}.webp' for key in 'abcd')
 MODULES = ('app', 'routes', 'route_symbols', 'exploration', 'point_editor', 'settings_ui',
            'susu_ui', 'susu_data', 'overlay', 'navigation_session', 'theme', 'marker_style', 'susu_tracker',
            'vision', 'minimap_evidence', 'minimap_symbols', 'rare_kibo', 'sift_candidates', 'dense_verify',
@@ -205,7 +206,8 @@ def application_assets(root):
     paths = subprocess.check_output(['git', '-C', str(root), 'ls-files', '-z', '--',
                                      'assets/susu/*.webp']).decode('utf-8').split('\0')
     assets = ['assets/map.png', 'assets/map-source.json', 'assets/app-icon.ico',
-              'assets/app-icon.png', 'assets/susu/catalog.json.gz', 'assets/susu/NOTICE.md']
+              'assets/app-icon.png', 'assets/susu/catalog.json.gz', 'assets/susu/NOTICE.md',
+              *THEME_ASSETS]
     if not any(paths):
         raise ValueError('No indexed Susu maps/icons. Build from the Git worktree.')
     for name in assets + [p for p in paths if p]:

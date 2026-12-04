@@ -1,0 +1,3 @@
+# Theme cover assets
+
+The four compressed WebP files (`a.webp` through `d.webp`) are full-frame, 3:2 exports made from the generated originals supplied for Task 4. The source files were `assets/theme-source/theme-a-star-sea.png`, `theme-b-observatory.png`, `theme-c-journal.png`, and `theme-d-forest.png` (all 1536 × 1024 PNG); each export was converted to RGB WebP at quality 90, method 6. No crop or stretching is applied by the UI: the source aspect is contain-fitted with letterboxing where needed. Keep the original source artwork as provenance; only the four WebP exports are runtime package assets.

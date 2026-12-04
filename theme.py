@@ -76,6 +76,39 @@ def theme_for(value: object) -> Theme:
     return _THEMES.get(value, _THEMES['a']) if isinstance(value, str) else _THEMES['a']
 
 
+def cover_fit(source_size, box_size):
+    """Return a centered contain rectangle, rounded to the nearest pixel."""
+    sw, sh = source_size
+    bw, bh = box_size
+    if min(sw, sh, bw, bh) <= 0:
+        return (0, 0, 0, 0)
+    source_aspect, box_aspect = sw / sh, bw / bh
+    if source_aspect <= box_aspect:
+        height = bh
+        width = max(1, min(bw, round(sw * (bh / sh))))
+    else:
+        width = bw
+        height = max(1, min(bh, round(sh * (bw / sw))))
+    return ((bw - width) // 2, (bh - height) // 2, width, height)
+
+
+def button_layout(default_layout, border_element):
+    """Replace only the old border, retaining the platform's content hierarchy."""
+    def wrap(nodes):
+        return [(border_element if name == 'Button.border' else name,
+                 {**options, **({'children': wrap(options['children'])} if options.get('children') else {})})
+                for name, options in nodes]
+    return wrap(default_layout)
+
+
+def _layout_elements(layout):
+    result = []
+    for name, options in layout:
+        result.append(name)
+        result.extend(_layout_elements(options.get('children', ())))
+    return result
+
+
 class ThemeManager:
     def __init__(self, root):
         self._style = ttk.Style(root)
@@ -145,11 +178,11 @@ class ThemeManager:
         for primary, style_name in ((False, 'TButton'), (True, 'Accent.TButton')):
             foreground = t.accent_text if primary else t.ink
             style.configure(style_name, background=t.accent if primary else t.surface, foreground=foreground,
-                            padding=(10, 5) if primary else (8, 4),
+                            borderwidth=0, padding=(10, 5) if primary else (8, 4),
                             font=('Microsoft YaHei UI', 10, 'bold' if primary else 'normal'))
             style.map(style_name, foreground=[('disabled', t.muted), ('!disabled', foreground)])
             border = self._button_border(primary)
-            style.layout(style_name, [(border, self._button_layout[0][1])])
+            style.layout(style_name, button_layout(self._button_layout, border))
 
     def _style_combobox_popdowns(self):
         t, tk = self.current, self._root.tk
@@ -203,7 +236,10 @@ class ThemeManager:
             ring = t.accent_text if primary else t.focus
             variants = [(*state, _button_image(self._root, primary, fill, t.line, ring if focused else None))
                         for state, fill, focused in states]
-            self._style.element_create(element, 'image', default, *variants, border=9, sticky='nswe')
+            self._style.element_create(element, 'image', default, *variants, border=9,
+                                        padding=(0, 0, 0, 0), sticky='nswe')
+            # Keeping border and padding independent prevents a stretched 9-slice
+            # from consuming the label's entire content area.
             self._control_images[element] = default, variants
         return element
 
@@ -262,6 +298,26 @@ def draw_emblem(canvas, x, y, t: Theme):
         canvas.create_polygon(x-9, y-9, x+9, y-9, x+8, y+3, x, y+11, x-8, y+3,
                               fill=t.detail, tags=tag)
         canvas.create_line(x-4, y, x-1, y+3, x+4, y-4, fill=t.heading, width=2, tags=tag)
+
+
+def cover_path(theme_id, asset_root):
+    """Resolve only a valid generated cover filename; unknown IDs use theme A."""
+    from pathlib import Path
+    filename = {'a': 'a.webp', 'b': 'b.webp', 'c': 'c.webp', 'd': 'd.webp'}.get(theme_id, 'a.webp')
+    return Path(asset_root) / 'themes' / filename
+
+
+def cover_palette_fallback(canvas, t, size):
+    """Paint a simple flat fallback without touching map imagery."""
+    width, height = size
+    canvas.configure(background=t.cover)
+    canvas.delete('theme_cover')
+    canvas.create_rectangle(0, 0, width, height, fill=t.cover, outline='', tags='theme_cover')
+
+
+def build_home_cover_layout():
+    """Rows dedicated to cover artwork and the separately wrapping toolbar."""
+    return {'cover_row': 0, 'toolbar_row': 1, 'content_row': 2}
 
 
 def theme_manager(widget) -> ThemeManager:
