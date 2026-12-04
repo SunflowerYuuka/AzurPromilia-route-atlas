@@ -16,6 +16,7 @@ from PIL import Image, ImageOps, ImageTk
 
 from navigation_session import NavigationSession, visible_route
 from routes import ROUTE_FOLLOWING
+from theme import theme_manager
 from window_capture import MAX_FRAME_AGE, NoNewWindowFrame, WindowFrameSource, WindowGeneration
 
 
@@ -887,6 +888,36 @@ HUD_ICE = '#91e4ff'
 HUD_GOLD = '#ffcf77'
 HUD_FONT = ('Microsoft YaHei UI', -13)
 HUD_TITLE = ('Microsoft YaHei UI', -15, 'bold')
+HUD_LAMPS = {'locked': '#69d99e', 'searching': '#ffd07c', 'paused': '#ff9c91'}
+
+
+def hud_tracking_display(status: str, heading_enabled: bool, heading: float | None,
+                         heading_expires: float | None, now: float) -> tuple[str, str, bool]:
+    """Choose HUD presentation without promoting or mutating tracking state."""
+    if status != '已定位':
+        searching = status.startswith('定位中') or status == '取景已更新 · 正在重新定位'
+        return ('searching' if searching else 'paused'), status, False
+    arrow = (heading_enabled and heading is not None and math.isfinite(heading)
+             and heading_expires is not None and now < heading_expires)
+    return 'locked', '已定位 · 朝向未识别' if heading_enabled and not arrow else '已定位', arrow
+
+
+def _hud_action(canvas, box, theme, action, *, primary=False):
+    x1, y1, x2, y2 = box
+    r = min(6, (x2-x1)/2, (y2-y1)/2)
+    if primary:
+        points = (x1+r, y1, x2-r, y1, x2, y1+r, x2, y2-r,
+                  x2-r, y2, x1+r, y2, x1, y2-r, x1, y1+r)
+    else:
+        # Doubled points keep the sides straight in Tk's smoothed polygon.
+        points = (x1+r, y1, x1+r, y1, x2-r, y1, x2-r, y1, x2, y1,
+                  x2, y1+r, x2, y1+r, x2, y2-r, x2, y2-r, x2, y2,
+                  x2-r, y2, x2-r, y2, x1+r, y2, x1+r, y2, x1, y2,
+                  x1, y2-r, x1, y2-r, x1, y1+r, x1, y1+r, x1, y1)
+    canvas.create_polygon(*points, smooth=not primary, outline=theme.line,
+                          fill=theme.accent if primary else theme.surface,
+                          activefill=theme.primary_hover if primary else theme.hover,
+                          tags=(f'act:{action}',))
 
 
 def _hud_text(canvas, x, y, text, width, *, backing=None, **style):
@@ -972,10 +1003,12 @@ class Navigator:
         self.canvas.bind('<B1-Motion>', self._drag)
         self.canvas.bind('<ButtonRelease-1>', lambda _: setattr(self, 'drag', None))
         self.hud.bind('<Escape>', lambda _: self.close())
+        manager = theme_manager(root)
+        palette = manager.current
         self.stop_window = self._window('155x42-12+12')
         self.stop_button = tk.Button(self.stop_window, text='■   停止导航   F12', command=self.close,
-                                     bg='#65343d', fg='#fff2ec', activebackground='#84424b',
-                                     activeforeground='white', relief='flat', bd=0, font=HUD_TITLE,
+                                     bg=palette.accent, fg=palette.accent_text, activebackground=palette.primary_hover,
+                                     activeforeground=palette.accent_text, relief='flat', bd=0, font=HUD_TITLE,
                                      highlightthickness=0, cursor='hand2', takefocus=False)
         self.stop_button.pack(fill='both', expand=True)
         self.stop_window.deiconify()
@@ -998,8 +1031,13 @@ class Navigator:
                 self.hud.bind(f'<{seq}>', lambda _, a=action: self._act(a))
         for thread in self.threads:
             thread.start()
-        self._draw()
+        manager.bind(self.hud, self._apply_hud_theme)
         self._tick()
+
+    def _apply_hud_theme(self, palette):
+        self.stop_button.configure(bg=palette.accent, fg=palette.accent_text,
+                                   activebackground=palette.primary_hover, activeforeground=palette.accent_text)
+        self._draw()
 
     def _window(self, geometry):
         win = tk.Toplevel(self.root, takefocus=False)
@@ -1287,6 +1325,10 @@ class Navigator:
             path = [coord for point in vertices for coord in (point['x']-left, point['y']-top)]
             c.create_line(*path, fill='#533e30', width=4)
             c.create_line(*path, fill=HUD_GOLD, width=2)
+        now = time.monotonic()
+        lamp, status, arrow = hud_tracking_display(
+            self.status, self.settings.get('show_character_heading') is True,
+            self.heading if self.position else None, self.heading_expires, now)
         trusted = self.status == '已定位'
         symbols = self.settings.get('route_symbols', {})
         if target and trusted and self.position:
@@ -1310,62 +1352,68 @@ class Navigator:
                 c.create_oval(x-4, y-4, x+4, y+4, fill=HUD_GOLD, outline='')
             _hud_text(c, x+15, y, p['name'], w-x-21, fill='#fff2c7', backing='#342e23')
         if self.position:
-            heading = self.heading
-            if (self.settings.get('show_character_heading') is True and trusted and heading is not None
-                    and math.isfinite(heading) and self.heading_expires is not None
-                    and time.monotonic() < self.heading_expires):
-                fx, fy = math.sin(heading), -math.cos(heading)
+            if arrow:
+                fx, fy = math.sin(self.heading), -math.cos(self.heading)
                 c.create_polygon(cx+10*fx, cy+10*fy, cx-6*fx+6*fy, cy-6*fy-6*fx,
                                  cx-6*fx-6*fy, cy-6*fy+6*fx, fill=HUD_ICE, outline='#16324c', width=2)
             else:
                 c.create_oval(cx-6, cy-6, cx+6, cy+6, fill=HUD_ICE if trusted else '#a8b1c4', outline='#16324c', width=2)
-        status_color = HUD_ICE if trusted else HUD_GOLD if self.status.startswith('定位中') else '#ffb4a7'
-        c.create_rectangle(0, 0, w, 44, fill=HUD_BAR, outline='')
-        c.create_rectangle(0, 0, 3, 44, fill=status_color, outline='')
-        mode = '回放' if self.settings.get('video') else '实机'
-        engine, _ = tracking_profile(self.settings.get('susu_area'), os.environ,
-                                     replay=bool(self.settings.get('video')))
-        if engine:
-            mode = f'{engine} · {mode}'
+        palette = theme_manager(self.root).current
+        c.create_rectangle(0, 0, w, 54, fill=palette.heading, outline='')
+        c.create_rectangle(0, 53, w, 54, fill=palette.line, outline='')
+        c.create_rectangle(8, 6, 17, 15, fill=HUD_LAMPS[lamp], outline=palette.heading_text,
+                           tags=('hud:status-light',))
+        close_width = 62 if self.interactive else 0
+        _hud_text(c, 23, 11, status, w-31-close_width, fill=palette.heading_text, tags=('hud:status',))
+
+        replay = bool(self.settings.get('video'))
+        engine, _ = tracking_profile(self.settings.get('susu_area'), os.environ, replay=replay)
+        source = '回放' if replay else '实机'
+        if not replay and self.last_context is not None:
+            source = '窗口取景' if self.last_context.backend == 'window' else '屏幕取景'
         diagnostic = self.capture_idle or self.diagnostic
-        status = self.status
+        details = []
         if diagnostic is not None:
             label = _TRACKING_LABELS.get(diagnostic.stage)
             if label:
-                status = f'{status} · {label}' if trusted else f'{label} · {status}'
-            timings = ' · '.join(f'{name} {ms:.0f}ms' for name, ms in
-                                 (('取景', diagnostic.capture_ms), ('定位', diagnostic.update_ms)) if ms is not None)
-            if timings:
-                status = f'{status} · {timings}'
-        stats = f'  {self.metrics["hz"]:.1f} Hz · 端到端P95 {self.metrics["p95_ms"]:.0f} ms' if trusted and self.metrics['hz'] else ''
-        close_width = min(52, w) if self.interactive else 0
-        votes = f'  {self.votes} 票' if self.votes else ''
-        _hud_text(c, 12, 11, f'{status} · {mode}{votes}{stats}', w-20-close_width, fill=status_color)
+                details.append(label)
+        details.append(source)
+        if diagnostic is not None:
+            details.extend(f'{name} {ms:.0f}ms' for name, ms in
+                           (('取景', diagnostic.capture_ms), ('定位', diagnostic.update_ms)) if ms is not None)
+        if engine:
+            details.append(engine)
+        if self.votes:
+            details.append(f'{self.votes} 票')
+        if trusted and self.metrics['hz']:
+            details.append(f'{self.metrics["hz"]:.1f} Hz · 端到端P95 {self.metrics["p95_ms"]:.0f} ms')
+        _hud_text(c, 8, 27, ' · '.join(details), w-16, fill=palette.heading_text, tags=('hud:diagnostic',))
         if target:
             hint = symbols.get(target.get('id'), {}).get('level_hint', '')
             title = ' '.join(part for part in (hint, target['name']) if part)
             label = f'{i+1}/{len(points)}   {title}'
         else:
             label = '路线已完成'
-        _hud_text(c, 12, 32, label, w-20, fill='#fff0cd', font=HUD_TITLE)
+        _hud_text(c, 8, 43, label, w-16, fill=palette.heading_text, font=HUD_TITLE)
         if self.interactive:
-            c.create_rectangle(w-close_width, 2, w-2, 24, fill='#243e60', outline='', tags=('act:close',))
-            _hud_text(c, w-8, 13, '退出 ×', close_width-10, anchor='e', fill='#f1f8ff', tags=('act:close',))
+            _hud_action(c, (w-close_width, 2, w-2, 21), palette, 'close')
+            _hud_text(c, w-8, 11, '退出 ×', close_width-10, anchor='e', fill=palette.ink, tags=('act:close',))
         arrived = target and target.get('images') and trusted and self.position and math.dist(self.position,(target['x'],target['y'])) <= self.settings.get('arrival_radius', 18)
         if arrived:
             view_tag = ('act:view',)
-            c.create_rectangle(0, h-54, w, h-24, fill='#463b2b', outline='', tags=view_tag)
-            c.create_rectangle(0, h-54, 3, h-24, fill=HUD_GOLD, outline='', tags=view_tag)
+            _hud_action(c, (3, h-54, w-3, h-24), palette, 'view', primary=True)
             _hud_text(c, 12, h-39, f'已到达 · 查看参考图（{len(target["images"])}）',
-                      w-96, fill='#ffe1a4', font=HUD_TITLE, tags=view_tag)
-            _hud_text(c, w-10, h-39, self.keys['view'], 72, anchor='e', fill='#fff2d6', tags=view_tag)
-        c.create_rectangle(0, h-24, w, h, fill=HUD_BAR, outline='')
-        feedback = self.feedback if time.monotonic() < self.feedback_until else ''
+                      w-69, fill=palette.accent_text, tags=view_tag)
+            _hud_text(c, w-10, h-39, self.keys['view'], 43, anchor='e', fill=palette.accent_text, tags=view_tag)
+        c.create_rectangle(0, h-24, w, h, fill=palette.heading, outline=palette.line)
+        _hud_action(c, (3, h-22, w-3, h-2), palette, 'interact')
+        feedback = self.feedback if now < self.feedback_until else ''
         progress_error = self.progress_error() if self.progress_error else None
-        footer = progress_error or feedback or self.warning or (f'{self.keys["done"]} 确认探索  {self.keys["skip"]} 跳过  '
-                  f'{self.keys["undo"]} 撤回  {self.keys["view"]} 看图  '
-                  f'{self.keys["interact"]} {"恢复穿透" if self.interactive else "交互"}  {self.keys["hide"]} 隐藏')
-        _hud_text(c, 12, h-14, footer, w-20, fill=HUD_GOLD if self.warning else '#d6e9f8', tags=('act:interact',))
+        interaction = '恢复穿透' if self.interactive else '交互'
+        footer = progress_error or feedback or self.warning or (f'{self.keys["interact"]} {interaction}  '
+                  f'{self.keys["done"]} 确认探索  {self.keys["skip"]} 跳过  '
+                  f'{self.keys["undo"]} 撤回  {self.keys["view"]} 看图  {self.keys["hide"]} 隐藏')
+        _hud_text(c, 10, h-12, footer, w-20, fill=palette.ink, tags=('act:interact',))
         stamp = (self.session.generation, i)
         if stamp != self.displayed_target:
             self.hud.update_idletasks()

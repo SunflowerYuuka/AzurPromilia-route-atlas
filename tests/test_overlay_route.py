@@ -9,6 +9,7 @@ from unittest.mock import Mock, patch
 from PIL import Image
 
 import overlay
+from theme import theme_for
 
 
 class RouteHudTest(unittest.TestCase):
@@ -16,7 +17,10 @@ class RouteHudTest(unittest.TestCase):
         nav = self.nav = object.__new__(overlay.Navigator)
         nav.hidden = nav.closed = nav.interactive = False
         nav.canvas, nav.base, nav.hud = Mock(), Mock(), Mock()
-        nav.displayed_target = nav.progress_error = None
+        nav.displayed_target = nav.progress_error = nav.last_context = None
+        nav.root = Mock()
+        nav.root._root.return_value = nav.root
+        nav.root._azur_theme_manager = SimpleNamespace(current=theme_for('a'))
         nav.canvas.winfo_width.return_value = 100
         nav.canvas.winfo_height.return_value = 80
         nav.position, nav.status = (200, 200), '已定位'
@@ -60,13 +64,13 @@ class RouteHudTest(unittest.TestCase):
         nav._draw()
         self.assertEqual([call.args for call in nav.canvas.create_line.call_args_list],
                          [(40, 40, 70, 40), (40, 40, 70, 40), (50, 40, 70, 40)])
-        self.assertEqual(nav.canvas.create_polygon.call_args.args, (70, 30, 80, 40, 70, 50, 60, 40))
-        self.assertEqual(nav.canvas.create_polygon.call_count, 1)
+        pins = [call.args for call in nav.canvas.create_polygon.call_args_list if not call.kwargs.get('tags')]
+        self.assertEqual(pins, [(70, 30, 80, 40, 70, 50, 60, 40)])
         nav.session.skip()
         nav.canvas.reset_mock()
         nav._draw()
         nav.canvas.create_line.assert_not_called()
-        nav.canvas.create_polygon.assert_not_called()
+        self.assertFalse(any(not call.kwargs.get('tags') for call in nav.canvas.create_polygon.call_args_list))
         self.assertIn('路线已完成', [call.kwargs.get('text') for call in nav.canvas.create_text.call_args_list])
 
     def test_capture_already_in_flight_before_manual_action_cannot_count_for_next_target(self):
@@ -206,7 +210,7 @@ class RouteHudTest(unittest.TestCase):
 
     def start_tick(self):
         nav = self.nav
-        nav.root, nav.actions, nav.results = Mock(), queue.Queue(), queue.Queue()
+        nav.actions, nav.results = queue.Queue(), queue.Queue()
         nav._bounds = lambda: None
         nav.shared = {'excluded': ()}
         nav.last_sequence = nav.last_context = nav.target_changed_at = None
@@ -528,10 +532,12 @@ class RouteHudTest(unittest.TestCase):
                 self.assertIsNotNone(diagnostic_type)
                 nav.results.put(result._replace(diagnostic=diagnostic_type(stage, 3., 8.)))
                 nav._tick()
-                text = next(call.kwargs['text'] for call in nav.canvas.create_text.call_args_list
-                            if call.args == (12, 11))
-                self.assertTrue(text.startswith(label))
-                self.assertIn('取景 3ms · 定位 8ms', text)
+                hud_lines = {call.kwargs.get('tags'): call.kwargs['text']
+                             for call in nav.canvas.create_text.call_args_list}
+                self.assertEqual(hud_lines[('hud:status',)], '定位中')
+                details = hud_lines[('hud:diagnostic',)]
+                self.assertTrue(details.startswith(label))
+                self.assertIn('取景 3ms · 定位 8ms', details)
                 self.assertEqual(nav.session.index, 1)
 
     def test_worker_separates_capture_update_and_missing_window_frame(self):
