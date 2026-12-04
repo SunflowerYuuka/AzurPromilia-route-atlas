@@ -574,8 +574,16 @@ class ReplaySource:
         self.video.release()
 
 
-def tracking_profile(area, env):
+def _fast_tracking(area, env, replay):
+    return bool(area and not replay and env.get('AZUR_FAST_TRACKING') == '1')
+
+
+def tracking_profile(area, env, *, replay=False):
     """Describe the selected tracker without loading its optional runtime."""
+    if _fast_tracking(area, env, replay):
+        device = 'CUDA' if env.get('AZUR_LOFTR_DEVICE') == 'cuda' else 'CPU'
+        engine = f'LoFTR {device}' if env.get('AZUR_LOFTR_WEIGHTS') else 'SIFT'
+        return f'局部跟随 · {engine} 后台重定位', .16
     if not area or not env.get('AZUR_LOFTR_WEIGHTS'):
         return '', .16
     return ('LoFTR CUDA', .16) if env.get('AZUR_LOFTR_DEVICE') == 'cuda' else ('LoFTR CPU 慢速', .8)
@@ -637,17 +645,15 @@ def _tracking_worker(settings, shared, stop, results, map_size, *, terrain_mask_
         minigames = load_minigame_templates() if builtin_mask and mask_mode == 'template' else ()
         source = ReplaySource(video, roi) if video else LiveSource(roi, settings.get('game_title'), settings.get('roi_auto', roi == tuple(ROI)))
         area = settings.get('susu_area')
-        _, sample_interval = tracking_profile(area, os.environ)
+        _, sample_interval = tracking_profile(area, os.environ, replay=bool(video))
         if area:
             from susu_tracker import tracker_for
             weights = os.environ.get('AZUR_LOFTR_WEIGHTS')
-            fast = not video and os.environ.get('AZUR_FAST_TRACKING') == '1'
+            fast = _fast_tracking(area, os.environ, bool(video))
             options = {'fast': True} if fast else {}
             if weights:
                 options.update(loftr_weights=weights, device=os.environ.get('AZUR_LOFTR_DEVICE', 'cpu'))
             tracker = tracker_for(area, **options)
-            if fast:
-                sample_interval = .16
         else:
             tracker = Tracker()
         lost = None
@@ -1134,7 +1140,8 @@ class Navigator:
         c.create_rectangle(0, 0, w, 44, fill=HUD_BAR, outline='')
         c.create_rectangle(0, 0, 3, 44, fill=status_color, outline='')
         mode = '回放' if self.settings.get('video') else '实机'
-        engine, _ = tracking_profile(self.settings.get('susu_area'), os.environ)
+        engine, _ = tracking_profile(self.settings.get('susu_area'), os.environ,
+                                     replay=bool(self.settings.get('video')))
         if engine:
             mode = f'{engine} · {mode}'
         stats = f'  {self.metrics["hz"]:.1f} Hz · P95 {self.metrics["p95_ms"]:.0f} ms' if trusted and self.metrics['hz'] else ''
