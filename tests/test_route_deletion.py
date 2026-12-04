@@ -62,6 +62,7 @@ class RouteDeletion(unittest.TestCase):
 
     def test_button_cancel_does_not_write_and_defaults_to_no(self):
         self.lib.save(make_route('keep'))
+        (self.data / 'settings.json').write_text('{"active":"keep"}', encoding='utf-8')
         planner, buttons = self.planner()
         self.assertIn('删除路线', buttons, 'planner needs a standalone archive action')
         settings_before = planner.config_path.read_bytes()
@@ -167,6 +168,7 @@ class RouteDeletion(unittest.TestCase):
 
     def test_move_failure_preserves_active_route_and_temporary_progress(self):
         self.lib.save(make_route('keep'))
+        (self.data / 'settings.json').write_text('{"active":"keep"}', encoding='utf-8')
         planner, buttons = self.planner()
         self.assertIn('删除路线', buttons)
         current = planner.route
@@ -325,6 +327,33 @@ class RouteDeletion(unittest.TestCase):
                     buttons['删除路线'].state.assert_called_with(['disabled'])
                     restarted, _ = self.planner()
                     self.assertIsNone(restarted.route)
+
+    def test_restart_with_persistent_settings_denial_never_rewrites_stale_active_id(self):
+        stale = '{"active":"b"}'
+        settings_path = self.data / 'settings.json'
+        settings_path.write_text(stale, encoding='utf-8')
+        self.lib.save(make_route('b'))
+        manifest_bytes = self.manifest('b').read_bytes()
+        backup = self.lib.archive_route('b')
+        for expected in (None, 'a'):
+            with self.subTest(expected=expected):
+                if expected:
+                    self.lib.save(make_route(expected))
+                with patch.object(app.App, 'save_settings', side_effect=PermissionError('persistent denial')) as save:
+                    restarted, buttons = self.planner()
+                save.assert_not_called()
+                self.assertEqual(restarted.settings.get('active'), expected)
+                self.assertEqual(settings_path.read_text(encoding='utf-8'), stale)
+                self.assertEqual(backup.read_bytes(), manifest_bytes)
+                self.assertFalse(self.manifest('b').exists())
+                if expected:
+                    self.assertEqual([r['id'] for r in restarted.items], [expected])
+                    self.assertEqual(restarted.route['id'], expected)
+                    buttons['删除路线'].state.assert_called_with(['!disabled'])
+                else:
+                    self.assertEqual(restarted.items, [])
+                    self.assertIsNone(restarted.route)
+                    buttons['删除路线'].state.assert_called_with(['disabled'])
 
     def test_archive_presence_prevents_example_without_settings(self):
         (self.data / ARCHIVE).mkdir()

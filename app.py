@@ -83,7 +83,7 @@ class App:
         self.subtitle=tk.StringVar()
         self.build()
         idx=next((i for i,r in enumerate(self.items) if r['id']==self.settings.get('active')),0)
-        self.select(idx if self.items else None)
+        self.select(idx if self.items else None, persist=False)
         root.protocol('WM_DELETE_WINDOW',self.close)
 
     def build(self):
@@ -165,12 +165,13 @@ class App:
     def save_settings(self):
         temp=self.config_path.with_suffix('.tmp');temp.write_text(json.dumps(self.settings,ensure_ascii=False,indent=2),'utf-8');temp.replace(self.config_path)
 
-    def select(self,i):
+    def select(self,i, *, persist=True):
         if i is not None and not 0 <= i < len(self.items):
             return
         route = self.items[i] if i is not None else None
         view = self._prepare_route_view(route)
-        if self._apply_route_selection(i, view):
+        save_active = self._apply_route_selection(i, view)
+        if persist and save_active:
             self.save_settings()
 
     def _prepare_route_view(self, route):
