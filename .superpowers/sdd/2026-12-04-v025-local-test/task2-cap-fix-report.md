@@ -27,3 +27,12 @@
 - `python -m unittest tests.test_home_flow tests.test_themed_settings -v` — **15 tests passed**, but the existing home-flow test emitted a Tk callback exception from `susu_ui.py` (`NameError: Path is not defined`); this unrelated file was not changed.
 
 No GUI was launched. No user data or network access was used.
+
+## Follow-up: UI review findings
+
+- Diagnostic exception text is whitespace-normalized and capped at 160 characters before display.
+- The recurring Tk `after` callback identifier is retained and cancelled on dialog close, successful save, or destroy. The callback checks window existence before it polls and before it reschedules.
+- `App.save_settings()` now excludes underscore-prefixed UI-only keys. A headless test drives the real JSON writer and proves `_diagnostics_errors`, `_diagnostics_directory`, and `_diagnostics_filename` are absent from the saved config while remaining in live settings.
+- RED/GREEN regressions cover text bounds, timer cancellation/no reschedule after destroy, and private-field persistence.
+- `python -m unittest tests.test_themed_settings tests.test_tracking_diagnostics -v` — **29 tests passed**.
+- No GUI was launched.

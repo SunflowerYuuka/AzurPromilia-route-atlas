@@ -32,10 +32,14 @@ class Widget:
     def lift(self): pass
     def bind(self, *args, **kwargs):
         self.bindings = getattr(self, 'bindings', {})
-        self.bindings[args[0]] = args[1]
+        callbacks = self.bindings.setdefault(args[0], [])
+        callbacks.append(args[1])
     def after(self, delay, callback):
         self.after_calls.append((delay, callback))
         return len(self.after_calls)
+    def after_cancel(self, callback_id):
+        self.cancelled_after = getattr(self, 'cancelled_after', [])
+        self.cancelled_after.append(callback_id)
     def enable_traversal(self): pass
 
     def configure(self, **options):
@@ -50,6 +54,8 @@ class Widget:
     def destroy(self):
         self.destroyed = True
         self.parent.children.remove(self)
+        for callback in getattr(self, 'bindings', {}).get('<Destroy>', []):
+            callback(SimpleNamespace(widget=self))
 
     def state(self, states):
         self.states.update(states)
@@ -310,7 +316,7 @@ class ThemedSettingsTests(unittest.TestCase):
         self.assertEqual(label.options['text'], '当前会话尚无日志')
         errors.put('session limit reached; collection stopped')
         notebook.select(notebook.pages['定位诊断'])
-        notebook.bindings['<<NotebookTabChanged>>']()
+        notebook.bindings['<<NotebookTabChanged>>'][0]()
         self.assertEqual(label.options['text'], '诊断停止：session limit reached; collection stopped')
         win.after_calls[0][1]()
         callbacks = [delay for delay, _ in win.after_calls]
@@ -321,6 +327,50 @@ class ThemedSettingsTests(unittest.TestCase):
             button.invoke()
             info.assert_called_once()
         self.assertEqual(label.options['text'], '诊断停止：session limit reached; collection stopped')
+
+    def test_diagnostics_error_text_is_sanitized_and_bounded(self):
+        from queue import Queue
+        errors = Queue(maxsize=1)
+        self.settings['_diagnostics_errors'] = errors
+        win = self.open()
+        label = self.control(win, '当前会话尚无日志')
+        long_error = 'failure\n' + 'x' * 500
+        errors.put(long_error)
+        self.notebook(win).select(self.notebook(win).pages['定位诊断'])
+        self.notebook(win).bindings['<<NotebookTabChanged>>'][0]()
+        shown = label.options['text']
+        self.assertLessEqual(len(shown), 180)
+        self.assertNotIn('\\n', shown)
+        self.assertTrue(shown.endswith('…'))
+
+    def test_diagnostics_poll_is_cancelled_when_dialog_is_destroyed(self):
+        win = self.open()
+        callback_id = len(win.after_calls)
+        win.bindings['<Destroy>'][0](SimpleNamespace(widget=win))
+        win.destroyed = True
+        self.assertIn(callback_id, win.cancelled_after)
+        scheduled_before = len(win.after_calls)
+        win.after_calls[0][1]()
+        self.assertEqual(len(win.after_calls), scheduled_before)
+
+    def test_diagnostics_private_values_are_not_persisted(self):
+        from queue import Queue
+        errors = Queue(maxsize=1)
+        self.settings.update(_diagnostics_errors=errors, _diagnostics_directory='private/path',
+                             _diagnostics_filename='private-name.jsonl')
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'settings.json'
+            owner = SimpleNamespace(config_path=path, settings=self.settings)
+            self.save.side_effect = lambda: App.save_settings(owner)
+            win = self.open()
+            self.control(win, '保存').invoke()
+            saved = json.loads(path.read_text('utf-8'))
+        self.assertNotIn('_diagnostics_errors', saved)
+        self.assertNotIn('_diagnostics_directory', saved)
+        self.assertNotIn('_diagnostics_filename', saved)
+        self.assertIs(self.settings['_diagnostics_errors'], errors)
+        self.assertEqual(self.settings['_diagnostics_directory'], 'private/path')
+        self.assertEqual(self.settings['_diagnostics_filename'], 'private-name.jsonl')
 
     def test_wav_preview_uses_draft_without_saving_and_is_disabled_off_windows(self):
         with (patch.object(settings_ui, 'WINDOWS', True),

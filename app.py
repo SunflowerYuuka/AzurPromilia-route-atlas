@@ -169,7 +169,8 @@ class App:
         ttk.Label(self.root,textvariable=self.status,padding=(12,6)).pack(fill='x')
 
     def save_settings(self):
-        temp=self.config_path.with_suffix('.tmp');temp.write_text(json.dumps(self.settings,ensure_ascii=False,indent=2),'utf-8');temp.replace(self.config_path)
+        persisted = {key: value for key, value in self.settings.items() if not key.startswith('_')}
+        temp=self.config_path.with_suffix('.tmp');temp.write_text(json.dumps(persisted,ensure_ascii=False,indent=2),'utf-8');temp.replace(self.config_path)
 
     def select(self,i, *, persist=True):
         if i is not None and not 0 <= i < len(self.items):

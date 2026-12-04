@@ -21,6 +21,12 @@ ACTIONS = dict(done='完成', skip='跳过', undo='撤销', interact='切换穿�
                close='返回规划器（F12 / Ctrl+Shift+Q 始终有效）')
 
 
+def _format_diagnostics_error(error):
+    text = ' '.join(str(error).split())
+    limit = 160
+    return text if len(text) <= limit else text[:limit - 1] + '…'
+
+
 class InvalidSetting(ValueError):
     def __init__(self, page, message):
         super().__init__(message)
@@ -205,6 +211,7 @@ def configure(parent, settings, save) -> tk.Toplevel:
     diagnostics_status.grid(row=4, column=1, sticky='w')
 
     diagnostics_error = [None]
+    status_after_id = [None]
 
     def refresh_diagnostics_status():
         errors = settings.get('_diagnostics_errors')
@@ -215,14 +222,25 @@ def configure(parent, settings, save) -> tk.Toplevel:
             except queue.Empty:
                 pass
         if error:
-            diagnostics_error[0] = error
+            diagnostics_error[0] = _format_diagnostics_error(error)
         if diagnostics_error[0]:
             diagnostics_status.configure(text=f'诊断停止：{diagnostics_error[0]}')
 
     def poll_diagnostics_status():
+        status_after_id[0] = None
+        if not win.winfo_exists():
+            return
         refresh_diagnostics_status()
         if win.winfo_exists():
-            win.after(500, poll_diagnostics_status)
+            status_after_id[0] = win.after(500, poll_diagnostics_status)
+
+    def stop_status_poll():
+        if status_after_id[0] is not None:
+            try:
+                win.after_cancel(status_after_id[0])
+            except tk.TclError:
+                pass
+            status_after_id[0] = None
 
     def on_diagnostics_tab_changed(_event=None):
         selected = notebook.select()
@@ -238,7 +256,7 @@ def configure(parent, settings, save) -> tk.Toplevel:
             messagebox.showinfo('日志目录', '日志仅在用户点击此按钮时打开；Windows 系统资源管理器可用。', parent=win)
 
     notebook.bind('<<NotebookTabChanged>>', on_diagnostics_tab_changed)
-    win.after(0, poll_diagnostics_status)
+    status_after_id[0] = win.after(0, poll_diagnostics_status)
     for row, key, label in ((6, 'experimental_boss', '实验：Boss 红/金边框遮罩（默认关闭）'),
                             (7, 'experimental_egg', '实验：结构化闪烁蛋遮罩（默认关闭）'),
                             (8, 'experimental_coarse', '实验：失锁后粗搜候选（默认关闭）')):
@@ -247,6 +265,7 @@ def configure(parent, settings, save) -> tk.Toplevel:
     ttk.Button(diagnostics, text='打开日志目录', command=open_log_directory).grid(row=4, column=0, sticky='w')
 
     def cancel():
+        stop_status_poll()
         manager.set_theme(previous_theme)
         win.destroy()
 
@@ -262,11 +281,13 @@ def configure(parent, settings, save) -> tk.Toplevel:
         except (OSError, ValueError) as exc:
             messagebox.showerror('设置未保存', str(exc), parent=win)
         else:
+            stop_status_poll()
             win.destroy()
 
     ttk.Button(footer, text='保存', style='Accent.TButton', command=commit).pack(side='right')
     ttk.Button(footer, text='取消', command=cancel).pack(side='right', padx=(0, 8))
     win.protocol('WM_DELETE_WINDOW', cancel)
     win.bind('<Escape>', lambda event: cancel())
+    win.bind('<Destroy>', lambda event: stop_status_poll() if event.widget is win else None, add='+')
     win.grab_set()
     return win
