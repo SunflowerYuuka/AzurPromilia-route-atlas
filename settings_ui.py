@@ -39,7 +39,8 @@ def configure(parent, settings, save):
             if any(parse_key(v) in set(map(parse_key, EXIT_KEYS)) for k,v in keys.items() if k!='close'):
                 raise ValueError('F12 和 Ctrl+Shift+Q 已保留用于停止导航')
             settings.update(roi=roi,roi_auto=auto.get(),geometry=data['geometry'],opacity=opacity,keys=keys,game_title=data['game_title'],
-                            rare_kibo_enabled=rare_enabled.get(),rare_kibo_wav=audio.get().strip());save();win.destroy()
+                            rare_kibo_enabled=rare_enabled.get(),rare_kibo_wav=audio.get().strip(),
+                            show_character_heading=show_heading.get());save();win.destroy()
         except (ValueError,OSError) as exc:messagebox.showerror('设置未保存',str(exc),parent=win)
     auto=tk.BooleanVar(value=settings.get('roi_auto',tuple(settings.get('roi',ROI))==tuple(ROI)))
     scale_hint=ttk.Label(panel,text='')
@@ -71,5 +72,10 @@ def configure(parent, settings, save):
     if not WINDOWS:
         toggle.state(['disabled'])
         preview.state(['disabled'])
-    ttk.Button(panel,text='保存',command=commit).grid(row=row+3,column=1,sticky='e',pady=8)
+    show_heading = tk.BooleanVar(value=settings.get('show_character_heading') is True)
+    ttk.Checkbutton(panel, text='显示角色朝向（仅限游戏小地图设为『锁定方向』）',
+                    variable=show_heading).grid(row=row+3, columnspan=2, sticky='w', pady=(8, 0))
+    ttk.Label(panel, text='开启即确认游戏已锁定方向；切换到镜头朝向时请关闭。程序不会自动检测此设置。'
+              ).grid(row=row+4, columnspan=2, sticky='w')
+    ttk.Button(panel,text='保存',command=commit).grid(row=row+5,column=1,sticky='e',pady=8)
     win.grab_set()

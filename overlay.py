@@ -612,12 +612,15 @@ def _tracking_worker(settings, shared, stop, results, map_size, *, terrain_mask_
         results.put_nowait(result)
     try:
         from vision import Tracker, ROI
-        from minimap_symbols import character_heading, load_calibration, terrain_mask
+        from minimap_symbols import MinimapCalibration, character_heading, load_calibration, terrain_mask
         try:
             symbols = load_calibration(settings.get('minimap_symbols') or os.environ.get('AZUR_MINIMAP_SYMBOLS'))
         except (OSError, ValueError, RuntimeError, Image.DecompressionBombError) as exc:
             logging.getLogger(__name__).warning('Local minimap calibration disabled: %s', exc)
-            symbols = load_calibration(None)
+            # The unreadable profile might have specified an independent witness.
+            symbols = MinimapCalibration(heading_configured=True)
+        heading_available = (settings.get('show_character_heading') is True
+                             and (symbols.heading is not None or not symbols.heading_configured))
         roi = tuple(map(int, settings.get('roi') or ROI))
         if len(roi) != 4 or min(roi[:2]) < 0 or min(roi[2:]) <= 0:
             raise ValueError('无效的小地图取景范围')
@@ -672,7 +675,9 @@ def _tracking_worker(settings, shared, stop, results, map_size, *, terrain_mask_
                 if valid:
                     # Tracker verifies two consistent samples before restoring confidence.
                     lost = None
-                    heading = character_heading(rgb, symbols.heading) if independent else None
+                    heading = None
+                    if heading_available and independent and context is not None and _heading_is_current(captured_at):
+                        heading = character_heading(rgb, symbols.heading, locked_direction=True)
                     publish((float(pos[0]), float(pos[1])), '已定位', votes, trusted=True,
                             independent=independent, context=context, heading=heading)
                 else:
@@ -699,6 +704,13 @@ def _tracking_worker(settings, shared, stop, results, map_size, *, terrain_mask_
 # Heading is more perishable than a frozen map position. Also expire it
 # if capture stalls or a slow result arrives after this local-clock limit.
 HEADING_MAX_AGE = 1.0
+
+
+def _heading_is_current(captured_at):
+    # Call only with native context: replay timestamps use a different clock.
+    return captured_at is not None and 0 <= time.monotonic()-captured_at < HEADING_MAX_AGE
+
+
 HUD_BAR = '#122641'
 HUD_ICE = '#91e4ff'
 HUD_GOLD = '#ffcf77'
@@ -927,9 +939,12 @@ class Navigator:
                     trusted, status, votes = False, str(exc), 0
             if trusted and fresh:
                 self.position = result.position
-            self.heading = result.heading if trusted and fresh and result.independent else None
-            self.heading_expires = ((sample_start if sample_start is not None else time.monotonic()) + HEADING_MAX_AGE
-                                    if self.heading is not None else None)
+            self.heading = None
+            if (self.settings.get('show_character_heading') is True and trusted and fresh and result.independent
+                    and result.context is not None and result.heading is not None
+                    and _heading_is_current(result.captured_at)):
+                self.heading = result.heading
+            self.heading_expires = result.captured_at + HEADING_MAX_AGE if self.heading is not None else None
             if fresh or not trusted:
                 self.status, self.votes = status, votes
             in_flight = (sample_start is not None and self.target_changed_at is not None and
@@ -941,7 +956,8 @@ class Navigator:
                 self.feedback_until = time.monotonic() + 3
             dirty = True
         if self.heading_expires is not None:
-            expire_heading = time.monotonic() >= self.heading_expires
+            expire_heading = (self.settings.get('show_character_heading') is not True
+                              or time.monotonic() >= self.heading_expires)
             if result is None and not expire_heading and self.last_context is not None:
                 try:
                     _validate_capture(self.last_context, self.shared['excluded'])
@@ -1081,7 +1097,8 @@ class Navigator:
             _hud_text(c, x+15, y, p['name'], w-x-21, fill='#fff2c7', backing='#342e23')
         if self.position:
             heading = self.heading
-            if (trusted and heading is not None and math.isfinite(heading) and self.heading_expires is not None
+            if (self.settings.get('show_character_heading') is True and trusted and heading is not None
+                    and math.isfinite(heading) and self.heading_expires is not None
                     and time.monotonic() < self.heading_expires):
                 fx, fy = math.sin(heading), -math.cos(heading)
                 c.create_polygon(cx+10*fx, cy+10*fy, cx-6*fx+6*fy, cy-6*fy-6*fx,

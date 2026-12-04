@@ -1,4 +1,4 @@
-"""Opt-in native-size minimap calibration. No game symbols are enabled by default."""
+"""Native minimap symbols: opt-in heading and locally calibrated icon masks."""
 from dataclasses import dataclass
 import json
 import math
@@ -35,6 +35,7 @@ class HeadingCalibration:
 class MinimapCalibration:
     icons: tuple = ()
     heading: HeadingCalibration | None = None
+    heading_configured: bool = False
 
 
 def _number(value, low, high, *, integer=False):
@@ -145,7 +146,9 @@ def load_calibration(path):
             raise ValueError('Icon is larger than native minimap')
         icons.append(IconTemplate(size, rgb, support, _number(entry.get('max_error'), 1, 24),
                                   _number(entry.get('padding'), 0, 12, integer=True)))
-    return MinimapCalibration(tuple(icons), _load_heading(path.parent, size, data.get('heading')))
+    heading_entry = data.get('heading')
+    return MinimapCalibration(tuple(icons), _load_heading(path.parent, size, heading_entry),
+                              heading_configured=heading_entry is not None)
 
 
 def _matches_size(rgb, size):
@@ -180,9 +183,69 @@ def _rms(query, reference):
     return float(np.sqrt(np.mean(np.square(query.astype(np.float32) - reference))))
 
 
-def character_heading(rgb, calibration):
-    """Return a currently identifiable, calibrated heading bin or None; never infer it from motion."""
-    if calibration is None or not _matches_size(rgb, calibration.size):
+def _gold_tip(patch, min_red_green, min_green_blue):
+    r, g, b = patch.astype(np.int16).transpose(2, 0, 1)
+    gold = (r >= 170) & (g >= 115) & (r-g >= min_red_green) & (g-b >= min_green_blue)
+    _, labels, stats, centers = cv2.connectedComponentsWithStats(gold.astype(np.uint8))
+    middle = len(patch)//2
+    nearby = np.unique(labels[middle-2:middle+3, middle-2:middle+3])
+    candidates = [i for i in nearby if i and stats[i, cv2.CC_STAT_AREA] >= 12]
+    if len(candidates) != 1:
+        return None
+    i = candidates[0]
+    x, y, w, h, area = stats[i]
+    center = centers[i]
+    if (not 40 <= area <= 145 or math.dist(center, (middle, middle)) > 2.5
+            or min(x, y) == 0 or x+w == len(patch) or y+h == len(patch)):
+        return None
+
+    ys, xs = np.where(labels == i)
+    points = np.column_stack((xs, ys)) - center
+    _, stretch, axes = np.linalg.svd(points, full_matrices=False)
+    # A near-round silhouette cannot define a stable axis; a thin streak isn't an arrow.
+    if not 1.13*stretch[1] <= stretch[0] <= 2.4*stretch[1]:
+        return None
+    along, across = (points @ axes.T).T
+    reach = [p.max() for p in (along, -along)]
+    widths = [np.ptp(across[p >= end-3]) for p, end in zip((along, -along), reach)]
+    tip = int(widths[1] < widths[0])
+    # The same end must be substantially narrower AND extend farther from the core.
+    if (not 10 <= sum(reach) <= 18 or reach[tip]-reach[1-tip] < .65
+            or widths[1-tip]-widths[tip] < 1.5 or widths[tip] > .8*widths[1-tip]):
+        return None
+    dx, dy = axes[0] * (-1 if tip else 1)
+    return math.atan2(dx, -dy)
+
+
+def _builtin_heading(rgb):
+    # Only the observed native icon scale. Do not resize a crop to make a guess.
+    if not _matches_size(rgb, (180, 180)):
+        return None
+    patch = rgb[78:103, 78:103]
+    # If adding the fainter gold fringe changes the tip, the saturated core
+    # alone may be picking an edge or even the opposite end of the marker.
+    core = _gold_tip(patch, 12, 25)
+    if core is None:
+        return None
+    fringe = _gold_tip(patch, 8, 20)
+    if fringe is None or abs(math.remainder(core-fringe, math.tau)) > math.radians(12):
+        return None
+    return fringe % math.tau
+
+
+def character_heading(rgb, calibration, *, locked_direction=False):
+    """Clockwise from map north, under the user's explicit locked-direction assertion.
+
+    Only call on a trusted current crop in live navigation. This does not detect
+    the game's map mode; neither terrain motion nor the guide hotkey is evidence.
+    A configured local heading calibration is exclusive: its witness or template
+    mismatch must not be overridden by the weaker built-in estimate.
+    """
+    if locked_direction is not True:
+        return None
+    if calibration is None:
+        return _builtin_heading(rgb)
+    if not _matches_size(rgb, calibration.size):
         return None
     x, y = calibration.north_xy
     h, w = calibration.north.shape[:2]

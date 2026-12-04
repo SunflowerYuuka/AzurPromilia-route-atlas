@@ -88,22 +88,135 @@ class SymbolsTest(unittest.TestCase):
         for frame in (self.frame.copy(), np.rot90(self.frame).copy()):
             frame[12:19, 86:93] = self.north
             frame[86:95, 86:95] = self.head
-            self.assertEqual(character_heading(frame, profile.heading), 0.)
+            self.assertEqual(character_heading(frame, profile.heading, locked_direction=True), 0.)
         # No north-up witness (e.g. rotating map), then confirmed east.
         frame[12:19, 86:93] = 0
         frame[86:95, 86:95] = np.rot90(self.head, -1)
-        self.assertIsNone(character_heading(frame, profile.heading))
+        self.assertIsNone(character_heading(frame, profile.heading, locked_direction=True))
         frame[12:19, 86:93] = self.north
-        self.assertAlmostEqual(character_heading(frame, profile.heading), math.pi/2)
+        self.assertAlmostEqual(character_heading(frame, profile.heading, locked_direction=True), math.pi/2)
         frame[86:95, 86:95] = 0  # occluded player mark
-        self.assertIsNone(character_heading(frame, profile.heading))
+        self.assertIsNone(character_heading(frame, profile.heading, locked_direction=True))
 
     def test_ambiguous_heading_abstains(self):
         from minimap_symbols import character_heading
         entry = dict(self.heading_entry, samples=[dict(image='head.png', degrees=0), dict(image='head.png', degrees=90)])
         self.frame[12:19, 86:93] = self.north
         self.frame[86:95, 86:95] = self.head
-        self.assertIsNone(character_heading(self.frame, self.load(heading=entry).heading))
+        self.assertIsNone(character_heading(self.frame, self.load(heading=entry).heading, locked_direction=True))
+
+    @staticmethod
+    def gold_mark(points, *, offset=(0, 0)):
+        frame = np.full((180, 180, 3), (48, 68, 92), np.uint8)
+        cv2.fillPoly(frame, [np.array(points) + (90 + offset[0], 90 + offset[1])], (240, 197, 85))
+        return frame
+
+    def test_opted_in_gold_tip_follows_mark_not_terrain(self):
+        from minimap_symbols import character_heading
+        north = self.gold_mark([(0, -8), (5, 4), (0, 6), (-5, 4)])
+        east = np.rot90(north, -1)
+        for frame, angle in ((north, 0.), (east, math.pi/2)):
+            for background in ((48, 68, 92), (130, 100, 80)):
+                with self.subTest(angle=angle, background=background):
+                    changed = frame.copy()
+                    changed[changed[:, :, 0] == 48] = background
+                    result = character_heading(changed, None, locked_direction=True)
+                    self.assertIsNotNone(result)
+                    self.assertLess(abs(math.remainder(result-angle, math.tau)), math.radians(10))
+
+    def test_gold_tip_abstains_on_ambiguous_noncentral_and_non_arrow_shapes(self):
+        from minimap_symbols import character_heading
+        for frame in (
+            self.gold_mark([(0, -7), (5, 0), (0, 7), (-5, 0)]),
+            self.gold_mark([(-3, -8), (3, -8), (5, 2), (0, 6), (-5, 2)]),
+            self.gold_mark([(0, -8), (5, 4), (0, 6), (-5, 4)], offset=(7, 0)),
+            self.gold_mark([(0, -8), (5, 4), (0, 6), (-5, 4)])[:, :170],
+        ):
+            self.assertIsNone(character_heading(frame, None, locked_direction=True))
+
+    def test_gold_tip_abstains_when_fainter_connected_foreground_changes_the_shape(self):
+        from minimap_symbols import character_heading
+        frame = self.gold_mark([(0, -8), (5, 4), (0, 6), (-5, 4)])
+        cv2.fillPoly(frame, [np.array([(87, 93), (93, 93), (90, 100)])], (196, 186, 164))
+        self.assertIsNone(character_heading(frame, None, locked_direction=True))
+
+    def test_missing_optional_witness_cannot_fall_back_to_gold_geometry(self):
+        from minimap_symbols import character_heading
+        frame = self.gold_mark([(0, -8), (5, 4), (0, 6), (-5, 4)])
+        self.assertIsNone(character_heading(frame, self.load(heading=self.heading_entry).heading,
+                                            locked_direction=True))
+
+    def test_heading_requires_strict_opt_in_even_with_valid_calibration(self):
+        from minimap_symbols import character_heading
+        frame = self.frame.copy()
+        frame[12:19, 86:93] = self.north
+        frame[86:95, 86:95] = self.head
+        profile = self.load(heading=self.heading_entry)
+        self.assertIsNone(character_heading(frame, profile.heading))
+        for value in (False, None, 'true', 1):
+            self.assertIsNone(character_heading(frame, profile.heading, locked_direction=value))
+
+    def test_worker_does_not_bypass_invalid_local_heading_configuration(self):
+        frame = self.gold_mark([(0, -8), (5, 4), (0, 6), (-5, 4)])
+        self.load(heading=dict(self.heading_entry, north_up=False))
+        settings = {'show_character_heading': True}
+        result = self.run_heading_worker(settings, [(frame, 9.9)], [True])[0]
+        self.assertTrue(result.trusted)
+        self.assertIsNone(result.heading)
+        self.path.write_text('not JSON', encoding='utf-8')
+        with self.assertLogs('overlay', 'WARNING'):
+            result = self.run_heading_worker(settings, [(frame, 9.9)], [True])[0]
+        self.assertTrue(result.trusted)
+        self.assertIsNone(result.heading)
+
+    def test_worker_never_publishes_replay_heading_even_when_opted_in(self):
+        self.load(heading=self.heading_entry)
+        self.frame[12:19, 86:93] = self.north
+        self.frame[86:95, 86:95] = self.head
+        result = self.run_heading_worker({'video': 'fixture', 'show_character_heading': True},
+                                         [(self.frame, 0.)], [True])[0]
+        self.assertTrue(result.trusted)
+        self.assertIsNone(result.heading)
+
+    def run_heading_worker(self, settings, frames, trusted, *, context=True, seen=None):
+        results, published = queue.Queue(maxsize=1), []
+        source, stop = Mock(), Mock()
+        source.capture_context = (overlay.CaptureContext(10, (1920, 1080), (55, 33, 235, 213), (0, 0))
+                                  if context else None)
+        source.read.side_effect = frames
+        stop.is_set.side_effect = [False]*len(frames) + [True]
+        stop.wait.side_effect = lambda _: published.append(results.get_nowait())
+        def update(rgb, stamp, *, validate=None, **options):
+            if seen is not None:
+                seen.append((rgb, options))
+            if validate is not None:
+                validate()
+            return (8, 9), next(decisions), 4
+        decisions = iter(trusted)
+        modules = {'vision': SimpleNamespace(Tracker=lambda: SimpleNamespace(update=update), ROI=(55, 33, 180, 180))}
+        with patch.dict(sys.modules, modules), patch.object(overlay, 'LiveSource', return_value=source), \
+             patch.object(overlay, 'ReplaySource', return_value=source), patch.object(overlay, '_validate_capture'), \
+             patch.object(overlay.time, 'monotonic', return_value=10.), \
+             patch.dict(overlay.os.environ, AZUR_MINIMAP_SYMBOLS=str(self.path)):
+            overlay._tracking_worker(settings, {'excluded': ()}, stop, results, (20, 20))
+        return published
+
+    def test_worker_builtin_requires_opt_in_native_context_and_fresh_independent_trust(self):
+        self.load()
+        frame = self.gold_mark([(0, -8), (5, 4), (0, 6), (-5, 4)])
+        frames = []
+        for value in (1, 2, 2, 3, 4):
+            changed = frame.copy()
+            changed[0, 0] = value
+            frames.append(changed)
+        settings = {'show_character_heading': True}
+        results = self.run_heading_worker(settings, list(zip(frames, (9.9, 9.95, 9.96, 8., 9.97))),
+                                          [False, True, True, True, True])
+        self.assertEqual([r.trusted for r in results], [False, True, True, True, True])
+        self.assertEqual([r.heading is not None for r in results], [False, True, False, False, True])
+        for opts, context in (({}, True), (settings, False), ({'show_character_heading': 1}, True)):
+            with self.subTest(opts=opts, context=context):
+                self.assertIsNone(self.run_heading_worker(opts, [(frame, 9.9)], [True], context=context)[0].heading)
 
     def test_worker_uses_local_profile_only_on_current_trusted_capture(self):
         self.load([self.icon_entry], self.heading_entry)
@@ -115,24 +228,16 @@ class SymbolsTest(unittest.TestCase):
         changed[0, 0] ^= 1
         newer = frame.copy()
         newer[0, 0] ^= 2
-        results, published, seen = queue.Queue(maxsize=1), [], []
-        source = Mock()
-        source.read.side_effect = [(rgb, n/5) for n, rgb in enumerate((frame, changed, changed, newer))]
-        stop = Mock()
-        stop.is_set.side_effect = [False]*4 + [True]
-        stop.wait.side_effect = lambda _: published.append(results.get_nowait())
-        def update(rgb, stamp, **options):
-            seen.append((rgb, options))
-            return (8, 9), stamp > 0, 4
-        modules = {'vision': SimpleNamespace(Tracker=lambda: SimpleNamespace(update=update), ROI=(0, 0, 180, 180))}
-        with patch.dict(sys.modules, modules), patch.object(overlay, 'ReplaySource', return_value=source), \
-             patch.dict(overlay.os.environ, AZUR_MINIMAP_SYMBOLS=str(self.path)):
-            overlay._tracking_worker({'video': 'fixture'}, {'excluded': ()}, stop, results, (20, 20))
-        self.assertEqual([r.trusted for r in published], [False, True, True, True])
-        self.assertEqual([getattr(r, 'heading', None) for r in published], [None, 0., None, 0.])
-        self.assertTrue(all(options['allow_raw_fallback'] and options['terrain_mask'][40, 60] == 0
-                            for _, options in seen))
-        self.assertIs(seen[0][0], frame)
+        frames = list(zip((frame, changed, changed, newer), (9.6, 9.7, 9.8, 9.9)))
+        for settings, expected in (({}, [None]*4), ({'show_character_heading': True}, [None, 0., None, 0.])):
+            with self.subTest(settings=settings):
+                seen = []
+                published = self.run_heading_worker(settings, frames, [False, True, True, True], seen=seen)
+                self.assertEqual([r.trusted for r in published], [False, True, True, True])
+                self.assertEqual([r.heading for r in published], expected)
+                self.assertTrue(all(options['allow_raw_fallback'] and options['terrain_mask'][40, 60] == 0
+                                    for _, options in seen))
+                self.assertIs(seen[0][0], frame)
         np.testing.assert_array_equal(frame[40:49, 60:69], self.icon)
 
     def test_broken_local_profile_does_not_interrupt_localization(self):

@@ -134,20 +134,23 @@ class RouteHudTest(unittest.TestCase):
     def test_heading_triangle_is_independent_of_goal_and_cleared_on_untrusted_or_stale_capture(self):
         nav = self.nav
         nav.route['mode'] = 'target_navigation'
+        nav.settings['show_character_heading'] = True
         self.reset_session()
         self.start_tick()
         context = overlay.CaptureContext(10, (800, 450), (20, 20, 60, 60), (0, 0))
         for stamp, trusted, context_arg, rejected, want in (
                 (1, True, context, False, True), (1, True, context, False, False),
                 (2, True, context, False, True), (3, True, context, True, False),
-                (4, False, None, False, False)):
+                (4, False, None, False, False), (5, True, None, False, False),
+                (6, True, context, False, False)):
+            if stamp == 6:
+                nav.settings['show_character_heading'] = 'true'
             nav.canvas.reset_mock()
-            # Exercise the consumer even before the producer grows the heading field.
-            result = SimpleNamespace(position=(200, 200), status='已定位' if trusted else '定位中', votes=4,
-                                     sample_start=None, trusted=trusted, captured_at=stamp,
-                                     sequence=(nav.last_sequence or 0)+1, independent=True,
-                                     context=context_arg, heading=0.)
-            with patch.object(overlay, '_validate_capture', side_effect=ValueError('focus') if rejected else None):
+            result = overlay.TrackingResult((200, 200), '已定位' if trusted else '定位中', 4,
+                                            9.8, trusted, 9.9 + stamp * .001,
+                                            (nav.last_sequence or 0)+1, True, context_arg, 0.)
+            with patch.object(overlay.time, 'monotonic', return_value=10.), \
+                 patch.object(overlay, '_validate_capture', side_effect=ValueError('focus') if rejected else None):
                 nav.results.put(result)
                 nav._tick()
             triangles = [p.args for p in nav.canvas.create_polygon.call_args_list if len(p.args) == 6]
@@ -161,9 +164,12 @@ class RouteHudTest(unittest.TestCase):
     def test_heading_expires_while_waiting_for_next_capture(self):
         nav = self.nav
         self.start_tick()
-        nav.results.put(SimpleNamespace(position=(200, 200), status='已定位', votes=4,
-                                       sample_start=10., trusted=True, captured_at=0., sequence=1,
-                                       independent=True, context=None, heading=0.))
+        nav.settings['show_character_heading'] = True
+        context = overlay.CaptureContext(10, (800, 450), (20, 20, 60, 60), (0, 0))
+        validate = patch.object(overlay, '_validate_capture')
+        validate.start()
+        self.addCleanup(validate.stop)
+        nav.results.put(overlay.TrackingResult((200, 200), '已定位', 4, 10., True, 10.05, 1, True, context, 0.))
         with patch.object(overlay.time, 'monotonic', return_value=10.1):
             nav._tick()
         self.assertTrue(any(len(p.args) == 6 for p in nav.canvas.create_polygon.call_args_list))
@@ -177,9 +183,9 @@ class RouteHudTest(unittest.TestCase):
         nav = self.nav
         self.start_tick()
         context = overlay.CaptureContext(10, (800, 450), (20, 20, 60, 60), (0, 0))
-        nav.results.put(SimpleNamespace(position=(200, 200), status='已定位', votes=4,
-                                       sample_start=None, trusted=True, captured_at=0., sequence=1,
-                                       independent=True, context=context, heading=0.))
+        nav.settings['show_character_heading'] = True
+        now = overlay.time.monotonic()
+        nav.results.put(overlay.TrackingResult((200, 200), '已定位', 4, now, True, now, 1, True, context, 0.))
         with patch.object(overlay, '_validate_capture'):
             nav._tick()
         self.assertTrue(any(len(p.args) == 6 for p in nav.canvas.create_polygon.call_args_list))
