@@ -1,4 +1,6 @@
 """Offline north-up minimap localization in the selected Susu image's pixels."""
+from concurrent.futures import ThreadPoolExecutor
+import logging
 import math
 
 import cv2
@@ -211,7 +213,106 @@ class SusuTracker:
         return self.position, trusted, votes
 
 
-def tracker_for(area, *, loftr_weights=None, device='cpu'):
+class FastSusuTracker:
+    """The capture loop owns trust; the single background job only proposes."""
+    def __init__(self, local, search, pool=None):
+        self.local, self.search = local, search
+        self.pool = pool if pool is not None else ThreadPoolExecutor(max_workers=1, thread_name_prefix='map-search')
+        self.position = None
+        self.motion = MotionHistory()
+        self.job = None
+        self.epoch = 0
+        self.reset_tracking()
+
+    def reset_tracking(self):
+        self.epoch += 1
+        if self.job is not None:
+            self.job[0].cancel()
+        self.motion.reset()
+        self.last_time = self.last_good = self.scale = self.pending = self.previous_pixels = None
+        self.next_search = -math.inf
+        self.last_method = 'none'
+
+    def close(self):
+        self.pool.shutdown(wait=False, cancel_futures=True)
+
+    def _accept(self, xy, t, scale, votes, validate, method):
+        if not self.motion.gate.agrees(xy, t, self.motion.evidence, scale):
+            return self.position, False, 0
+        if validate is not None:
+            validate()
+        if not self.motion.commit(xy, t, scale):
+            return self.position, False, 0
+        self.position, self.scale, self.last_good = xy, scale, t
+        self.last_method = method
+        self.pending = None
+        return xy, True, votes
+
+    def update(self, rgb, captured_at, *, validate=None, terrain_mask=None, allow_raw_fallback=False):
+        frame, t = np.asarray(rgb), float(captured_at)
+        self.last_method = 'none'
+        if (not math.isfinite(t) or frame.dtype != np.uint8 or frame.ndim != 3
+                or frame.shape[2] != 3 or min(frame.shape[:2]) < 40
+                or self.last_time is not None and t <= self.last_time):
+            self.reset_tracking()
+            return self.position, False, 0
+        if (self.last_time is not None and t - self.last_time > 1
+                or self.motion.shape not in (None, frame.shape)):
+            self.reset_tracking()
+        self.last_time = t
+        pixels = frame.tobytes()
+        independent = pixels != self.previous_pixels
+        self.previous_pixels = pixels
+        if not independent:
+            return self.position, False, 0
+        canonical = cv2.resize(frame, (180, 180))
+        mask = canonical_mask(terrain_mask, frame.shape)
+        if self.last_good is not None and t - self.last_good >= 2:
+            # Once the old anchor expires it cannot veto a verified teleport.
+            self.motion.reset()
+            self.last_good = None
+        self.motion.advance(canonical, frame.shape, mask)
+        if self.last_good is not None and t - self.last_good <= .8:
+            radius = min(32., 8 + 40 * (t - self.last_good))
+            xy = self.local.match(canonical, self.position, self.scale, radius, mask)
+            if xy is not None:
+                result = self._accept(xy, t, self.scale, 0, validate, 'local')
+                if result[1]:
+                    if self.job is not None and self.job[1] == self.epoch:
+                        self.epoch += 1  # A new local lock supersedes the outstanding search.
+                        self.job[0].cancel()
+                    return result
+        if self.pending is not None:
+            anchor, scale, votes, seen = self.pending
+            self.pending = None
+            if 0 < t - seen <= .8:
+                xy = self.local.match(canonical, anchor, scale, 16, mask)
+                if xy is not None:
+                    result = self._accept(xy, t, scale, votes, validate, 'relock')
+                    if result[1]:
+                        return result
+        if self.job is not None and self.job[0].done():
+            future, epoch, seen = self.job
+            self.job = None
+            if epoch == self.epoch and 0 < t - seen <= 2:
+                try:
+                    xy, scale, votes = future.result()
+                except Exception:
+                    logging.getLogger(__name__).exception('Background map search failed')
+                else:
+                    if xy is not None:
+                        current = self.local.match(canonical, xy, scale, min(64., 12+40*(t-seen)), mask)
+                        if current is not None:
+                            self.pending = current, scale, votes, t
+                            return self.position, False, votes
+        if (self.job is None and t >= self.next_search
+                and (mask is None or mask.all() or (allow_raw_fallback and enough_terrain(mask)))):
+            self.job = self.pool.submit(self.search, frame.copy()), self.epoch, t
+            self.next_search = t + .5
+        return self.position, False, 0
+
+
+def tracker_for(area, *, loftr_weights=None, device='cpu', fast=False):
     """Use the established fast path unless an offline experiment requests LoFTR."""
     tracker = SusuTracker(area)
     if loftr_weights is not None:
@@ -226,4 +327,16 @@ def tracker_for(area, *, loftr_weights=None, device='cpu'):
                 candidates.append(previous)
             return verifier.verify(frame, terrain, candidates, MINIMAP_SCALE)
         tracker.dense_fallback = fallback
-    return tracker
+    if not fast:
+        return tracker
+    local = LocalTerrain(load_gray(area['image']))
+
+    def search(frame):
+        canonical = cv2.resize(frame, (180, 180))
+        xy, votes, scale = tracker._terrain(canonical)
+        if xy is None and tracker.dense_fallback is not None:
+            xy, votes = tracker.dense_fallback(frame, None)
+            scale = MINIMAP_SCALE
+        return xy, scale, votes
+
+    return FastSusuTracker(local, search)

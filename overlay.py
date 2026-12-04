@@ -596,7 +596,8 @@ class TrackingResult(NamedTuple):
 
 def _tracking_worker(settings, shared, stop, results, map_size, *, terrain_mask_for=None):
     """Optionally accept a per-capture mask producer (rgb, timestamp) -> native mask."""
-    source = None
+    source = tracker = None
+    fast = False
     sample_start = captured_at = None
     sequence = 0
 
@@ -640,11 +641,13 @@ def _tracking_worker(settings, shared, stop, results, map_size, *, terrain_mask_
         if area:
             from susu_tracker import tracker_for
             weights = os.environ.get('AZUR_LOFTR_WEIGHTS')
+            fast = not video and os.environ.get('AZUR_FAST_TRACKING') == '1'
+            options = {'fast': True} if fast else {}
             if weights:
-                tracker = tracker_for(area, loftr_weights=weights,
-                                      device=os.environ.get('AZUR_LOFTR_DEVICE', 'cpu'))
-            else:
-                tracker = tracker_for(area)
+                options.update(loftr_weights=weights, device=os.environ.get('AZUR_LOFTR_DEVICE', 'cpu'))
+            tracker = tracker_for(area, **options)
+            if fast:
+                sample_interval = .16
         else:
             tracker = Tracker()
         lost = None
@@ -717,6 +720,8 @@ def _tracking_worker(settings, shared, stop, results, map_size, *, terrain_mask_
     except Exception as exc:
         publish(None, f'导航已暂停 · {exc}', 0)
     finally:
+        if fast and tracker is not None:
+            tracker.close()
         if source is not None:
             source.close()
 

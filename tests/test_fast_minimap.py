@@ -5,6 +5,50 @@ import numpy as np
 import minimap_symbols as symbols
 
 
+class AsyncTrackingTests(unittest.TestCase):
+    def test_background_candidate_needs_two_distinct_current_frames_and_lock_skips_search(self):
+        from concurrent.futures import Future
+        from unittest.mock import Mock
+        import cv2
+        import susu_tracker as st
+        self.assertTrue(hasattr(st, 'FastSusuTracker'), 'asynchronous tracker missing')
+        ground = np.random.default_rng(24).integers(20, 235, (420, 420), np.uint8)
+        def frame(x):
+            return cv2.cvtColor(ground[120:300, x-90:x+90], cv2.COLOR_GRAY2RGB)
+        future = Future()
+        pool = Mock()
+        pool.submit.return_value = future
+        tr = st.FastSusuTracker(st.LocalTerrain(ground), Mock(), pool)
+        self.assertFalse(tr.update(frame(200), 0)[1])
+        future.set_result(((200, 210), 1., 8))
+        self.assertFalse(tr.update(frame(201), .2)[1])
+        self.assertFalse(tr.update(frame(201), .4)[1])
+        self.assertEqual(tr.update(frame(202), .6), ((202., 210.), True, 8))
+        xy, trusted, _ = tr.update(frame(204), .8)
+        self.assertTrue(trusted)
+        self.assertEqual(xy, (204., 210.))
+        pool.submit.assert_called_once()
+
+    def test_capture_reset_invalidates_running_candidate(self):
+        from concurrent.futures import Future
+        from unittest.mock import Mock
+        import susu_tracker as st
+        self.assertTrue(hasattr(st, 'FastSusuTracker'), 'asynchronous tracker missing')
+        first, second = Future(), Future()
+        first.set_running_or_notify_cancel()
+        pool = Mock()
+        pool.submit.side_effect = [first, second]
+        local = Mock()
+        tr = st.FastSusuTracker(local, Mock(), pool)
+        frame = np.zeros((180, 180, 3), np.uint8)
+        tr.update(frame, 0)
+        tr.reset_tracking()
+        first.set_result(((200, 210), 1., 8))
+        self.assertFalse(tr.update(frame, .1)[1])
+        self.assertEqual(pool.submit.call_count, 2)
+        local.match.assert_not_called()
+
+
 class LocalMatchTests(unittest.TestCase):
     def test_restricted_ground_match_and_out_of_window_refusal(self):
         import cv2
