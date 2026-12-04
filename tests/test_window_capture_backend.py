@@ -1,5 +1,6 @@
 """Window capture contract tests, with fake native callbacks (no game needed)."""
 from types import SimpleNamespace
+import threading
 import unittest
 from unittest.mock import Mock, patch
 
@@ -15,7 +16,9 @@ class WindowFrameTests(unittest.TestCase):
         self.geometry = ((260, 180), (101, 231), (100, 200, 362, 412))
         self.sessions = []
         self.source = WindowFrameSource(capture_factory=self.capture, geometry=lambda _: self.geometry,
-                                        clock=lambda: self.now)
+                                        clock=lambda: self.now, native_clock=lambda: self.native_now)
+        self.source.bind_target_check(lambda _: True)
+        self.native_now = 1
         self.addCleanup(self.source.close)
 
     def capture(self, **options):
@@ -29,6 +32,8 @@ class WindowFrameTests(unittest.TestCase):
         return self.source.read(hwnd, size, box)
 
     def push(self, timespan, *, size=(262, 212), color=(33, 77, 211, 255), index=-1):
+        if timespan < 1_000:
+            self.native_now = timespan
         w, h = size
         bgra = np.zeros((h, w, 4), dtype='uint8')
         bgra[:, :, 3] = 255
@@ -36,6 +41,101 @@ class WindowFrameTests(unittest.TestCase):
         frame = SimpleNamespace(width=w, height=h, timespan=timespan, frame_buffer=bgra)
         self.sessions[index].events['on_frame_arrived'](frame, None)
         bgra[:] = 0  # mapped pixels must not survive the callback by reference
+
+    def test_background_geometry_change_retires_and_never_restarts_session(self):
+        self.source._confirm_target = lambda hwnd: False
+        with self.assertRaises(ValueError):
+            self.read()
+        self.assertEqual(len(self.sessions), 0)
+        self.source._confirm_target = lambda hwnd: True
+        with self.assertRaises(ValueError):
+            self.read()
+        self.source._confirm_target = lambda hwnd: False
+        self.push(12)
+        self.read()
+        generation = self.source.generation
+        self.geometry = ((260, 180), (101, 231), (99, 200, 363, 412))
+        with self.assertRaises(ValueError):
+            self.read()
+        self.assertTrue(generation.is_set())
+        self.assertEqual(len(self.sessions), 1)
+
+    def test_callback_cannot_publish_a_pre_session_or_delayed_native_frame(self):
+        self.source._native_clock = lambda: round((self.now + 90.) * 10_000_000)
+        with self.assertRaises(ValueError):
+            self.read()
+        self.now = 11.
+        self.push(999_000_000)  # pre-session and over a second before receipt
+        with self.assertRaises(ValueError):
+            self.read()
+        self.push(1_008_000_000)  # 10.8 at acquisition; 11 at receipt
+        self.assertAlmostEqual(self.read()[1], 10.8)
+        self.now = 12.
+        self.push(1_012_000_000)  # over MAX_FRAME_AGE despite a fresh receipt
+        with self.assertRaises(ValueError):
+            self.read()
+
+    def test_stop_during_start_prevents_callback_access_to_pixel_buffer(self):
+        stop = self.source._stop = threading.Event()
+        observed = []
+        class Frame:
+            width, height, timespan = 262, 212, 12
+            @property
+            def frame_buffer(self):
+                observed.append('pixel read')
+                return np.ones((212, 262, 4), dtype='uint8')
+        def capture(**options):
+            session = self.capture(**options)
+            def start():
+                stop.set()
+                session.events['on_frame_arrived'](Frame(), None)
+                return session.control
+            session.start_free_threaded = start
+            return session
+        self.source._factory = capture
+        with self.assertRaises(ValueError):
+            self.read()
+        self.assertEqual(observed, [])
+        self.sessions[0].control.stop.assert_called_once_with()
+
+    def test_healthy_empty_slot_expires_without_resetting_session(self):
+        from window_capture import NoNewWindowFrame
+        with self.assertRaises(ValueError):
+            self.read()
+        self.push(12)
+        self.read()
+        generation = self.source.generation
+        with self.assertRaises(NoNewWindowFrame):
+            self.read()
+        self.now += 1.
+        with self.assertRaises(ValueError) as expired:
+            self.read()
+        self.assertNotIsInstance(expired.exception, NoNewWindowFrame)
+        self.assertFalse(generation.is_set())
+        self.assertEqual(len(self.sessions), 1)
+
+    def test_callback_during_unapproved_start_does_not_copy(self):
+        fg, observed = [True], []
+        self.source.bind_target_check(lambda _: fg[0])
+        class Frame:
+            width, height, timespan = 262, 212, 12
+            @property
+            def frame_buffer(self):
+                observed.append('pixel read')
+                return np.ones((212, 262, 4), dtype='uint8')
+        def capture(**options):
+            session = self.capture(**options)
+            def start():
+                fg[0] = False
+                self.native_now = 12
+                session.events['on_frame_arrived'](Frame(), None)
+                return session.control
+            session.start_free_threaded = start
+            return session
+        self.source._factory = capture
+        with self.assertRaises(ValueError):
+            self.read()
+        self.assertEqual(observed, [])
 
     def test_target_roi_and_callback_timestamp(self):
         with self.assertRaises(ValueError):
@@ -113,6 +213,54 @@ class WindowFrameTests(unittest.TestCase):
 
 @unittest.skipUnless(overlay.WINDOWS, 'Windows source selector')
 class LiveSelectorTests(unittest.TestCase):
+    def test_empty_slot_preserves_window_backend_but_mapping_failure_falls_back(self):
+        import window_capture as wgc
+        rgb = np.full((40, 40, 3), 9, dtype='uint8')
+        window = Mock(generation=None, arrival_epoch=None, closed_hwnd=None)
+        with patch.object(overlay, 'foreground', return_value=77), \
+             patch.object(overlay, '_window_title', return_value='Test Game'), \
+             patch.object(overlay, '_client_geometry', return_value=((800, 450), (100, 200))), \
+             patch.object(overlay, '_check_crop_visibility'), patch.object(overlay, '_grab_roi', return_value=rgb) as screen, \
+             patch.object(overlay.time, 'monotonic', return_value=10.5), \
+             patch.object(overlay, '_validate_capture', side_effect=[None, ValueError('DWM changed'), None]):
+            source = overlay.LiveSource((0, 0, 40, 40), 'Test Game', False, window_source=window)
+            self.addCleanup(source.close)
+            window.read.side_effect = [(rgb, 10.), wgc.NoNewWindowFrame('empty'), (rgb, 10.25)]
+            source.read(())
+            with self.assertRaises(wgc.NoNewWindowFrame):
+                source.read(())
+            screen.assert_not_called()
+            self.assertEqual(source.capture_context.backend, 'window')
+            source.read(())
+            self.assertEqual(source.capture_context.backend, 'screen')
+            screen.assert_called_once()
+
+    def test_matching_retires_generation_on_dwm_only_geometry_change(self):
+        import queue
+        import sys
+        import window_capture as wgc
+        geometry = ((800, 450), (100, 200), (99, 169, 901, 651))
+        current = [geometry]
+        generation = wgc.WindowGeneration(77, geometry, lambda _: current[0])
+        context = overlay.CaptureContext(77, (800, 450), (100, 200, 140, 240), (100, 200),
+                                         'window', generation)
+        tracker, stop, results = Mock(), Mock(), queue.Queue(1)
+        stop.is_set.side_effect = [False, True]
+        source = Mock(capture_context=context, arrival_epoch=None)
+        source.read.return_value = np.ones((40, 40, 3), dtype='uint8'), 10.
+        def update(rgb, timestamp, *, validate):
+            current[0] = (*geometry[:2], (98, 169, 901, 651))
+            validate()
+            return (12, 13), True, 8
+        tracker.update.side_effect = update
+        with patch.object(overlay.time, 'monotonic', return_value=10.1), \
+             patch.object(overlay, 'LiveSource', return_value=source), \
+             patch.dict(sys.modules, vision=SimpleNamespace(Tracker=lambda: tracker, ROI=(0, 0, 40, 40))):
+            overlay._tracking_worker({}, {'excluded': ()}, stop, results, (100, 100))
+        self.assertTrue(generation.is_set())
+        self.assertFalse(results.get_nowait().trusted)
+        tracker.reset_tracking.assert_called_once_with()
+
     def test_window_frame_older_than_published_screen_is_not_replayed(self):
         rgb = np.full((40, 40, 3), 9, dtype='uint8')
         window = Mock(generation=None, arrival_epoch=None)

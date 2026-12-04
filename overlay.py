@@ -16,7 +16,7 @@ from PIL import Image, ImageOps, ImageTk
 
 from navigation_session import NavigationSession, visible_route
 from routes import ROUTE_FOLLOWING
-from window_capture import MAX_FRAME_AGE, WindowFrameSource
+from window_capture import MAX_FRAME_AGE, NoNewWindowFrame, WindowFrameSource, WindowGeneration
 
 
 DEFAULT_KEYS = dict(done='F6', skip='F7', undo='F8', interact='F9', view='F10', hide='F11', close='F12')
@@ -265,7 +265,7 @@ class CaptureContext(NamedTuple):
     box: tuple[int, int, int, int]
     origin: tuple[int, int]
     backend: str = 'screen'
-    generation: threading.Event | None = None  # set when the native session is retired
+    generation: WindowGeneration | None = None  # set when the native session is retired
 
 
 class CaptureFocus:
@@ -316,10 +316,14 @@ def _validate_capture(context, excluded):
     try:
         if context.backend == 'screen' and foreground() != context.handle:
             raise ValueError('已暂停 · 请切回游戏')
-        if context.generation is not None and context.generation.is_set():
-            raise ValueError('取景已更新 · 正在重新定位')
-        size, origin = _client_geometry(context.handle)
+        if context.generation is not None:
+            context.generation.validate()
+            size, origin = context.generation.geometry[:2]
+        else:
+            size, origin = _client_geometry(context.handle)
         if size != context.size or origin != context.origin:
+            if context.generation is not None:
+                context.generation.set()
             raise ValueError('取景已更新 · 正在重新定位')
         if context.backend == 'screen':
             _check_crop_visibility(context, excluded)
@@ -338,6 +342,8 @@ class LiveSource:
         self.handle = self.size = self.capture_context = self.arrival_epoch = None
         self.window_source = window_source
         self.focus = focus
+        if window_source is not None:
+            window_source.bind_target_check(self._confirm_foreground_target)
         self._last_stamp = -math.inf
         if not WINDOWS:
             raise ValueError('实机捕获需要 Windows')
@@ -345,12 +351,17 @@ class LiveSource:
         if set_capture_dpi:
             set_capture_dpi(-4)
 
+    def _confirm_foreground_target(self, hwnd):
+        if not hwnd or foreground() != hwnd:
+            return False
+        title = _window_title(hwnd).casefold()
+        return any(t.casefold() in title for t in self.title) and foreground() == hwnd
+
     def read(self, excluded):
-        self.capture_context = self.arrival_epoch = None
+        self.arrival_epoch = None
         active = foreground()
         epoch = self.focus.observe(active) if self.focus is not None and active else None
-        title = _window_title(active).casefold()
-        in_game = any(t.casefold() in title for t in self.title) and foreground() == active
+        in_game = self._confirm_foreground_target(active)
         if (self.window_source is not None and self.handle is not None
                 and self.window_source.closed_hwnd == self.handle):
             # Do not reopen a closed HWND in the background (the number may be reused).
@@ -375,19 +386,21 @@ class LiveSource:
         left, top = origin_x+x, origin_y+y
         context = CaptureContext(handle, size, (left, top, left+w, top+h), (origin_x, origin_y))
         if self.window_source is not None:
-            if in_game and self.window_source.closed_hwnd == handle:
-                self.window_source.allow_foreground_reopen(handle)
             try:
+                if in_game and self.window_source.closed_hwnd == handle:
+                    self.window_source.allow_foreground_reopen(handle)
                 rgb, captured_at = self.window_source.read(handle, size, (x, y, x+w, y+h))
                 if captured_at <= self._last_stamp:
                     raise ValueError('窗口取景暂无新画面')
-            except ValueError:
+                window_context = context._replace(backend='window', generation=self.window_source.generation)
+                _validate_capture(window_context, excluded)
+            except NoNewWindowFrame:
+                raise
+            except (OSError, ValueError):
                 if not in_game:
                     raise
             else:
-                context = context._replace(backend='window', generation=self.window_source.generation)
-                _validate_capture(context, excluded)
-                self.capture_context = context
+                self.capture_context = window_context
                 self.arrival_epoch = self.window_source.arrival_epoch
                 self._last_stamp = captured_at
                 return rgb, captured_at
@@ -716,7 +729,7 @@ def _tracking_worker(settings, shared, stop, results, map_size, *, terrain_mask_
         if video:
             source = ReplaySource(video, roi)
         else:
-            window_source = WindowFrameSource(focus=focus.observe if focus is not None else None)
+            window_source = WindowFrameSource(focus=focus.observe if focus is not None else None, stop=stop)
             source = LiveSource(roi, settings.get('game_title'), settings.get('roi_auto', roi == tuple(ROI)),
                                 window_source=window_source, focus=focus)
         area = settings.get('susu_area')
@@ -783,6 +796,9 @@ def _tracking_worker(settings, shared, stop, results, map_size, *, terrain_mask_
                 else:
                     lost = start if lost is None else lost
                     publish(None, '定位中 · 请重新校准' if start-lost >= 3 else '定位中', votes)
+            except NoNewWindowFrame:
+                # No publication or tracker reset: the HUD independently expires its last frame.
+                pass
             except EOFError:
                 publish(None, '回放结束', 0)
                 break

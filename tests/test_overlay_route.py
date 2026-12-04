@@ -465,6 +465,23 @@ class RouteHudTest(unittest.TestCase):
             self.assertIsNone(focus.observe(10, 49))
             self.assertIsNotNone(focus.observe(10, 51))
 
+    @unittest.skipUnless(overlay.WINDOWS, 'Windows capture')
+    def test_hud_rejects_dwm_only_change_after_publication(self):
+        import window_capture as wgc
+        self.start_tick()
+        nav = self.nav
+        geometry = ((800, 450), (100, 200), (99, 169, 901, 651))
+        generation = wgc.WindowGeneration(10, geometry)
+        context = overlay.CaptureContext(10, geometry[0], (105, 205, 145, 245), geometry[1],
+                                         'window', generation)
+        with patch.object(overlay.time, 'monotonic', return_value=10.), \
+             patch.object(wgc, '_physical_geometry', return_value=(*geometry[:2], (98, 169, 901, 651))):
+            nav.results.put(overlay.TrackingResult((300, 200), '已定位', 4, 9.9, True, 9.9, 1, context=context))
+            nav._tick()
+        self.assertTrue(generation.is_set())
+        self.assertEqual(nav.position, (200, 200))
+        self.assertNotEqual(nav.status, '已定位')
+
     def test_worker_resets_before_matching_on_new_backend_and_invalid_sample(self):
         rgb = overlay.np.full((40, 40, 3), 7, dtype='uint8')
         screen = overlay.CaptureContext(10, (800, 450), (20, 20, 60, 60), (0, 0))
