@@ -258,7 +258,7 @@ class RouteHudTest(unittest.TestCase):
                 source = Mock()
                 source.read.side_effect = [(rgb, 0), (rgb, .25), ValueError('取景已更新'), (rgb, .75)]
                 stop = Mock()
-                stop.is_set.side_effect = [False]*4 + [True]
+                stop.is_set.side_effect = lambda: stop.wait.call_count >= 4
                 tracker = Mock()
                 tracker.update.side_effect = [((8, 9), True, 4), ((8, 9), False, 1), ((8, 9), False, 0), ((9, 10), True, 5)]
                 results = queue.Queue(maxsize=1)
@@ -282,7 +282,7 @@ class RouteHudTest(unittest.TestCase):
         source = Mock(capture_context=context)
         source.read.side_effect = [(plain, 0), (marked, .25)]
         stop = Mock()
-        stop.is_set.side_effect = [False, False, True]
+        stop.is_set.side_effect = lambda: stop.wait.call_count >= 2
         tracker = Mock()
         tracker.update.return_value = (90, 90), True, 8
         modules = {'vision': SimpleNamespace(Tracker=lambda: tracker, ROI=(55, 33, 180, 180))}
@@ -317,7 +317,7 @@ class RouteHudTest(unittest.TestCase):
                 source.read.return_value = rgb, 0
                 live.return_value = replay.return_value = source
                 stop = Mock()
-                stop.is_set.side_effect = [False, True]
+                stop.is_set.side_effect = lambda: stop.wait.call_count >= 1
                 tracker.reset_mock()
                 overlay._tracking_worker(settings, {'excluded': ()}, stop, queue.Queue(1), (180, 180))
                 tracker.update.assert_called_once()
@@ -331,7 +331,7 @@ class RouteHudTest(unittest.TestCase):
         source = Mock()
         source.read.side_effect = zip(frames, (0, .25, .5, .75, 1, 1.25))
         stop = Mock()
-        stop.is_set.side_effect = [False]*6 + [True]
+        stop.is_set.side_effect = lambda: stop.wait.call_count >= 6
         indexes, received = [], []
         def update(_rgb, _time, *, terrain_mask=None):
             received.append(terrain_mask)
@@ -354,7 +354,7 @@ class RouteHudTest(unittest.TestCase):
         source = Mock(capture_context=None)
         source.read.side_effect = zip(frames, (0, .25, .5, .75, 1, 1.25))
         stop = Mock()
-        stop.is_set.side_effect = [False]*6 + [True]
+        stop.is_set.side_effect = lambda: stop.wait.call_count >= 6
         tracker = Mock()
         tracker.update.return_value = (300, 200), True, 4
         indexes = []
@@ -482,6 +482,24 @@ class RouteHudTest(unittest.TestCase):
         self.assertEqual(nav.position, (200, 200))
         self.assertNotEqual(nav.status, '已定位')
 
+    def test_stop_during_inflight_window_match_prevents_result_publication(self):
+        stop, results = threading.Event(), queue.Queue(1)
+        context = overlay.CaptureContext(10, (800, 450), (20, 20, 60, 60), (0, 0), 'window')
+        source = Mock(capture_context=context, arrival_epoch=None)
+        source.read.return_value = overlay.np.ones((40, 40, 3), dtype='uint8'), 10.
+        tracker = Mock()
+        def update(*args, **kwargs):
+            stop.set()
+            return (8, 9), True, 4
+        tracker.update.side_effect = update
+        with patch.dict(sys.modules, vision=SimpleNamespace(Tracker=lambda: tracker, ROI=(0, 0, 40, 40))), \
+             patch.object(overlay, 'LiveSource', return_value=source), patch.object(overlay, '_validate_capture'), \
+             patch.object(overlay.time, 'monotonic', return_value=10.1):
+            overlay._tracking_worker({}, {'excluded': ()}, stop, results, (100, 100))
+        tracker.update.assert_called_once()
+        source.close.assert_called_once_with()
+        self.assertTrue(results.empty())
+
     def test_worker_resets_before_matching_on_new_backend_and_invalid_sample(self):
         rgb = overlay.np.full((40, 40, 3), 7, dtype='uint8')
         screen = overlay.CaptureContext(10, (800, 450), (20, 20, 60, 60), (0, 0))
@@ -506,7 +524,7 @@ class RouteHudTest(unittest.TestCase):
                        (10.75, None), (11., screen._replace(backend='window'))])
         source.read.side_effect = read
         source.arrival_epoch = None
-        stop.is_set.side_effect = [False]*5 + [True]
+        stop.is_set.side_effect = lambda: stop.wait.call_count >= 5
         results = queue.Queue(1)
         stop.wait.side_effect = lambda _: published.append(results.get_nowait())
         with patch.dict(sys.modules, vision=SimpleNamespace(Tracker=Tracker, ROI=(0, 0, 40, 40))), \

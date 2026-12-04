@@ -125,22 +125,23 @@ class WindowFrameSource:
                 return
             receipt = self._clock()
             received_native = self._native_clock()
+            native_stamp = frame.timespan
+            skew = (received_native - native_stamp) / 10_000_000
+            if not -MAX_QPC_LEAD <= skew < MAX_FRAME_AGE:
+                return  # An invalid clock sample must not poison this generation's watermark.
             with self._lock:
-                if (self._token is not token or token.is_set() or frame.timespan < start_native
-                        or frame.timespan <= self._native_time):
+                if (self._token is not token or token.is_set() or native_stamp < start_native
+                        or native_stamp <= self._native_time):
                     return
-                self._native_time = frame.timespan
+                self._native_time = native_stamp
                 self._latest = None
             sample = None
             try:
-                skew = (received_native - frame.timespan) / 10_000_000
-                if not -MAX_QPC_LEAD <= skew < MAX_FRAME_AGE:
-                    return
                 captured = receipt - max(0., skew)
                 token.validate()
                 if (frame.height, frame.width) != shape or self._stopped():
                     return
-                epoch = self._focus(hwnd, min(frame.timespan, received_native)) if self._focus is not None else None
+                epoch = self._focus(hwnd, min(native_stamp, received_native)) if self._focus is not None else None
                 if self._stopped() or token.is_set():
                     return
                 bgra = frame.frame_buffer
@@ -154,7 +155,7 @@ class WindowFrameSource:
             finally:
                 with self._lock:
                     if (self._token is token and not token.is_set() and not self._stopped()
-                            and self._native_time == frame.timespan):
+                            and self._native_time == native_stamp):
                         self._latest = sample
                         self._healthy = sample[1:3] if sample is not None else None
 

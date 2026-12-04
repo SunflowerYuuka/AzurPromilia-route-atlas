@@ -49,7 +49,7 @@ class WindowCapture(unittest.TestCase):
                 patches.enter_context(patch.dict(sys.modules, vision=SimpleNamespace(
                     Tracker=lambda: SimpleNamespace(update=update), ROI=(0, 0, 40, 40))))
                 stop, results = Mock(), queue.Queue(maxsize=1)
-                stop.is_set.side_effect = [False, True]
+                stop.is_set.side_effect = lambda: stop.wait.call_count >= 1
                 overlay._tracking_worker({'game_title': 'Test Game', 'roi_auto': False}, {'excluded': ()}, stop, results, (50, 50))
                 result = results.get_nowait()
                 self.assertFalse(result.trusted)

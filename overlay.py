@@ -335,13 +335,14 @@ def _validate_capture(context, excluded):
 
 
 class LiveSource:
-    def __init__(self, roi, title, auto_scale=True, *, window_source=None, focus=None):
+    def __init__(self, roi, title, auto_scale=True, *, window_source=None, focus=None, stop=None):
         self.roi = roi
         self.auto_scale = auto_scale
         self.title = [str(title)] if title else ['蓝色星原', 'Azur Promilia', 'AzurPromilia']
         self.handle = self.size = self.capture_context = self.arrival_epoch = None
         self.window_source = window_source
         self.focus = focus
+        self.stop = stop
         if window_source is not None:
             window_source.bind_target_check(self._confirm_foreground_target)
         self._last_stamp = -math.inf
@@ -357,7 +358,12 @@ class LiveSource:
         title = _window_title(hwnd).casefold()
         return any(t.casefold() in title for t in self.title) and foreground() == hwnd
 
+    def _check_running(self):
+        if self.stop is not None and self.stop.is_set():
+            raise ValueError('取景已停止')
+
     def read(self, excluded):
+        self._check_running()
         self.arrival_epoch = None
         active = foreground()
         epoch = self.focus.observe(active) if self.focus is not None and active else None
@@ -400,16 +406,20 @@ class LiveSource:
                 if not in_game:
                     raise
             else:
+                self._check_running()
                 self.capture_context = window_context
                 self.arrival_epoch = self.window_source.arrival_epoch
                 self._last_stamp = captured_at
                 return rgb, captured_at
+        self._check_running()
         if not in_game or foreground() != handle:
             raise ValueError('已暂停 · 请切回游戏')
         _check_crop_visibility(context, excluded)
+        self._check_running()
         rgb = _grab_roi(left, top, w, h)
         captured_at = time.monotonic()
         _validate_capture(context, excluded)
+        self._check_running()
         self.capture_context = context
         self._last_stamp = captured_at
         if epoch is not None and self.focus.observe(handle) == epoch:
@@ -697,6 +707,8 @@ def _tracking_worker(settings, shared, stop, results, map_size, *, terrain_mask_
 
     def publish(pos, status, votes, trusted=False, *, independent=True, context=None, heading=None, arrival_epoch=None):
         nonlocal sequence
+        if stop.is_set():
+            return
         sequence += 1
         result = TrackingResult(pos, status, votes, sample_start, trusted, captured_at, sequence,
                                 independent, context, heading, arrival_epoch)
@@ -731,7 +743,7 @@ def _tracking_worker(settings, shared, stop, results, map_size, *, terrain_mask_
         else:
             window_source = WindowFrameSource(focus=focus.observe if focus is not None else None, stop=stop)
             source = LiveSource(roi, settings.get('game_title'), settings.get('roi_auto', roi == tuple(ROI)),
-                                window_source=window_source, focus=focus)
+                                window_source=window_source, focus=focus, stop=stop)
         area = settings.get('susu_area')
         _, sample_interval = tracking_profile(area, os.environ, replay=bool(video))
         if area:
@@ -803,6 +815,8 @@ def _tracking_worker(settings, shared, stop, results, map_size, *, terrain_mask_
                 publish(None, '回放结束', 0)
                 break
             except (OSError, ValueError) as exc:
+                if stop.is_set():
+                    break
                 # Invalid samples drop the lock and any pending asynchronous proposal.
                 if previous_context is not None and previous_context.backend == 'window':
                     tracker.reset_tracking()

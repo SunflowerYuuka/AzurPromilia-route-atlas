@@ -168,7 +168,7 @@ class SymbolsTest(unittest.TestCase):
         source.capture_context = (overlay.CaptureContext(10, (1920, 1080), (55, 33, 235, 213), (0, 0))
                                   if context else None)
         source.read.side_effect = frames
-        stop.is_set.side_effect = [False]*len(frames) + [True]
+        stop.is_set.side_effect = lambda: stop.wait.call_count >= len(frames)
         stop.wait.side_effect = lambda _: published.append(results.get_nowait())
         def update(_rgb, _stamp, *, validate=None, **_options):
             if validate is not None:
@@ -222,7 +222,7 @@ class SymbolsTest(unittest.TestCase):
         source = Mock()
         source.read.return_value = self.frame, 0
         stop = Mock()
-        stop.is_set.side_effect = [False, True]
+        stop.is_set.side_effect = lambda: stop.wait.call_count >= 1
         modules = {'vision': SimpleNamespace(Tracker=lambda: SimpleNamespace(update=lambda *_: ((8, 9), True, 4)),
                                              ROI=(0, 0, 180, 180))}
         with patch.dict(sys.modules, modules), patch.object(overlay, 'ReplaySource', return_value=source), \
@@ -239,7 +239,7 @@ class SymbolsTest(unittest.TestCase):
                 source = Mock()
                 source.read.return_value = self.frame, 0
                 stop = Mock()
-                stop.is_set.side_effect = [False, True]
+                stop.is_set.side_effect = lambda: stop.wait.call_count >= 1
                 def update(rgb, _time):
                     self.assertIs(rgb, self.frame)
                     return (8, 9), True, 4

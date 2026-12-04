@@ -98,6 +98,19 @@ class WindowFrameTests(unittest.TestCase):
         self.assertEqual(observed, [])
         self.sessions[0].control.stop.assert_called_once_with()
 
+    def test_future_native_callback_cannot_replace_or_poison_current_generation(self):
+        self.source._native_clock = lambda: 100_000_000
+        with self.assertRaises(ValueError):
+            self.read()
+        self.push(100_000_000)
+        self.push(900_000_000)
+        self.read()  # invalid future callback must not clear the valid slot
+        self.source._native_clock = lambda: 100_100_000
+        self.now += .01
+        self.push(100_100_000)
+        self.assertAlmostEqual(self.read()[1], 10.01)
+        self.assertEqual(len(self.sessions), 1)
+
     def test_healthy_empty_slot_expires_without_resetting_session(self):
         from window_capture import NoNewWindowFrame
         with self.assertRaises(ValueError):
@@ -213,6 +226,36 @@ class WindowFrameTests(unittest.TestCase):
 
 @unittest.skipUnless(overlay.WINDOWS, 'Windows source selector')
 class LiveSelectorTests(unittest.TestCase):
+    def test_stop_during_wgc_startup_does_not_grab_legacy_screen(self):
+        import queue
+        import sys
+        import window_capture as wgc
+        stop, results = threading.Event(), queue.Queue(1)
+        tracker = Mock()
+        class Capture:
+            def event(self, fn):
+                pass
+
+            def start_free_threaded(self):
+                stop.set()
+                return Mock()
+
+        geometry = ((800, 450), (100, 200), (99, 169, 901, 651))
+        with patch.object(overlay, 'foreground', return_value=77), \
+             patch.object(overlay, '_window_title', return_value='Test Game'), \
+             patch.object(overlay, '_client_geometry', return_value=geometry[:2]), \
+             patch.object(overlay, '_check_crop_visibility'), \
+             patch.object(overlay, '_grab_roi', return_value=np.ones((40, 40, 3), dtype='uint8')) as screen, \
+             patch.object(overlay, 'WindowFrameSource', side_effect=lambda **kw: wgc.WindowFrameSource(
+                 capture_factory=lambda **_: Capture(), geometry=lambda _: geometry, **kw)), \
+             patch.dict(sys.modules, vision=SimpleNamespace(Tracker=lambda: tracker, ROI=(0, 0, 40, 40))):
+            with patch.object(stop, 'wait', side_effect=lambda _: stop.set()):
+                overlay._tracking_worker({'game_title': 'Test Game', 'roi': (0, 0, 40, 40), 'roi_auto': False},
+                                         {'excluded': ()}, stop, results, (100, 100))
+        screen.assert_not_called()
+        self.assertTrue(results.empty(), list(results.queue))
+        tracker.update.assert_not_called()
+
     def test_empty_slot_preserves_window_backend_but_mapping_failure_falls_back(self):
         import window_capture as wgc
         rgb = np.full((40, 40, 3), 9, dtype='uint8')
@@ -245,7 +288,7 @@ class LiveSelectorTests(unittest.TestCase):
         context = overlay.CaptureContext(77, (800, 450), (100, 200, 140, 240), (100, 200),
                                          'window', generation)
         tracker, stop, results = Mock(), Mock(), queue.Queue(1)
-        stop.is_set.side_effect = [False, True]
+        stop.is_set.side_effect = lambda: stop.wait.call_count >= 1
         source = Mock(capture_context=context, arrival_epoch=None)
         source.read.return_value = np.ones((40, 40, 3), dtype='uint8'), 10.
         def update(rgb, timestamp, *, validate):
