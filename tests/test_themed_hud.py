@@ -15,14 +15,22 @@ class Canvas:
         self.serial = 0
         self.options = options
 
-    def winfo_width(self): return 240
-    def winfo_height(self): return 160
+    width, height = 240, 160
+
+    def winfo_width(self): return self.width
+    def winfo_height(self): return self.height
     def pack(self, **options): pass
     def bind(self, *args, **options): pass
     def configure(self, **options): self.options.update(options)
     def delete(self, tag):
-        assert tag == 'all'
-        self.items.clear()
+        if tag == 'all':
+            self.items.clear()
+        else:
+            del self.items[tag]
+
+    def coords(self, item, *coords):
+        kind, _, options = self.items[item]
+        self.items[item] = (kind, coords, options)
 
     def _add(self, kind, coords, options):
         self.serial += 1
@@ -122,6 +130,39 @@ class ThemedHudTest(unittest.TestCase):
                 self.assertGreaterEqual(x1, 0)
                 self.assertLess(x2, min(shapes['act:close'][0][::2]))
         self.assertEqual(len(set(lights)), 3)
+
+    def test_narrow_hud_keeps_actionable_status_before_diagnostics(self):
+        _, nav = self.navigator()
+        for status, instruction in (
+            ('取景已更新 · 正在重新定位', '正在重新定位'),
+            ('已暂停 · 窗口过小或取景越界，请调整窗口或导航设置', '请调整窗口或导航设置'),
+        ):
+            with self.subTest(status=status):
+                nav.status = status
+                nav._draw()
+                rows = [(coords[1], options['text']) for kind, coords, options in nav.canvas.items.values()
+                        if kind == 'text' and 'hud:status' in options.get('tags', ())]
+                visible = ''.join(text for _, text in sorted(rows))
+                self.assertIn(status.split(' · ')[0], visible)
+                self.assertIn(instruction, visible)
+                diagnostics = [coords[1] for kind, coords, options in nav.canvas.items.values()
+                               if kind == 'text' and 'hud:diagnostic' in options.get('tags', ())]
+                if diagnostics:
+                    self.assertLess(max(y for y, _ in rows), min(diagnostics))
+
+    def test_view_shortcut_retains_full_text_without_overlapping_action(self):
+        _, nav = self.navigator()
+        nav.keys['view'] = 'Ctrl+F10'
+        canvas = nav.canvas
+        for width, height in ((240, 160), (360, 300)):
+            with self.subTest(width=width):
+                canvas.width, canvas.height = width, height
+                nav._draw()
+                texts = canvas.texts()
+                self.assertIn('Ctrl+F10', texts)
+                label = next(text for text in texts if text.startswith('已到达 · 查看参考图'))
+                self.assertLess(canvas.bbox(texts[label])[2], canvas.bbox(texts['Ctrl+F10'])[0])
+                self.assertLess(canvas.bbox(texts['Ctrl+F10'])[2], width)
 
     def test_lamps_and_status_text_contrast_with_each_theme_header(self):
         def luminance(color):

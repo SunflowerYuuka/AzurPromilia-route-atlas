@@ -925,7 +925,7 @@ def _hud_text(canvas, x, y, text, width, *, backing=None, **style):
     text = ' '.join(str(text).splitlines())
     item = canvas.create_text(x, y, text=text, **{'font': HUD_FONT, 'anchor': 'w', **style})
     bounds = canvas.bbox(item)
-    if isinstance(bounds, tuple) and bounds[2] - bounds[0] > width:
+    if width is not None and isinstance(bounds, tuple) and bounds[2] - bounds[0] > width:
         low, high = 0, len(text)
         while low < high:
             mid = (low + high + 1) // 2
@@ -944,6 +944,7 @@ def _hud_text(canvas, x, y, text, width, *, backing=None, **style):
         x1, y1, x2, y2 = bounds
         plate = canvas.create_rectangle(x1-3, y1-1, x2+3, y2+1, fill=backing, outline='')
         canvas.tag_lower(plate, item)
+    return bounds
 
 
 def _clip_ray(cx, cy, tx, ty, w, h):
@@ -1359,12 +1360,31 @@ class Navigator:
             else:
                 c.create_oval(cx-6, cy-6, cx+6, cy+6, fill=HUD_ICE if trusted else '#a8b1c4', outline='#16324c', width=2)
         palette = theme_manager(self.root).current
-        c.create_rectangle(0, 0, w, 54, fill=palette.heading, outline='')
-        c.create_rectangle(0, 53, w, 54, fill=palette.line, outline='')
+        close_width = 62 if self.interactive else 0
+        status_width = w-31-close_width
+        status_style = dict(fill=palette.heading_text, tags=('hud:status',))
+        header = c.create_rectangle(0, 0, w, 54, fill=palette.heading, outline='')
         c.create_rectangle(8, 6, 17, 15, fill=HUD_LAMPS[lamp], outline=palette.heading_text,
                            tags=('hud:status-light',))
-        close_width = 62 if self.interactive else 0
-        _hud_text(c, 23, 11, status, w-31-close_width, fill=palette.heading_text, tags=('hud:status',))
+        primary, _, reason = status.partition(' · ')
+        status_item = c.create_text(23, 11, text=' '.join(status.splitlines()),
+                                    font=HUD_FONT, anchor='w', **status_style)
+        bounds = c.bbox(status_item)
+        reason_rows = 0
+        if isinstance(bounds, tuple) and bounds[2] - bounds[0] > status_width:
+            c.delete(status_item)
+            _hud_text(c, 23, 11, primary, status_width, **status_style)
+            if reason:
+                # Keep short actionable clauses on their own rows before any telemetry.
+                problem, separator, instruction = reason.partition('，')
+                _hud_text(c, 8, 27, problem, w-16, **status_style)
+                reason_rows = 1
+                if separator:
+                    _hud_text(c, 8, 43, instruction, w-16, **status_style)
+                    reason_rows += 1
+        title_y = 43 + max(0, reason_rows - 1) * 16
+        c.coords(header, 0, 0, w, title_y+11)
+        c.create_rectangle(0, title_y+10, w, title_y+11, fill=palette.line, outline='')
 
         replay = bool(self.settings.get('video'))
         engine, _ = tracking_profile(self.settings.get('susu_area'), os.environ, replay=replay)
@@ -1387,14 +1407,15 @@ class Navigator:
             details.append(f'{self.votes} 票')
         if trusted and self.metrics['hz']:
             details.append(f'{self.metrics["hz"]:.1f} Hz · 端到端P95 {self.metrics["p95_ms"]:.0f} ms')
-        _hud_text(c, 8, 27, ' · '.join(details), w-16, fill=palette.heading_text, tags=('hud:diagnostic',))
+        if not reason_rows:
+            _hud_text(c, 8, 27, ' · '.join(details), w-16, fill=palette.heading_text, tags=('hud:diagnostic',))
         if target:
             hint = symbols.get(target.get('id'), {}).get('level_hint', '')
             title = ' '.join(part for part in (hint, target['name']) if part)
             label = f'{i+1}/{len(points)}   {title}'
         else:
             label = '路线已完成'
-        _hud_text(c, 8, 43, label, w-16, fill=palette.heading_text, font=HUD_TITLE)
+        _hud_text(c, 8, title_y, label, w-16, fill=palette.heading_text, font=HUD_TITLE)
         if self.interactive:
             _hud_action(c, (w-close_width, 2, w-2, 21), palette, 'close')
             _hud_text(c, w-8, 11, '退出 ×', close_width-10, anchor='e', fill=palette.ink, tags=('act:close',))
@@ -1402,9 +1423,11 @@ class Navigator:
         if arrived:
             view_tag = ('act:view',)
             _hud_action(c, (3, h-54, w-3, h-24), palette, 'view', primary=True)
+            shortcut = _hud_text(c, w-10, h-39, self.keys['view'], None, anchor='e',
+                                 fill=palette.accent_text, tags=view_tag)
+            label_right = shortcut[0] - 5 if isinstance(shortcut, tuple) else w-15
             _hud_text(c, 12, h-39, f'已到达 · 查看参考图（{len(target["images"])}）',
-                      w-69, fill=palette.accent_text, tags=view_tag)
-            _hud_text(c, w-10, h-39, self.keys['view'], 43, anchor='e', fill=palette.accent_text, tags=view_tag)
+                      label_right-12, fill=palette.accent_text, tags=view_tag)
         c.create_rectangle(0, h-24, w, h, fill=palette.heading, outline=palette.line)
         _hud_action(c, (3, h-22, w-3, h-2), palette, 'interact')
         feedback = self.feedback if now < self.feedback_until else ''
