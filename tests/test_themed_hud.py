@@ -136,6 +136,7 @@ class ThemedHudTest(unittest.TestCase):
         for status, instruction in (
             ('取景已更新 · 正在重新定位', '正在重新定位'),
             ('已暂停 · 窗口过小或取景越界，请调整窗口或导航设置', '请调整窗口或导航设置'),
+            ('小地图取景超出录像画面，请重新设置', '请重新设置'),
         ):
             with self.subTest(status=status):
                 nav.status = status
@@ -143,7 +144,7 @@ class ThemedHudTest(unittest.TestCase):
                 rows = [(coords[1], options['text']) for kind, coords, options in nav.canvas.items.values()
                         if kind == 'text' and 'hud:status' in options.get('tags', ())]
                 visible = ''.join(text for _, text in sorted(rows))
-                self.assertIn(status.split(' · ')[0], visible)
+                self.assertIn(status.split(' · ')[0].split('，')[0], visible)
                 self.assertIn(instruction, visible)
                 diagnostics = [coords[1] for kind, coords, options in nav.canvas.items.values()
                                if kind == 'text' and 'hud:diagnostic' in options.get('tags', ())]
@@ -152,17 +153,20 @@ class ThemedHudTest(unittest.TestCase):
 
     def test_view_shortcut_retains_full_text_without_overlapping_action(self):
         _, nav = self.navigator()
-        nav.keys['view'] = 'Ctrl+F10'
         canvas = nav.canvas
         for width, height in ((240, 160), (360, 300)):
-            with self.subTest(width=width):
-                canvas.width, canvas.height = width, height
-                nav._draw()
-                texts = canvas.texts()
-                self.assertIn('Ctrl+F10', texts)
-                label = next(text for text in texts if text.startswith('已到达 · 查看参考图'))
-                self.assertLess(canvas.bbox(texts[label])[2], canvas.bbox(texts['Ctrl+F10'])[0])
-                self.assertLess(canvas.bbox(texts['Ctrl+F10'])[2], width)
+            for key, display in [('F10', 'F10'), ('Ctrl+F10', 'Ctrl+F10'),
+                                 ('Ctrl+F' + '0' * 40 + '10', 'Ctrl+F10')]:
+                with self.subTest(width=width, key=key):
+                    nav.keys['view'] = key
+                    canvas.width, canvas.height = width, height
+                    nav._draw()
+                    texts = canvas.texts()
+                    self.assertIn(display, texts)
+                    self.assertEqual(nav.keys['view'], key)
+                    label = next(text for text in texts if text.startswith('已到达 · 查看参考图'))
+                    self.assertLess(canvas.bbox(texts[label])[2], canvas.bbox(texts[display])[0])
+                    self.assertLess(canvas.bbox(texts[display])[2], width)
 
     def test_lamps_and_status_text_contrast_with_each_theme_header(self):
         def luminance(color):

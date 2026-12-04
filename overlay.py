@@ -902,6 +902,18 @@ def hud_tracking_display(status: str, heading_enabled: bool, heading: float | No
     return 'locked', '已定位 · 朝向未识别' if heading_enabled and not arrow else '已定位', arrow
 
 
+def _hud_shortcut(key):
+    """Normalize equivalent function-key spellings for display, not binding."""
+    prefix, separator, button = key.strip().rpartition('+')
+    if button.upper().startswith('F') and button[1:].isdigit():
+        try:
+            _, virtual_key = parse_key(key)
+        except ValueError:
+            return key
+        return f'{prefix}{separator}F{virtual_key - 111}'
+    return key
+
+
 def _hud_action(canvas, box, theme, action, *, primary=False):
     x1, y1, x2, y2 = box
     r = min(6, (x2-x1)/2, (y2-y1)/2)
@@ -1366,7 +1378,9 @@ class Navigator:
         header = c.create_rectangle(0, 0, w, 54, fill=palette.heading, outline='')
         c.create_rectangle(8, 6, 17, 15, fill=HUD_LAMPS[lamp], outline=palette.heading_text,
                            tags=('hud:status-light',))
-        primary, _, reason = status.partition(' · ')
+        primary, separator, reason = status.partition(' · ')
+        if not separator:
+            primary, _, reason = status.partition('，')
         status_item = c.create_text(23, 11, text=' '.join(status.splitlines()),
                                     font=HUD_FONT, anchor='w', **status_style)
         bounds = c.bbox(status_item)
@@ -1423,10 +1437,13 @@ class Navigator:
         if arrived:
             view_tag = ('act:view',)
             _hud_action(c, (3, h-54, w-3, h-24), palette, 'view', primary=True)
-            shortcut = _hud_text(c, w-10, h-39, self.keys['view'], None, anchor='e',
-                                 fill=palette.accent_text, tags=view_tag)
+            shortcut = _hud_text(c, w-10, h-39, _hud_shortcut(self.keys['view']), w//2-16,
+                                 anchor='e', fill=palette.accent_text, tags=view_tag)
             label_right = shortcut[0] - 5 if isinstance(shortcut, tuple) else w-15
-            _hud_text(c, 12, h-39, f'已到达 · 查看参考图（{len(target["images"])}）',
+            caption = '已到达 · 查看参考图'
+            if label_right - 12 < 128:
+                caption = '查看参考图'
+            _hud_text(c, 12, h-39, f'{caption}（{len(target["images"])}）',
                       label_right-12, fill=palette.accent_text, tags=view_tag)
         c.create_rectangle(0, h-24, w, h, fill=palette.heading, outline=palette.line)
         _hud_action(c, (3, h-22, w-3, h-2), palette, 'interact')
