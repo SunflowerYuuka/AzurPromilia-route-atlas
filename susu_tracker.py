@@ -82,22 +82,28 @@ class SusuTracker:
         cv2.circle(self.mask, (90, 90), 76, 255, -1)
         cv2.circle(self.mask, (90, 90), 13, 0, -1)
 
+    def _prepare_index(self, terrain=None):
+        if self.index is not None:
+            return True
+        if terrain is None:
+            terrain = load_gray(self.area['image'])
+        enhanced_map = cv2.createCLAHE(3, (32, 32)).apply(terrain)
+        points, features = self.sift.detectAndCompute(enhanced_map, None)
+        if features is None or len(points) < 2:
+            return False
+        index = cv2.FlannBasedMatcher(dict(algorithm=1, trees=4), dict(checks=80))
+        index.add([features])
+        index.train()
+        self.points = np.float32([k.pt for k in points])
+        self.index = index
+        return True
+
     def _terrain(self, canonical):
         gray = cv2.cvtColor(canonical, cv2.COLOR_RGB2GRAY)
         enhanced = cv2.createCLAHE(3, (3, 3)).apply(gray)
         keys, descriptors = self.sift.detectAndCompute(enhanced, self.mask)
-        if descriptors is None or len(keys) < 6:
+        if descriptors is None or len(keys) < 6 or not self._prepare_index():
             return None, 0, MINIMAP_SCALE
-        if self.index is None:
-            terrain = load_gray(self.area['image'])
-            enhanced_map = cv2.createCLAHE(3, (32, 32)).apply(terrain)
-            points, features = self.sift.detectAndCompute(enhanced_map, None)
-            if features is None or len(points) < 2:
-                return None, 0, MINIMAP_SCALE
-            self.points = np.float32([k.pt for k in points])
-            self.index = cv2.FlannBasedMatcher(dict(algorithm=1, trees=4), dict(checks=80))
-            self.index.add([features])
-            self.index.train()
         matches = [m for m, n in self.index.knnMatch(descriptors, k=2)
                    if m.distance < .88 * n.distance]
         if len(matches) < 6:
@@ -215,9 +221,10 @@ class SusuTracker:
 
 class FastSusuTracker:
     """The capture loop owns trust; the single background job only proposes."""
-    def __init__(self, local, search, pool=None):
+    def __init__(self, local, search, pool=None, *, prepare=None):
         self.local, self.search = local, search
         self.pool = pool if pool is not None else ThreadPoolExecutor(max_workers=1, thread_name_prefix='map-search')
+        self.warming = self.pool.submit(prepare) if prepare is not None else None
         self.position = None
         self.motion = MotionHistory()
         self.job = None
@@ -305,6 +312,14 @@ class FastSusuTracker:
                         if current is not None:
                             self.pending = current, scale, votes, t
                             return self.position, False, votes
+        if self.warming is not None:
+            if not self.warming.done():
+                return self.position, False, 0
+            try:
+                self.warming.result()
+            except Exception:
+                logging.getLogger(__name__).exception('Map index preparation failed')
+            self.warming = None
         if (self.job is None and t >= self.next_search
                 and (mask is None or mask.all() or (allow_raw_fallback and enough_terrain(mask)))):
             self.job = self.pool.submit(self.search, frame.copy()), self.epoch, t
@@ -339,4 +354,4 @@ def tracker_for(area, *, loftr_weights=None, device='cpu', fast=False):
             scale = MINIMAP_SCALE
         return xy, scale, votes
 
-    return FastSusuTracker(local, search)
+    return FastSusuTracker(local, search, prepare=lambda: tracker._prepare_index(local.gray))

@@ -29,6 +29,26 @@ class AsyncTrackingTests(unittest.TestCase):
         self.assertEqual(xy, (204., 210.))
         pool.submit.assert_called_once()
 
+    def test_index_warmup_does_not_age_the_first_search_frame(self):
+        from concurrent.futures import Future
+        from unittest.mock import Mock
+        import susu_tracker as st
+        pool, prepare, search = Mock(), Mock(), Mock()
+        warming, locating = Future(), Future()
+        pool.submit.side_effect = [warming, locating]
+        tr = st.FastSusuTracker(Mock(), search, pool, prepare=prepare)
+        for i in range(8):
+            frame = np.full((180, 180, 3), i, np.uint8)
+            self.assertFalse(tr.update(frame, i * .4)[1])
+        pool.submit.assert_called_once_with(prepare)
+        warming.set_result(None)
+        current = np.full((180, 180, 3), 12, np.uint8)
+        self.assertFalse(tr.update(current, 3.)[1])
+        fn, snapshot = pool.submit.call_args.args
+        self.assertIs(fn, search)
+        np.testing.assert_array_equal(snapshot, current)
+        self.assertIsNot(snapshot, current)
+
     def test_old_background_result_is_not_verified_on_a_new_frame(self):
         from concurrent.futures import Future
         from unittest.mock import Mock
