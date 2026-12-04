@@ -20,6 +20,64 @@ from tests.test_minimap_evidence import texture, translated
 from vision import Tracker, load_gray
 
 
+class MinigameSymbolsTest(unittest.TestCase):
+    filenames = ('mapnode_wumi.webp', 'mapnode_playable_02.webp', 'mapnode_playable_01.webp')
+    assets = Path(__file__).resolve().parents[1] / 'assets/susu/assets/icon/MapNode'
+
+    def setUp(self):
+        import minimap_symbols as symbols
+        self.assertTrue(hasattr(symbols, 'load_minigame_templates'), 'built-in loader missing')
+        self.symbols = symbols
+        self.templates = symbols.load_minigame_templates()
+
+    def icon(self, name, height):
+        with Image.open(self.assets / name) as image:
+            return image.convert('RGBA').resize(
+                (round(image.width * height / image.height), height), Image.Resampling.LANCZOS)
+
+    def test_three_official_assets_match_multiple_instances_without_editing_rgb(self):
+        for level in (44, 115):
+            with self.subTest(level=level):
+                frame = Image.new('RGB', (180, 180), (level, level+10, level+5))
+                instances = [(name, x, y, h) for name, (x, y, h) in zip(self.filenames,
+                             ((47, 47, 20), (115, 51, 24), (56, 115, 28)), strict=True)]
+                instances.append((self.filenames[0], 112, 115, 16))
+                for name, x, y, h in instances:
+                    icon = self.icon(name, h)
+                    frame.paste(icon, (x, y), icon)
+                rgb = np.array(frame)
+                before = rgb.copy()
+                keep = self.symbols.minigame_mask(rgb, self.templates)
+                for name, x, y, h in instances:
+                    w = self.icon(name, h).width
+                    self.assertFalse(keep[y:y+h, x:x+w].any(), name)
+                self.assertEqual(keep[90, 90], 255)
+                self.assertEqual(keep[22, 92], 255)
+                np.testing.assert_array_equal(rgb, before)
+
+    def test_plain_clutter_clipped_center_and_other_sizes_are_not_masked(self):
+        frame = Image.new('RGB', (180, 180), (72, 105, 99))
+        frame.paste('white', (60, 36, 63, 60))
+        frame.paste('white', (51, 45, 73, 48))
+        logo = self.icon(self.filenames[2], 24)
+        frame.paste(logo, (83, 77), logo)  # protect player arrow
+        part = logo.crop((0, 0, logo.width, logo.height//2))
+        frame.paste(part, (125, 64), part)
+        self.assertTrue((self.symbols.minigame_mask(np.array(frame), self.templates) == 255).all())
+        self.assertTrue((self.symbols.minigame_mask(np.array(frame)[:150], self.templates) == 255).all())
+
+    def test_missing_one_asset_does_not_disable_other_categories(self):
+        opener = Image.open
+        def open_available(path, *args, **kwargs):
+            if Path(path).name == self.filenames[0]:
+                raise FileNotFoundError(path)
+            return opener(path, *args, **kwargs)
+        with patch.object(Image, 'open', side_effect=open_available):
+            remaining = self.symbols.load_minigame_templates()
+        self.assertEqual(len(self.templates), 15)
+        self.assertEqual(len(remaining), 10)
+
+
 class SymbolsTest(unittest.TestCase):
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()

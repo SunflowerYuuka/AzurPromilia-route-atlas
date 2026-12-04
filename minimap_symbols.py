@@ -179,6 +179,73 @@ def terrain_mask(rgb, templates):
     return keep if not hits or enough_terrain(canonical_mask(keep, rgb.shape)) else np.full_like(keep, 255)
 
 
+_MINIGAME_ASSETS = Path(__file__).resolve().parent / 'assets/susu/assets/icon/MapNode'
+_MINIGAME_FILES = ('mapnode_wumi.webp', 'mapnode_playable_02.webp', 'mapnode_playable_01.webp')
+
+
+def load_minigame_templates():
+    """Load only the three attested bundled assets, preserving aspect ratio."""
+    templates = []
+    for name in _MINIGAME_FILES:
+        try:
+            with Image.open(_MINIGAME_ASSETS / name, formats=('WEBP',)) as image:
+                if min(image.size) < 5 or max(image.size) > 96 or image.is_animated:
+                    continue
+                rgba = image.convert('RGBA')
+        except (OSError, ValueError, Image.DecompressionBombError):
+            continue
+        for height in (16, 20, 24, 28, rgba.height):
+            width = round(rgba.width * height / rgba.height)
+            pixels = np.asarray(rgba.resize((width, height), Image.Resampling.LANCZOS))
+            support = np.ascontiguousarray(pixels[:, :, 3] >= 245, dtype=np.uint8)
+            rgb = np.ascontiguousarray(pixels[:, :, :3])
+            opaque = rgb[support != 0]
+            if len(opaque) < 16 or opaque.std(axis=0).max() < 6:
+                continue
+            rgb.setflags(write=False)
+            support.setflags(write=False)
+            templates.append(IconTemplate((180, 180), rgb, support, 12, 2))
+    return tuple(templates)
+
+
+def minigame_mask(rgb, templates):
+    """Conservatively mask complete, nonoverlapping matches away from the arrow."""
+    keep = np.full(rgb.shape[:2], 255, np.uint8)
+    if not templates or not _matches_size(rgb, (180, 180)):
+        return keep
+    candidates = []
+    for template in templates:
+        h, w = template.rgb.shape[:2]
+        pad = template.padding
+        scores = cv2.matchTemplate(rgb, template.rgb, cv2.TM_SQDIFF, mask=template.support)
+        scores[~np.isfinite(scores)] = np.inf
+        count = 3 * int(template.support.sum())
+        yy, xx = np.ogrid[:scores.shape[0], :scores.shape[1]]
+        xmin, xmax = xx-pad, xx+w-1+pad
+        ymin, ymax = yy-pad, yy+h-1+pad
+        far2 = np.maximum(abs(xmin-90), abs(xmax-90))**2 + np.maximum(abs(ymin-90), abs(ymax-90))**2
+        near2 = np.maximum(np.maximum(xmin-90, 90-xmax), 0)**2 + np.maximum(np.maximum(ymin-90, 90-ymax), 0)**2
+        scores[(far2 > 89**2) | (near2 <= 13**2)] = np.inf
+        for _ in range(33):
+            score, _, (x, y), _ = cv2.minMaxLoc(scores)
+            if score > count * template.max_error**2:
+                break
+            candidates.append((score/count, x-pad, y-pad, x+w+pad, y+h+pad))
+            scores[max(0, y-h//2):y+h//2+1, max(0, x-w//2):x+w//2+1] = np.inf
+        else:
+            return keep
+    boxes = []
+    for _, x, y, x1, y1 in sorted(candidates):
+        if any(x < b and x1 > a and y < d and y1 > c for a, c, b, d in boxes):
+            continue
+        boxes.append((x, y, x1, y1))
+        if len(boxes) > 32:
+            return keep
+    for x, y, x1, y1 in boxes:
+        keep[y:y1, x:x1] = 0
+    return keep if not boxes or enough_terrain(canonical_mask(keep, rgb.shape)) else np.full_like(keep, 255)
+
+
 def _rms(query, reference):
     return float(np.sqrt(np.mean(np.square(query.astype(np.float32) - reference))))
 
