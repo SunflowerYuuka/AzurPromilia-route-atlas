@@ -209,6 +209,7 @@ class RouteHudTest(unittest.TestCase):
         nav._bounds = lambda: None
         nav.shared = {'excluded': ()}
         nav.last_sequence = nav.last_context = nav.target_changed_at = None
+        nav.last_focus_epoch = nav.last_window_stamp = None
         nav.steps = [(None, action) for action in nav.route['progress']]
         nav.viewer = None
         nav.hud = Mock()
@@ -396,6 +397,107 @@ class RouteHudTest(unittest.TestCase):
                 self.nav.results.put(overlay.TrackingResult((300, 200), '已定位', 4, None, True, t, sequence, context=context))
                 self.nav._tick()
                 self.assertEqual(self.nav.session.index, 1 if t < 1 else 2)
+
+    @unittest.skipUnless(overlay.WINDOWS, 'Windows capture')
+    def test_window_background_can_draw_but_requires_a_new_foreground_streak(self):
+        self.start_tick()
+        nav = self.nav
+        context = overlay.CaptureContext(10, (800, 450), (20, 20, 60, 60), (0, 0), 'window')
+        clock, fg = [10.], [10]
+        focus = nav.shared['capture_focus'] = overlay.CaptureFocus()
+        with patch.object(overlay.time, 'monotonic', side_effect=lambda: clock[0]), \
+             patch.object(overlay, 'foreground', side_effect=lambda: fg[0]), \
+             patch.object(overlay, '_client_geometry', return_value=(context.size, context.origin)):
+            def sample(t, position=(300, 200), *, captured_in_foreground=True):
+                clock[0] = t
+                epoch = focus.observe(10) if captured_in_foreground else None
+                nav.results.put(overlay.TrackingResult(position, '已定位', 4, t, True, t,
+                                                        (nav.last_sequence or 0)+1, context=context,
+                                                        arrival_epoch=epoch))
+                nav._tick()
+
+            sample(10.)
+            sample(10.25)
+            fg[0] = 11
+            nav._tick()  # focus transition observed even without a result
+            fg[0] = 10
+            sample(10.5)
+            self.assertEqual(nav.session.index, 1)
+            fg[0] = 11
+            sample(10.75, (304, 201), captured_in_foreground=False)
+            self.assertEqual(nav.position, (304, 201))
+            self.assertEqual(nav.status, '已定位')
+            nav._tick()
+            fg[0] = 10
+            sample(11., captured_in_foreground=False)  # captured before return to foreground
+            self.assertEqual(nav.session.index, 1)
+            for t in (11.25, 11.5):
+                sample(t)
+                self.assertEqual(nav.session.index, 1)
+            sample(11.75)
+            self.assertEqual(nav.session.index, 2)
+            clock[0] = 14.
+            nav._tick()
+            self.assertNotEqual(nav.status, '已定位')
+            self.assertEqual(nav.position, (300, 200))  # only a frozen map center
+
+    @unittest.skipUnless(overlay.WINDOWS, 'Windows capture')
+    def test_queued_window_frame_before_manual_action_cannot_count_for_new_target(self):
+        self.start_tick()
+        nav = self.nav
+        nav.target_changed_at = 10.1
+        context = overlay.CaptureContext(10, (800, 450), (20, 20, 60, 60), (0, 0), 'window')
+        focus = nav.shared['capture_focus'] = overlay.CaptureFocus()
+        with patch.object(overlay, 'foreground', return_value=10), \
+             patch.object(overlay, '_client_geometry', return_value=(context.size, context.origin)):
+            for sequence, t in enumerate((10., 10.25, 10.5, 10.75), 1):
+                with patch.object(overlay.time, 'monotonic', return_value=t + .15):
+                    nav.results.put(overlay.TrackingResult((300, 200), '已定位', 4, t + .15, True, t,
+                                                            sequence, context=context, arrival_epoch=focus.observe(10)))
+                    nav._tick()
+                self.assertEqual(nav.session.index, 1 if sequence < 4 else 2)
+
+    @unittest.skipUnless(overlay.WINDOWS, 'Windows capture')
+    def test_pre_focus_native_frame_cannot_vote_even_with_a_fresh_callback(self):
+        focus = overlay.CaptureFocus()
+        with patch.object(overlay, 'foreground', return_value=10), \
+             patch.object(overlay.time, 'perf_counter_ns', return_value=5000):
+            self.assertIsNone(focus.observe(10, 49))
+            self.assertIsNotNone(focus.observe(10, 51))
+
+    def test_worker_resets_before_matching_on_new_backend_and_invalid_sample(self):
+        rgb = overlay.np.full((40, 40, 3), 7, dtype='uint8')
+        screen = overlay.CaptureContext(10, (800, 450), (20, 20, 60, 60), (0, 0))
+        events, published = [], []
+        source, stop = Mock(), Mock()
+        class Tracker:
+            def reset_tracking(self):
+                events.append('reset')
+
+            def update(self, frame, t, *, validate=None):
+                events.append(t)
+                return (8, 9), True, 4
+
+        def read(_):
+            t, context = next(frames)
+            if context is None:
+                raise ValueError('no new frame')
+            source.capture_context = context
+            return rgb, t
+
+        frames = iter([(10., screen), (10.25, screen), (10.5, screen._replace(backend='window')),
+                       (10.75, None), (11., screen._replace(backend='window'))])
+        source.read.side_effect = read
+        source.arrival_epoch = None
+        stop.is_set.side_effect = [False]*5 + [True]
+        results = queue.Queue(1)
+        stop.wait.side_effect = lambda _: published.append(results.get_nowait())
+        with patch.dict(sys.modules, vision=SimpleNamespace(Tracker=Tracker, ROI=(0, 0, 40, 40))), \
+             patch.object(overlay, 'LiveSource', return_value=source), patch.object(overlay, '_validate_capture'), \
+             patch.object(overlay.time, 'monotonic', return_value=11.):
+            overlay._tracking_worker({}, {'excluded': ()}, stop, results, (400, 400))
+        self.assertEqual(events, [10., 10.25, 'reset', 10.5, 'reset', 11.])
+        self.assertEqual([r.independent for r in published if r.trusted], [True, False, True, True])
 
     def test_hotkey_enqueued_between_drain_and_redraw_is_not_applied_to_the_next_target(self):
         self.start_tick()

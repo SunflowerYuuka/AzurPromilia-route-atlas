@@ -16,6 +16,7 @@ from PIL import Image, ImageOps, ImageTk
 
 from navigation_session import NavigationSession, visible_route
 from routes import ROUTE_FOLLOWING
+from window_capture import MAX_FRAME_AGE, WindowFrameSource
 
 
 DEFAULT_KEYS = dict(done='F6', skip='F7', undo='F8', interact='F9', view='F10', hide='F11', close='F12')
@@ -263,6 +264,32 @@ class CaptureContext(NamedTuple):
     size: tuple[int, int]
     box: tuple[int, int, int, int]
     origin: tuple[int, int]
+    backend: str = 'screen'
+    generation: threading.Event | None = None  # set when the native session is retired
+
+
+class CaptureFocus:
+    """An epoch shared by native callbacks, the capture worker and the HUD."""
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._foreground = None
+        self._epoch = 0
+        self._from_native = 0
+
+    def observe(self, handle=None, native_time=None):
+        with self._lock:
+            current = foreground()
+            if current != self._foreground:
+                self._foreground = current
+                self._epoch += 1
+                # WGC SystemRelativeTime is QPC expressed in 100 ns units. A
+                # queued frame from before this observation cannot vote yet.
+                self._from_native = time.perf_counter_ns() // 100
+            if handle is None:
+                return self._epoch
+            if handle == current and (native_time is None or native_time >= self._from_native):
+                return self._epoch
+            return None
 
 
 def _client_geometry(handle):
@@ -287,25 +314,31 @@ def _validate_capture(context, excluded):
     # LiveSource. Use the same physical-pixel DPI context on either thread.
     previous_dpi = set_capture_dpi(-4) if set_capture_dpi else None
     try:
-        if foreground() != context.handle:
+        if context.backend == 'screen' and foreground() != context.handle:
             raise ValueError('已暂停 · 请切回游戏')
+        if context.generation is not None and context.generation.is_set():
+            raise ValueError('取景已更新 · 正在重新定位')
         size, origin = _client_geometry(context.handle)
         if size != context.size or origin != context.origin:
             raise ValueError('取景已更新 · 正在重新定位')
-        _check_crop_visibility(context, excluded)
-        if foreground() != context.handle:
-            raise ValueError('已暂停 · 请切回游戏')
+        if context.backend == 'screen':
+            _check_crop_visibility(context, excluded)
+            if foreground() != context.handle:
+                raise ValueError('已暂停 · 请切回游戏')
     finally:
         if previous_dpi:
             set_capture_dpi(previous_dpi)
 
 
 class LiveSource:
-    def __init__(self, roi, title, auto_scale=True):
+    def __init__(self, roi, title, auto_scale=True, *, window_source=None, focus=None):
         self.roi = roi
         self.auto_scale = auto_scale
         self.title = [str(title)] if title else ['蓝色星原', 'Azur Promilia', 'AzurPromilia']
-        self.handle = self.size = self.capture_context = None
+        self.handle = self.size = self.capture_context = self.arrival_epoch = None
+        self.window_source = window_source
+        self.focus = focus
+        self._last_stamp = -math.inf
         if not WINDOWS:
             raise ValueError('实机捕获需要 Windows')
         # Capture thread only. Screen coordinates match Pillow physical pixels on HiDPI.
@@ -313,27 +346,66 @@ class LiveSource:
             set_capture_dpi(-4)
 
     def read(self, excluded):
-        handle = foreground()
-        title = ctypes.create_unicode_buffer(512)
-        if not handle or not title_of(handle, title, len(title)) or not any(t.casefold() in title.value.casefold() for t in self.title):
+        self.capture_context = self.arrival_epoch = None
+        active = foreground()
+        epoch = self.focus.observe(active) if self.focus is not None and active else None
+        title = _window_title(active).casefold()
+        in_game = any(t.casefold() in title for t in self.title) and foreground() == active
+        if (self.window_source is not None and self.handle is not None
+                and self.window_source.closed_hwnd == self.handle):
+            # Do not reopen a closed HWND in the background (the number may be reused).
+            self.close()
+            self.handle = self.size = None
+            raise ValueError('取景已更新 · 正在重新定位')
+        handle = active if in_game else self.handle if self.window_source is not None else None
+        if handle is None:
             raise ValueError('已暂停 · 请切回游戏')
-        size, (origin_x, origin_y) = _client_geometry(handle)
-        x, y, w, h = client_roi(self.roi, size, self.auto_scale)
+        try:
+            size, (origin_x, origin_y) = _client_geometry(handle)
+            x, y, w, h = client_roi(self.roi, size, self.auto_scale)
+        except (OSError, ValueError):
+            self.close()
+            self.handle = self.size = None
+            raise
         changed = self.handle is not None and (self.handle, self.size) != (handle, size)
         self.handle, self.size = handle, size
         if changed:
+            self.close()
             raise ValueError('取景已更新 · 正在重新定位')
         left, top = origin_x+x, origin_y+y
         context = CaptureContext(handle, size, (left, top, left+w, top+h), (origin_x, origin_y))
+        if self.window_source is not None:
+            if in_game and self.window_source.closed_hwnd == handle:
+                self.window_source.allow_foreground_reopen(handle)
+            try:
+                rgb, captured_at = self.window_source.read(handle, size, (x, y, x+w, y+h))
+                if captured_at <= self._last_stamp:
+                    raise ValueError('窗口取景暂无新画面')
+            except ValueError:
+                if not in_game:
+                    raise
+            else:
+                context = context._replace(backend='window', generation=self.window_source.generation)
+                _validate_capture(context, excluded)
+                self.capture_context = context
+                self.arrival_epoch = self.window_source.arrival_epoch
+                self._last_stamp = captured_at
+                return rgb, captured_at
+        if not in_game or foreground() != handle:
+            raise ValueError('已暂停 · 请切回游戏')
         _check_crop_visibility(context, excluded)
         rgb = _grab_roi(left, top, w, h)
         captured_at = time.monotonic()
         _validate_capture(context, excluded)
         self.capture_context = context
+        self._last_stamp = captured_at
+        if epoch is not None and self.focus.observe(handle) == epoch:
+            self.arrival_epoch = epoch
         return np.asarray(rgb), captured_at
 
     def close(self):
-        pass
+        if self.window_source is not None:
+            self.window_source.close()
 
 
 def _window_title(handle):
@@ -600,6 +672,7 @@ class TrackingResult(NamedTuple):
     independent: bool = True
     context: CaptureContext | None = None
     heading: float | None = None  # clockwise from map north; only for this capture
+    arrival_epoch: int | None = None  # None for background or uncertain focus
 
 
 def _tracking_worker(settings, shared, stop, results, map_size, *, terrain_mask_for=None):
@@ -609,11 +682,11 @@ def _tracking_worker(settings, shared, stop, results, map_size, *, terrain_mask_
     sample_start = captured_at = None
     sequence = 0
 
-    def publish(pos, status, votes, trusted=False, *, independent=True, context=None, heading=None):
+    def publish(pos, status, votes, trusted=False, *, independent=True, context=None, heading=None, arrival_epoch=None):
         nonlocal sequence
         sequence += 1
         result = TrackingResult(pos, status, votes, sample_start, trusted, captured_at, sequence,
-                                independent, context, heading)
+                                independent, context, heading, arrival_epoch)
         try:
             results.get_nowait()
         except queue.Empty:
@@ -639,7 +712,13 @@ def _tracking_worker(settings, shared, stop, results, map_size, *, terrain_mask_
         # Only apply the color mask to the native HUD, not a manual crop or replay.
         native_roi = (55, 33, 180, 180)
         native_mask = not video and roi == native_roi
-        source = ReplaySource(video, roi) if video else LiveSource(roi, settings.get('game_title'), settings.get('roi_auto', roi == tuple(ROI)))
+        focus = shared.get('capture_focus')
+        if video:
+            source = ReplaySource(video, roi)
+        else:
+            window_source = WindowFrameSource(focus=focus.observe if focus is not None else None)
+            source = LiveSource(roi, settings.get('game_title'), settings.get('roi_auto', roi == tuple(ROI)),
+                                window_source=window_source, focus=focus)
         area = settings.get('susu_area')
         _, sample_interval = tracking_profile(area, os.environ, replay=bool(video))
         if area:
@@ -660,6 +739,10 @@ def _tracking_worker(settings, shared, stop, results, map_size, *, terrain_mask_
             try:
                 rgb, captured_at = source.read(shared['excluded'])
                 context = None if video else source.capture_context
+                if previous_context is not None and context != previous_context:
+                    tracker.reset_tracking()
+                    previous_pixels = None
+                previous_context = context
                 # Live and replay both require independent raw image content.
                 # Capture clock/index differences alone cannot confirm arrival.
                 pixels = (rgb.shape, rgb.tobytes())
@@ -678,11 +761,10 @@ def _tracking_worker(settings, shared, stop, results, map_size, *, terrain_mask_
                         if mask is not None and enough_terrain(canonical_mask(mask, rgb.shape)):
                             mask_kwargs.update(terrain_mask=mask, allow_raw_fallback=True)
                 if context is not None:
-                    if previous_context is not None and context != previous_context:
-                        tracker.reset_tracking()
-                    previous_context = context
                     def validate():
                         _validate_capture(context, shared['excluded'])
+                        if context.backend == 'window' and not _window_frame_current(captured_at):
+                            raise ValueError('窗口取景暂无新画面')
                     pos, trusted, votes = tracker.update(rgb, captured_at, validate=validate, **mask_kwargs)
                     if not trusted:
                         validate()
@@ -696,7 +778,8 @@ def _tracking_worker(settings, shared, stop, results, map_size, *, terrain_mask_
                     if heading_available and independent and context is not None and _heading_is_current(captured_at):
                         heading = character_heading(rgb, symbols.heading, locked_direction=True)
                     publish((float(pos[0]), float(pos[1])), '已定位', votes, trusted=True,
-                            independent=independent, context=context, heading=heading)
+                            independent=independent, context=context, heading=heading,
+                            arrival_epoch=source.arrival_epoch if context is not None else None)
                 else:
                     lost = start if lost is None else lost
                     publish(None, '定位中 · 请重新校准' if start-lost >= 3 else '定位中', votes)
@@ -704,10 +787,13 @@ def _tracking_worker(settings, shared, stop, results, map_size, *, terrain_mask_
                 publish(None, '回放结束', 0)
                 break
             except (OSError, ValueError) as exc:
-                # A short Alt-Tab can fit within the tracker's timestamp gap limit.
-                # An invalid sample explicitly drops its lock, retaining the last position.
-                tracker.update(np.empty((0, 0, 3), dtype=np.uint8), start)
-                previous_context = None
+                # Invalid samples drop the lock and any pending asynchronous proposal.
+                if previous_context is not None and previous_context.backend == 'window':
+                    tracker.reset_tracking()
+                else:
+                    # Keep the historical invalid-sample path for screen and replay.
+                    tracker.update(np.empty((0, 0, 3), dtype=np.uint8), start)
+                previous_context = previous_pixels = None
                 lost = None
                 publish(None, str(exc), 0)
             stop.wait(max(.005, sample_interval - (time.monotonic()-start)))
@@ -723,6 +809,10 @@ def _tracking_worker(settings, shared, stop, results, map_size, *, terrain_mask_
 # Heading is more perishable than a frozen map position. Also expire it
 # if capture stalls or a slow result arrives after this local-clock limit.
 HEADING_MAX_AGE = 1.0
+
+
+def _window_frame_current(captured_at):
+    return captured_at is not None and 0 <= time.monotonic()-captured_at < MAX_FRAME_AGE
 
 
 def _heading_is_current(captured_at):
@@ -786,6 +876,7 @@ class Navigator:
                                          settings.get('arrival_radius', 18), start)
         self.steps = [(None, False)] * self.session.index
         self.last_sequence = self.last_context = None
+        self.last_focus_epoch = self.last_window_stamp = None
         self.target_changed_at = None
         self.displayed_target = None  # Tk publishes one immutable (generation, index) snapshot
         self.settings = settings
@@ -826,7 +917,7 @@ class Navigator:
         self.stop_button.pack(fill='both', expand=True)
         self.stop_window.deiconify()
         self.stop_window.update_idletasks()
-        self.shared = {'excluded': ()}
+        self.shared = {'excluded': (), 'capture_focus': CaptureFocus() if WINDOWS and not settings.get('video') else None}
         self._show()
         self._bounds()
         self.threads = [threading.Thread(target=_tracking_worker, args=(dict(settings), self.shared, self.stop, self.results, map_image.size), daemon=True)]
@@ -920,6 +1011,12 @@ class Navigator:
         dirty = False
         sample_start = None
         self._bounds()
+        focus = self.shared.get('capture_focus')
+        if focus is not None:
+            epoch = focus.observe()
+            if epoch != self.last_focus_epoch:
+                self.session.reset_arrival()
+                self.last_focus_epoch = epoch
         # Confirm/skip refer to the displayed target. Undo instead operates
         # in FIFO order on the latest valid session step, even while hidden.
         while not self.actions.empty():
@@ -951,13 +1048,19 @@ class Navigator:
             fresh = self.session.is_fresh(result.captured_at)
             trusted = result.trusted and result.position is not None
             status, votes = result.status, result.votes
+            window = result.context is not None and result.context.backend == 'window'
             if trusted and result.context is not None:
                 try:
                     _validate_capture(result.context, self.shared['excluded'])
+                    if window and not _window_frame_current(result.captured_at):
+                        raise ValueError('窗口取景暂无新画面')
                 except (OSError, ValueError) as exc:
                     trusted, status, votes = False, str(exc), 0
             if trusted and fresh:
                 self.position = result.position
+                self.last_window_stamp = result.captured_at if window else None
+            elif not trusted:
+                self.last_window_stamp = None
             self.heading = None
             if (self.settings.get('show_character_heading') is True and trusted and fresh and result.independent
                     and result.context is not None and result.heading is not None
@@ -966,14 +1069,36 @@ class Navigator:
             self.heading_expires = result.captured_at + HEADING_MAX_AGE if self.heading is not None else None
             if fresh or not trusted:
                 self.status, self.votes = status, votes
-            in_flight = (sample_start is not None and self.target_changed_at is not None and
-                         sample_start <= self.target_changed_at)
-            if self.session.observe(result.position, trusted and not (self.viewer or in_flight),
+            sample_boundary = result.captured_at if window else sample_start
+            in_flight = (sample_boundary is not None and self.target_changed_at is not None and
+                         sample_boundary <= self.target_changed_at)
+            arrival_allowed = not window
+            if focus is not None and result.context is not None:
+                # Position trust and permission to vote for arrival are separate.
+                current = focus.observe(result.context.handle)
+                arrival_allowed = current is not None and current == result.arrival_epoch
+                if current != self.last_focus_epoch:
+                    self.session.reset_arrival()
+                    if current is not None:
+                        self.last_focus_epoch = current
+            if self.session.observe(result.position, trusted and arrival_allowed and not (self.viewer or in_flight),
                                     result.captured_at, independent=result.independent):
                 self.steps.append(None)
                 self.feedback = '已到达 · 未标记探索'
                 self.feedback_until = time.monotonic() + 3
             dirty = True
+        if self.last_window_stamp is not None:
+            try:
+                if not _window_frame_current(self.last_window_stamp):
+                    raise ValueError('窗口取景暂无新画面')
+                if result is None and self.last_context is not None:
+                    _validate_capture(self.last_context, self.shared['excluded'])
+            except (OSError, ValueError) as exc:
+                self.last_window_stamp = None
+                self.status, self.votes = str(exc), 0
+                self.heading = self.heading_expires = None
+                self.session.observe(None, False, None)
+                dirty = True
         if self.heading_expires is not None:
             expire_heading = (self.settings.get('show_character_heading') is not True
                               or time.monotonic() >= self.heading_expires)
