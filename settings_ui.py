@@ -32,7 +32,8 @@ def validate_draft(data):
         raise InvalidSetting(APPEARANCE, '不透明度应在 0.08 到 1 之间')
 
     geometry = data['geometry']
-    geo = re.fullmatch(r'(\d+)x(\d+)[+-]-?\d+[+-]-?\d+', geometry)
+    # Tk geometry uses ASCII digits; keep its existing signed-offset forms.
+    geo = re.fullmatch(r'(\d+)x(\d+)[+-]-?\d+[+-]-?\d+', geometry, flags=re.ASCII)
     if not geo or int(geo[1]) < 240 or int(geo[2]) < 160:
         raise InvalidSetting(APPEARANCE, '悬浮窗最小为 240x160，例如 360x300+350+70')
 

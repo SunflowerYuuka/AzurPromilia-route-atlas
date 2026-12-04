@@ -88,6 +88,26 @@ class ThemeSession:
         render(self.current)
 
 
+class GeometryValidationTests(unittest.TestCase):
+    def draft(self, geometry):
+        return dict(theme='a', opacity='0.66', geometry=geometry, roi='0,0,64,64',
+                    roi_auto=False, game_title='', show_character_heading=False,
+                    rare_kibo_enabled=False, rare_kibo_wav='', done='F6', skip='F7',
+                    undo='F8', interact='F9', view='F10', hide='F11', close='F12')
+
+    def test_geometry_rejects_non_ascii_digits_in_dimensions_or_positions(self):
+        for geometry in ('２４０x１６０+０+０', '240x160+٠+-١'):
+            with self.subTest(geometry=geometry):
+                with self.assertRaises(settings_ui.InvalidSetting) as exc:
+                    settings_ui.validate_draft(self.draft(geometry))
+                self.assertEqual(exc.exception.page, '外观')
+
+    def test_geometry_preserves_existing_signed_position_syntax(self):
+        for geometry in ('240x160+0+0', '360x300-20+10', '360x300+10-20', '360x300+-20+-10'):
+            with self.subTest(geometry=geometry):
+                self.assertEqual(settings_ui.validate_draft(self.draft(geometry))['geometry'], geometry)
+
+
 class ThemedSettingsTests(unittest.TestCase):
     def setUp(self):
         self.interpreter = tk.Tcl()  # useTk=False: no window, display or focus
@@ -197,7 +217,7 @@ class ThemedSettingsTests(unittest.TestCase):
         for page, position, value in [('取景与定位', 1, '5,6,20,40'), ('取景与定位', 1, 'x,6,32,40'),
                                       ('快捷键', 0, 'f7'), ('快捷键', 0, 'shift+ctrl+q'),
                                       ('快捷键', 0, 'Ctrl+'), ('外观', 0, 'NaN'), ('外观', 0, '1.01'),
-                                      ('外观', 1, '239x160-20+8')]:
+                                      ('外观', 1, '239x160-20+8'), ('外观', 1, '２４０x１６０+０+０')]:
             with self.subTest(value=value):
                 win = self.open()
                 notebook = self.notebook(win)
