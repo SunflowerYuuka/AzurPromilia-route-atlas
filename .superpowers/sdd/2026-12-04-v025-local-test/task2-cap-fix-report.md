@@ -18,4 +18,12 @@
 - Full diagnostics target: `python -m unittest tests.test_tracking_diagnostics -v` — **12 tests passed**.
 - `git diff --check` — passed (only Git line-ending conversion warnings were emitted).
 
-No GUI, Tk, user data, or network access was used.
+## Follow-up: expose asynchronous reservation failures in settings
+
+`App.configure()` now passes the active navigator's diagnostic error queue into the settings view. The diagnostics page drains the queue on the Tk event loop, retains the latest failure for display, refreshes when the page is opened and when the log-directory button is clicked, and polls every 500 ms while the dialog exists. No Tk widget is updated from the writer thread. No file cleanup or deletion was added.
+
+- TDD: the headless settings test initially failed because no UI-loop refresh was scheduled. It now verifies the error appears on tab selection, the timer schedules its next poll, and the status remains visible after the queue is consumed and the log action is invoked.
+- `python -m unittest tests.test_themed_settings tests.test_tracking_diagnostics -v` — **26 tests passed**.
+- `python -m unittest tests.test_home_flow tests.test_themed_settings -v` — **15 tests passed**, but the existing home-flow test emitted a Tk callback exception from `susu_ui.py` (`NameError: Path is not defined`); this unrelated file was not changed.
+
+No GUI was launched. No user data or network access was used.

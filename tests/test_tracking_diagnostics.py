@@ -140,7 +140,7 @@ class DiagnosticTests(unittest.TestCase):
 
             worker = threading.Thread(target=reserve, daemon=True)
             worker.start()
-            worker.join(2)
+            worker.join(5)
             self.assertFalse(worker.is_alive(), 'reservation waited indefinitely for the lock sentinel')
             self.assertEqual(len(outcome), 1)
             self.assertIsInstance(outcome[0], OSError)

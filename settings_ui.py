@@ -1,5 +1,6 @@
 import re
 import os
+import queue
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 
@@ -200,14 +201,50 @@ def configure(parent, settings, save) -> tk.Toplevel:
               style='Muted.TLabel', wraplength=440).grid(row=3, column=0, columnspan=2, sticky='w', pady=(8, 4))
     ttk.Label(diagnostics, text='相同场景先全关记录，再每次只开一项；报障请附日志、截图和相对时间。',
               style='Muted.TLabel', wraplength=440).grid(row=5, column=0, columnspan=2, sticky='w')
+    diagnostics_status = ttk.Label(diagnostics, text=settings.get('_diagnostics_filename', '当前会话尚无日志'))
+    diagnostics_status.grid(row=4, column=1, sticky='w')
+
+    diagnostics_error = [None]
+
+    def refresh_diagnostics_status():
+        errors = settings.get('_diagnostics_errors')
+        error = None
+        if errors is not None:
+            try:
+                error = errors.get_nowait()
+            except queue.Empty:
+                pass
+        if error:
+            diagnostics_error[0] = error
+        if diagnostics_error[0]:
+            diagnostics_status.configure(text=f'诊断停止：{diagnostics_error[0]}')
+
+    def poll_diagnostics_status():
+        refresh_diagnostics_status()
+        if win.winfo_exists():
+            win.after(500, poll_diagnostics_status)
+
+    def on_diagnostics_tab_changed(_event=None):
+        selected = notebook.select()
+        if selected == pages[DIAGNOSTICS] or selected == str(pages[DIAGNOSTICS]):
+            refresh_diagnostics_status()
+
+    def open_log_directory():
+        refresh_diagnostics_status()
+        directory = settings.get('_diagnostics_directory')
+        if directory and os.name == 'nt':
+            os.startfile(str(directory))
+        else:
+            messagebox.showinfo('日志目录', '日志仅在用户点击此按钮时打开；Windows 系统资源管理器可用。', parent=win)
+
+    notebook.bind('<<NotebookTabChanged>>', on_diagnostics_tab_changed)
+    win.after(0, poll_diagnostics_status)
     for row, key, label in ((6, 'experimental_boss', '实验：Boss 红/金边框遮罩（默认关闭）'),
                             (7, 'experimental_egg', '实验：结构化闪烁蛋遮罩（默认关闭）'),
                             (8, 'experimental_coarse', '实验：失锁后粗搜候选（默认关闭）')):
         var = flag(key, settings.get(key, False) is True)
         ttk.Checkbutton(diagnostics, text=label, variable=var).grid(row=row, column=0, columnspan=2, sticky='w', pady=2)
-    ttk.Button(diagnostics, text='打开日志目录', command=lambda: os.startfile(str(settings.get('_diagnostics_directory', '')))
-               if settings.get('_diagnostics_directory') and os.name == 'nt' else messagebox.showinfo('日志目录', '日志仅在用户点击此按钮时打开；Windows 系统资源管理器可用。', parent=win)).grid(row=4, column=0, sticky='w')
-    ttk.Label(diagnostics, text=settings.get('_diagnostics_filename', '当前会话尚无日志')).grid(row=4, column=1, sticky='w')
+    ttk.Button(diagnostics, text='打开日志目录', command=open_log_directory).grid(row=4, column=0, sticky='w')
 
     def cancel():
         manager.set_theme(previous_theme)

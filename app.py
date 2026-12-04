@@ -809,6 +809,9 @@ class App:
         else:
             settings_for_ui = dict(self.settings)
             settings_for_ui['_diagnostics_directory'] = str(DIAGNOSTICS_DIR)
+            nav = getattr(self, 'nav', None)
+            diagnostic_session = getattr(nav, 'diagnostic_session', None) if nav is not None else None
+            settings_for_ui['_diagnostics_errors'] = diagnostic_session.errors if diagnostic_session else None
             win = self._settings_window = configure(
                 self.root if parent is None else parent, settings_for_ui, self.save_settings)
         return win

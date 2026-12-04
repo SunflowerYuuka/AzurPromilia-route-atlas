@@ -16,6 +16,7 @@ class Widget:
     def __init__(self, parent=None, **options):
         self.parent, self.options = parent, options
         self.children, self.pack_order, self.protocols, self.states = [], [], {}, set()
+        self.after_calls = []
         self.destroyed = False
         if parent is not None:
             parent.children.append(self)
@@ -29,7 +30,12 @@ class Widget:
     def transient(self, _): pass
     def grab_set(self): pass
     def lift(self): pass
-    def bind(self, *_, **__): pass
+    def bind(self, *args, **kwargs):
+        self.bindings = getattr(self, 'bindings', {})
+        self.bindings[args[0]] = args[1]
+    def after(self, delay, callback):
+        self.after_calls.append((delay, callback))
+        return len(self.after_calls)
     def enable_traversal(self): pass
 
     def configure(self, **options):
@@ -75,6 +81,9 @@ class Notebook(Widget):
         if page is not None:
             self.selected = page
         return self.selected
+
+    def event_generate(self, event):
+        self.events[event]()
 
 
 class ThemeSession:
@@ -289,6 +298,29 @@ class ThemedSettingsTests(unittest.TestCase):
         self.control(win, '保存').invoke()
         self.assertEqual(self.settings['capture_mode'], 'foreground_compat')
         self.assertIs(self.settings['experimental_reacquire'], True)
+
+    def test_diagnostics_error_refresh_is_scheduled_on_ui_loop_and_updated_on_tab_open(self):
+        from queue import Queue
+        errors = Queue(maxsize=1)
+        self.settings['_diagnostics_errors'] = errors
+        win = self.open()
+        notebook = self.notebook(win)
+        label = self.control(win, '当前会话尚无日志')
+        self.assertTrue(win.after_calls)
+        self.assertEqual(label.options['text'], '当前会话尚无日志')
+        errors.put('session limit reached; collection stopped')
+        notebook.select(notebook.pages['定位诊断'])
+        notebook.bindings['<<NotebookTabChanged>>']()
+        self.assertEqual(label.options['text'], '诊断停止：session limit reached; collection stopped')
+        win.after_calls[0][1]()
+        callbacks = [delay for delay, _ in win.after_calls]
+        self.assertIn(500, callbacks)
+        self.assertFalse(errors.qsize())
+        button = self.control(win, '打开日志目录')
+        with patch.object(settings_ui.messagebox, 'showinfo') as info:
+            button.invoke()
+            info.assert_called_once()
+        self.assertEqual(label.options['text'], '诊断停止：session limit reached; collection stopped')
 
     def test_wav_preview_uses_draft_without_saving_and_is_disabled_off_windows(self):
         with (patch.object(settings_ui, 'WINDOWS', True),
