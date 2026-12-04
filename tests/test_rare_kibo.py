@@ -7,7 +7,8 @@ import time
 import tkinter as tk
 from tkinter import ttk
 import unittest
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 import wave
 
 import numpy as np
@@ -398,13 +399,14 @@ class HudTests(unittest.TestCase):
         self.addCleanup(root.destroy)
         root.withdraw()
         entered, release = threading.Event(), threading.Event()
-        def worker(settings, shared, stop):
+        def worker(settings, shared, stop, *, target):
             entered.set()
             release.wait(2)
         with (patch.object(overlay, '_rare_worker', side_effect=worker),
               patch.object(overlay, '_tracking_worker'), patch.object(overlay, '_keys_worker')):
             nav = overlay.Navigator(root, {'points': [dict(x=10, y=10, name='x')]}, Image.new('RGB', (40, 40)),
-                                    None, None, lambda: None, {'rare_kibo_enabled': True})
+                                    None, None, lambda: None, {'rare_kibo_enabled': True, 'capture_mode': 'foreground_compat'},
+                                    target=Mock(witness=SimpleNamespace(foreground_epoch=lambda *_: None)))
             try:
                 self.assertTrue(entered.wait(1))
                 now = time.monotonic()
@@ -420,15 +422,17 @@ class HudTests(unittest.TestCase):
         self.addCleanup(root.destroy)
         root.withdraw()
         waiting, released = threading.Event(), threading.Event()
-        def alert_worker(settings, shared, stop):
+        def alert_worker(settings, shared, stop, *, target):
             waiting.set()
             released.wait(2)
-        def tracker(settings, shared, stop, results, size):
+        def tracker(settings, shared, stop, results, size, *, target):
             waiting.wait(1)
             results.put(overlay.TrackingResult((140, 140), '已定位', 5, time.monotonic(), True,
-                                               time.monotonic(), 1))
+                                               time.monotonic(), 1, context=overlay.CaptureContext(
+                                                   77, (40, 40), (0, 0, 40, 40), (0, 0), target=target)))
         with (patch.object(overlay, '_tracking_worker', side_effect=tracker),
               patch.object(overlay, '_rare_worker', side_effect=alert_worker),
+              patch.object(overlay, '_validate_capture'),
               patch.object(overlay, '_keys_worker')):
             for mode in ('route_following', 'target_navigation'):
                 with self.subTest(mode=mode):
@@ -437,7 +441,8 @@ class HudTests(unittest.TestCase):
                     progress = []
                     nav = overlay.Navigator(root, {'mode': mode, 'points': [dict(x=280, y=280, name='target')]},
                                             Image.new('RGB', (400, 400)), None, progress.append, lambda: None,
-                                            {'rare_kibo_enabled': True})
+                                            {'rare_kibo_enabled': True, 'capture_mode': 'foreground_compat'},
+                                    target=Mock(witness=SimpleNamespace(foreground_epoch=lambda *_: None)))
                     try:
                         until = time.monotonic()+1
                         while nav.position is None and time.monotonic() < until:

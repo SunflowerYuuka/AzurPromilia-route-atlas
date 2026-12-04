@@ -7,6 +7,7 @@ import tkinter as tk
 from tkinter import ttk, messagebox, filedialog, simpledialog
 from uuid import uuid4
 from PIL import Image, ImageTk
+from capture_target import FIXED, FOREGROUND_COMPAT
 from routes import Library, MODE_LABELS, ROUTE_FOLLOWING
 from susu_ui import RouteModeControl
 from point_editor import edit_point, preview
@@ -160,6 +161,8 @@ class App:
         self.mark_route_button.pack(fill='x', pady=2)
         route_button(side,text='用录屏试走',command=lambda:self.navigate(True)).pack(fill='x',pady=(10,2))
         route_button(side,text='开始游戏导航',style='Accent.TButton',command=lambda:self.navigate(False)).pack(fill='x',pady=2)
+        route_button(side,text='前台兼容导航（屏幕取景）',
+                     command=lambda:self.navigate(False, capture_mode=FOREGROUND_COMPAT)).pack(fill='x',pady=2)
         ttk.Label(self.root,textvariable=self.status,padding=(12,6)).pack(fill='x')
 
     def save_settings(self):
@@ -503,13 +506,42 @@ class App:
         self.create_catalog_route(area,name,selected,mode)
         self.show_legacy()
 
-    def navigate_home(self,area,name,selected,mode=ROUTE_FOLLOWING):
-        self.create_catalog_route(area,name,selected,mode)
-        self.home.withdraw()
+    def _choose_live_target(self, parent):
+        from window_picker import choose_target
         try:
-            self.navigate(False,return_home=True)
+            return choose_target(parent, self.settings.get('game_title'))
+        except (OSError, ValueError) as exc:
+            messagebox.showerror('无法选择游戏窗口', str(exc), parent=parent)
+            return None
+
+    def navigate_home(self,area,name,selected,mode=ROUTE_FOLLOWING):
+        if self.nav is not None:
+            return
+        target = self._choose_live_target(self.home)
+        if target is None:
+            return
+        initial_route = self.route
+        initial_items = list(self.items)
+        initial_settings = dict(self.settings)
+        try:
+            self.create_catalog_route(area,name,selected,mode)
+            self.save_settings()
+            self.navigate(False, return_home=True, target=target)
+            if self.nav is not None:
+                self.home.withdraw()
+            if self.nav is None:
+                self.search_catalog()
         finally:
-            if self.nav is None:self.search_catalog()
+            if self.nav is None:
+                target.close()
+                if self.route is not initial_route:
+                    if self.route in self.items:
+                        self.items.remove(self.route)
+                    self.route = initial_route
+                    self.items[:] = initial_items
+                    self.settings.clear()
+                    self.settings.update(initial_settings)
+                    self.save_settings()
 
     @staticmethod
     def catalog_route(area,name,selected,mode=ROUTE_FOLLOWING):
@@ -736,7 +768,7 @@ class App:
                 self.root if parent is None else parent, self.settings, self.save_settings)
         return win
 
-    def navigate(self,replay,return_home=False):
+    def navigate(self,replay,return_home=False, *, target=None, capture_mode=None):
         if self.nav is not None or self._progress_error():
             return
         from overlay import Navigator
@@ -752,15 +784,32 @@ class App:
             path=VIDEO if VIDEO and Path(VIDEO).is_file() else filedialog.askopenfilename(parent=self.root,filetypes=[('录屏','*.mp4')])
             if not path:return
             cfg['video']=path
-        elif not area and not messagebox.askokcancel('确认游戏区域','请确认角色位于随附地图的沿岸试用区，游戏为 1920×1080 无边框。点击确定后切回游戏。',parent=self.root):return
+        else:
+            cfg.pop('video', None)
+            cfg['capture_mode'] = capture_mode or self.settings.get('capture_mode', FIXED)
+            if not area and not messagebox.askokcancel('确认游戏区域','请确认角色位于随附地图的沿岸试用区，游戏为 1920×1080 无边框。',parent=self.root):return
+            if target is None:
+                target = self._choose_live_target(self.root)
+                if target is None:
+                    return
         def back():
             self.nav=None;self.refresh()
             if self.route is not None:
                 self.archive_button.state(['!disabled'])
             if return_home:self.search_catalog()
             else:self.root.deiconify()
-        self.nav=Navigator(self.root,self.route,self.img,self.lib.image_path,None,back,cfg,
-                           on_indexed_progress=self.navigation_progress, progress_error=self._progress_error)
+        try:
+            options = {} if replay else {'target': target}
+            self.nav=Navigator(self.root,self.route,self.img,self.lib.image_path,None,back,cfg,
+                               on_indexed_progress=self.navigation_progress, progress_error=self._progress_error,
+                               **options)
+        except Exception as exc:
+            if target is not None and not return_home:
+                target.close()
+            if not isinstance(exc, (OSError, ValueError)):
+                raise
+            messagebox.showerror('无法开始导航', str(exc), parent=self.home if return_home else self.root)
+            return
         self.archive_button.state(['disabled'])
         self.root.withdraw()
 

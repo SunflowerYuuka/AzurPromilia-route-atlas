@@ -2,6 +2,7 @@ import re
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 
+from capture_target import CAPTURE_MODES, FIXED, FOREGROUND_COMPAT
 from overlay import DEFAULT_KEYS, EXIT_KEYS, WINDOWS, parse_key
 from rare_kibo import alert_sound
 from theme import theme_for, theme_manager
@@ -55,8 +56,12 @@ def validate_draft(data):
     if any(chord in reserved for action, chord in chords.items() if action != 'close'):
         raise InvalidSetting(SHORTCUTS, 'F12 和 Ctrl+Shift+Q 已保留用于停止导航')
 
+    mode = data.get('capture_mode', FIXED)
+    if mode not in CAPTURE_MODES:
+        raise InvalidSetting(POSITIONING, '请选择固定窗口或前台兼容取景')
+
     return dict(theme=theme_for(data['theme']).id, opacity=opacity, geometry=geometry,
-                roi=roi, roi_auto=data['roi_auto'], game_title=data['game_title'],
+                roi=roi, roi_auto=data['roi_auto'], game_title=data['game_title'], capture_mode=mode,
                 show_character_heading=data['show_character_heading'], keys=keys,
                 rare_kibo_enabled=data['rare_kibo_enabled'], rare_kibo_wav=data['rare_kibo_wav'])
 
@@ -122,7 +127,7 @@ def configure(parent, settings, save) -> tk.Toplevel:
             row=row, columnspan=2, sticky='w', pady=2)
 
     positioning = pages[POSITIONING]
-    field(positioning, 0, 'game_title', '游戏窗口标题包含', settings.get('game_title', ''))
+    field(positioning, 0, 'game_title', '窗口标题筛选（不绑定）', settings.get('game_title', ''))
     roi = settings.get('roi', ROI)
     field(positioning, 1, 'roi', '小地图 x,y,宽,高', ','.join(map(str, roi)))
     auto = flag('roi_auto', settings.get('roi_auto', tuple(roi) == tuple(ROI)))
@@ -142,6 +147,15 @@ def configure(parent, settings, save) -> tk.Toplevel:
     ttk.Label(positioning, text='开启即确认游戏已锁定方向；切换到镜头朝向时请关闭。程序不会自动检测此设置。',
               style='Muted.TLabel', wraplength=430).grid(row=4, columnspan=2, sticky='w')
 
+    mode = settings.get('capture_mode', FIXED)
+    mode_var = values['capture_mode'] = tk.StringVar(master=win, value=mode if mode in CAPTURE_MODES else FIXED)
+    for row, choice, label in ((5, FIXED, '固定窗口取景（默认）'), (6, FOREGROUND_COMPAT, '前台兼容取景（手动选择）')):
+        ttk.Radiobutton(positioning, text=label, value=choice, variable=mode_var).grid(
+            row=row, columnspan=2, sticky='w', pady=(3, 0))
+    ttk.Label(positioning, text=('每次导航需确认同一个窗口。兼容模式要求指定窗口在前台且小地图无遮挡；不会自动切换。'
+                                      '若无法可靠监测前台切换，自动到达确认会停用；稀有奇波提示音仅在兼容模式提供。'),
+              style='Muted.TLabel', wraplength=430).grid(row=7, columnspan=2, sticky='w')
+
     keys = settings.get('keys', {})
     for row, (action, label) in enumerate(ACTIONS.items()):
         field(pages[SHORTCUTS], row, action, label, keys.get(action, DEFAULT_KEYS[action]))
@@ -150,7 +164,7 @@ def configure(parent, settings, save) -> tk.Toplevel:
     rare_enabled = flag('rare_kibo_enabled', settings.get('rare_kibo_enabled') is True)
     toggle = ttk.Checkbutton(sounds, text='稀有奇波提示音', variable=rare_enabled)
     toggle.grid(row=0, column=0, sticky='w')
-    ttk.Label(sounds, text='仅实机导航、游戏在前台且已本机校准时监测',
+    ttk.Label(sounds, text='仅前台兼容导航、指定窗口在前台且已校准时监测；固定窗口取景不会读取屏幕。',
               style='Muted.TLabel', wraplength=300).grid(row=0, column=1, sticky='w')
     audio = field(sounds, 1, 'rare_kibo_wav', '本机 WAV（留空用默认音）', settings.get('rare_kibo_wav') or '')
 

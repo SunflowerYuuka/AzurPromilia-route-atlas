@@ -97,7 +97,8 @@ class ThemedHudTest(unittest.TestCase):
         route = {'mode': 'target_navigation', 'progress': ['done'], 'points': [
             dict(x=160, y=160, name='previous'), dict(x=200, y=200, name='preview', images=['preview.png'])]}
         nav = overlay.Navigator(root, route, Image.new('RGB', (400, 400)), None, None, Mock(),
-                                {'geometry': '240x160+0+0', 'show_character_heading': True, **settings})
+                                {'geometry': '240x160+0+0', 'show_character_heading': True, **settings},
+                                target=Mock(witness=SimpleNamespace(foreground_epoch=lambda *_: None)))
         nav.position, nav.status = (201, 200), '已定位'
         nav.diagnostic = overlay.TrackingDiagnostic('no_frame', 12, 52)
         return root, nav

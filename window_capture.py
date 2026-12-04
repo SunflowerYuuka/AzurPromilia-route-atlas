@@ -7,6 +7,8 @@ import time
 
 import numpy as np
 
+from capture_target import TargetLost
+
 
 MAX_FRAME_AGE = .65
 # WGC presentation timestamps can lead the callback's QPC by a few ms.
@@ -16,6 +18,10 @@ MAX_QPC_LEAD = .020
 
 class NoNewWindowFrame(ValueError):
     """An active, recently healthy generation has no newer sample right now."""
+
+
+class WindowMinimized(NoNewWindowFrame):
+    """Selection is alive but the minimized geometry retires the generation."""
 
 
 @lru_cache(maxsize=1)
@@ -90,7 +96,7 @@ class WindowFrameSource:
         self._native_clock, self._focus, self._stop = native_clock, focus, stop
         self._lock = threading.Lock()
         self._control = self._key = self._token = self._latest = self.closed_hwnd = None
-        self._confirm_target = None
+        self._confirm_target = self._target = None
         self._native_time = 0
         self._healthy = None
         self._retry_at = 0.
@@ -99,17 +105,37 @@ class WindowFrameSource:
     def bind_target_check(self, confirm):
         self._confirm_target = confirm
 
+    def bind_target(self, target):
+        if self._target is not None and self._target is not target:
+            raise ValueError('取景已绑定指定窗口，请重新选择')
+        self._target = target
+
+    def _target_geometry(self, hwnd, epoch):
+        self._require_start(hwnd)
+        geometry = self._geometry(hwnd)
+        if self._target.validate() != epoch:
+            raise ValueError('取景已更新 · 正在重新定位')
+        return geometry
+
     def _stopped(self):
         return self._stop is not None and self._stop.is_set()
 
     def _require_start(self, hwnd):
-        if self._stopped() or not self._confirm_target or not self._confirm_target(hwnd):
-            raise ValueError('窗口取景只能从已确认的前台窗口启动')
+        if self._stopped():
+            raise ValueError('窗口取景已停止')
+        if self._target is not None:
+            if self._target.hwnd != hwnd:
+                raise ValueError('窗口取景只能使用已选窗口')
+            return self._target.validate()
+        if not self._confirm_target or not self._confirm_target(hwnd):
+            raise ValueError('窗口取景只能使用已选窗口')
+        return None
 
     def _start(self, key, shape, box):
-        hwnd, geometry, _ = key
+        hwnd, geometry, _, epoch = key
         left, top, right, bottom = box
-        token = WindowGeneration(hwnd, geometry, self._geometry, self._stopped)
+        measure = (lambda handle: self._target_geometry(handle, epoch)) if self._target else self._geometry
+        token = WindowGeneration(hwnd, geometry, measure, self._stopped)
         approved = threading.Event()
         self._require_start(hwnd)
         capture = self._factory(window_hwnd=hwnd, cursor_capture=False)
@@ -126,6 +152,8 @@ class WindowFrameSource:
             receipt = self._clock()
             received_native = self._native_clock()
             native_stamp = frame.timespan
+            if not isinstance(native_stamp, int):
+                return
             skew = (received_native - native_stamp) / 10_000_000
             if not -MAX_QPC_LEAD <= skew < MAX_FRAME_AGE:
                 return  # An invalid clock sample must not poison this generation's watermark.
@@ -149,6 +177,8 @@ class WindowFrameSource:
                     return
                 rgb = bgra[top:bottom, left:right, 2::-1].copy()
                 if rgb.any():
+                    if self._target is not None:
+                        token.validate()  # Events or resizes during the native buffer copy veto publication.
                     sample = rgb, captured, receipt, epoch
             except (ValueError, OSError):
                 pass
@@ -165,9 +195,12 @@ class WindowFrameSource:
                 if self._token is token:
                     token.set()
                     self.closed_hwnd = hwnd
+                    if self._target is not None:
+                        self._target.retire()
                     self._token = self._latest = self._healthy = None
 
         self._require_start(hwnd)  # Repeat immediately before the native binding call.
+        token.validate()
         start_native = self._native_clock()
         with self._lock:
             self._key, self._token = key, token
@@ -175,6 +208,10 @@ class WindowFrameSource:
             self._native_time = 0
         self._control = capture.start_free_threaded()
         self._require_start(hwnd)  # Startup may block; do not keep an uncertain session.
+        token.validate()
+        # Drop callbacks acquired during startup even if delivered after approval.
+        if self._target is not None:
+            start_native = self._native_clock()
         approved.set()
 
     @staticmethod
@@ -187,6 +224,7 @@ class WindowFrameSource:
         if self._stopped():
             self.close()
             raise ValueError('窗口取景已停止')
+        epoch = self._require_start(hwnd) if self._target is not None else None
         if not hwnd or self._clock() < self._retry_at:
             raise ValueError('窗口取景暂不可用')
         try:
@@ -200,8 +238,10 @@ class WindowFrameSource:
                 raise ValueError('窗口取景与客户区不一致')
         except (ValueError, OSError, AttributeError) as exc:
             self.close()
+            if self._target is not None:
+                self._target.validate()
             raise ValueError('无法确认窗口取景范围') from exc
-        key = (hwnd, geometry, client_box)
+        key = (hwnd, geometry, client_box, epoch)
         with self._lock:
             if self.closed_hwnd == hwnd:
                 raise ValueError('窗口取景已关闭')
@@ -211,6 +251,9 @@ class WindowFrameSource:
             self._require_start(hwnd)
             try:
                 self._start(key, (bottom-top, right-left), (x1+dx, y1+dy, x2+dx, y2+dy))
+            except TargetLost:
+                self.close()
+                raise
             except Exception as exc:  # optional wheel/import/native startup failure
                 self.close()
                 self._retry_at = self._clock() + 2.
@@ -220,6 +263,12 @@ class WindowFrameSource:
             latest, self._latest = self._latest, None
         if self._stopped() or token is None or token.is_set():
             raise ValueError('窗口取景暂不可用')
+        if self._target is not None:
+            try:
+                token.validate()
+            except TargetLost:
+                self.close()
+                raise
         now = self._clock()
         if latest is None:
             if healthy is not None and self._fresh(now, *healthy):
@@ -228,14 +277,10 @@ class WindowFrameSource:
         rgb, captured, receipt, epoch = latest
         if not self._fresh(now, captured, receipt):
             raise ValueError('窗口取景暂无新画面')
+        if self._target is not None:
+            token.validate()
         self.arrival_epoch, self.generation = epoch, token
         return rgb, captured
-
-    def allow_foreground_reopen(self, hwnd):
-        self._require_start(hwnd)
-        with self._lock:
-            if self.closed_hwnd == hwnd:
-                self.closed_hwnd = None
 
     def close(self):
         with self._lock:

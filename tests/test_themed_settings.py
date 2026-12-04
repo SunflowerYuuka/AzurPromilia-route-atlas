@@ -281,8 +281,13 @@ class ThemedSettingsTests(unittest.TestCase):
         win = self.open()
         page = self.notebook(win).pages['取景与定位']
         toggles = [w.options['text'] for w in self.descendants(page) if 'variable' in w.options]
-        self.assertEqual(toggles, ['随窗口缩放取景', '显示角色朝向（仅限游戏小地图设为『锁定方向』）'])
+        self.assertEqual(toggles, ['随窗口缩放取景', '显示角色朝向（仅限游戏小地图设为『锁定方向』）',
+                                  '固定窗口取景（默认）', '前台兼容取景（手动选择）'])
+        compat = self.control(win, '前台兼容取景（手动选择）')
+        self.assertEqual(compat.options['variable'].get(), 'fixed')
+        compat.invoke()
         self.control(win, '保存').invoke()
+        self.assertEqual(self.settings['capture_mode'], 'foreground_compat')
         self.assertIs(self.settings['experimental_reacquire'], True)
 
     def test_wav_preview_uses_draft_without_saving_and_is_disabled_off_windows(self):

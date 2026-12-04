@@ -14,7 +14,6 @@ class WindowCapture(unittest.TestCase):
         self.assertEqual(overlay.client_roi(ROI,(1600,900),False),ROI)
         with self.assertRaises(ValueError):overlay.client_roi(ROI,(128,72))
 
-    @unittest.skipUnless(overlay.WINDOWS, 'Windows capture')
     def test_worker_revalidates_focus_and_size_changed_during_matching(self):
         from contextlib import ExitStack
         import queue
@@ -25,7 +24,13 @@ class WindowCapture(unittest.TestCase):
         for change in ('focus', 'size'):
             with self.subTest(change=change), ExitStack() as patches:
                 state = {'focus': 10, 'size': (800, 450)}
-                patches.enter_context(patch.object(overlay, 'foreground', side_effect=lambda: state['focus']))
+                target = Mock(hwnd=10, witness=SimpleNamespace(foreground_epoch=lambda *_: 1))
+                target.validate.side_effect = lambda: 1 if (change == 'focus' and state['focus'] != 10) or (
+                    change == 'size' and state['size'] != (800, 450)) else 0
+                for name, value in {'WINDOWS': True, 'set_capture_dpi': None, 'is_iconic': lambda _: False,
+                                    '_client_box_fully_visible': lambda _: True}.items():
+                    patches.enter_context(patch.object(overlay, name, value, create=True))
+                patches.enter_context(patch.object(overlay, 'foreground', side_effect=lambda: state['focus'], create=True))
                 def title(_handle, name, _limit):
                     name.value = 'Test Game'
                     return len(name.value)
@@ -35,7 +40,7 @@ class WindowCapture(unittest.TestCase):
                 for name, value in {'title_of': title, 'client_rect': client_rect, 'screen_point': lambda *_: True,
                                     'window_at': lambda _: 10, 'ancestor': lambda hwnd, _: hwnd,
                                     '_grab_roi': lambda *_: np.zeros((40, 40, 3), dtype=np.uint8)}.items():
-                    patches.enter_context(patch.object(overlay, name, value))
+                    patches.enter_context(patch.object(overlay, name, value, create=True))
                 calls = []
                 def update(frame, timestamp, *, validate=None):
                     calls.append(frame.size)
@@ -50,7 +55,8 @@ class WindowCapture(unittest.TestCase):
                     Tracker=lambda: SimpleNamespace(update=update), ROI=(0, 0, 40, 40))))
                 stop, results = Mock(), queue.Queue(maxsize=1)
                 stop.is_set.side_effect = lambda: stop.wait.call_count >= 1
-                overlay._tracking_worker({'game_title': 'Test Game', 'roi_auto': False}, {'excluded': ()}, stop, results, (50, 50))
+                overlay._tracking_worker({'capture_mode': 'foreground_compat', 'roi_auto': False},
+                                         {'excluded': ()}, stop, results, (50, 50), target=target)
                 result = results.get_nowait()
                 self.assertFalse(result.trusted)
                 self.assertIsNone(result.position)
@@ -62,7 +68,6 @@ class WindowCapture(unittest.TestCase):
         from ctypes import wintypes as wt
         root=tk.Tk(); self.addCleanup(root.destroy);root.title('Atlas Window Capture QA');root.geometry('800x450+70+50');root.attributes('-topmost',True)
         canvas=tk.Canvas(root,highlightthickness=0,bg='#d321b8');canvas.pack(fill='both',expand=True)
-        src=overlay.LiveSource(ROI,'Atlas Window Capture QA')
         get_pixel=overlay.gdi('GetPixel',wt.DWORD,wt.HDC,ctypes.c_int,ctypes.c_int)
         client_dc=overlay.get_dc(canvas.winfo_id())
         self.addCleanup(overlay.release_dc,canvas.winfo_id(),client_dc)
@@ -84,6 +89,12 @@ class WindowCapture(unittest.TestCase):
         # Avoid stealing foreground focus during unattended tests. Window geometry,
         # occlusion checks and screen pixel capture still use the real HWND.
         root.update(); handle=overlay.ancestor(root.winfo_id(),2)
+        from unittest.mock import Mock
+        from types import SimpleNamespace
+        target = Mock(hwnd=handle, witness=SimpleNamespace(foreground_epoch=lambda *_: 1))
+        target.validate.return_value = 0
+        src = overlay.LiveSource(ROI, target=target, capture_mode='foreground_compat')
+        self.addCleanup(src.close)
         fg=patch.object(overlay,'foreground',return_value=handle);fg.start();self.addCleanup(fg.stop)
         def paint():
             root.update();size=(canvas.winfo_width(),canvas.winfo_height());x,y,w,h=overlay.client_roi(ROI,size);canvas.delete('all');canvas.create_rectangle(x,y,x+w,y+h,fill='#21bd43',outline='');root.update();root.focus_force();root.update();time.sleep(.12);return x,y,w,h

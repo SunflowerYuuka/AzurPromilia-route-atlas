@@ -212,7 +212,7 @@ class RouteHudTest(unittest.TestCase):
         nav = self.nav
         nav.actions, nav.results = queue.Queue(), queue.Queue()
         nav._bounds = lambda: None
-        nav.shared = {'excluded': ()}
+        nav.shared = {'excluded': (), 'capture_target': None}
         nav.last_sequence = nav.last_context = nav.target_changed_at = None
         nav.last_focus_epoch = nav.last_window_stamp = None
         nav.steps = [(None, action) for action in nav.route['progress']]
@@ -249,7 +249,7 @@ class RouteHudTest(unittest.TestCase):
         root.update()
         # No global hotkeys or game capture are needed to inspect the real windows.
         with patch.object(overlay, '_keys_worker'), patch.object(overlay, '_tracking_worker'):
-            nav = overlay.Navigator(root, self.nav.route, self.nav.map, None, None, lambda: None, {})
+            nav = overlay.Navigator(root, self.nav.route, self.nav.map, None, None, lambda: None, {'video': 'fixture'})
             self.addCleanup(nav.close)
             root.update()
             self.assertAlmostEqual(nav.background.attributes('-alpha'), .66, places=2)
@@ -298,7 +298,8 @@ class RouteHudTest(unittest.TestCase):
         with patch.dict(overlay.os.environ, AZUR_MINIMAP_MASK='template', AZUR_MINIMAP_SYMBOLS=''), \
              patch.dict(sys.modules, modules), patch.object(overlay, 'LiveSource', return_value=source), \
              patch.object(overlay, '_validate_capture'):
-            overlay._tracking_worker({}, {'excluded': ()}, stop, queue.Queue(1), (180, 180))
+            overlay._tracking_worker({}, {'excluded': (), 'capture_target': None},
+                                     stop, queue.Queue(1), (180, 180), target=Mock())
         no_match, match = tracker.update.call_args_list
         self.assertEqual(set(no_match.kwargs), {'validate'})
         overlay.np.testing.assert_array_equal(match.args[0], before)
@@ -372,7 +373,8 @@ class RouteHudTest(unittest.TestCase):
         stop.wait.side_effect = consume
         modules = {'vision': SimpleNamespace(Tracker=lambda: tracker, ROI=(0, 0, 40, 40))}
         with patch.dict(sys.modules, modules), patch.object(overlay, 'LiveSource', return_value=source):
-            overlay._tracking_worker({}, {'excluded': ()}, stop, self.nav.results, (400, 400))
+            overlay._tracking_worker({}, {'excluded': (), 'capture_target': None},
+                                     stop, self.nav.results, (400, 400), target=Mock())
         self.assertEqual(indexes, [1, 1, 1, 1, 1, 2])
 
     @unittest.skipUnless(overlay.WINDOWS, 'Windows capture')
@@ -501,9 +503,10 @@ class RouteHudTest(unittest.TestCase):
             return (8, 9), True, 4
         tracker.update.side_effect = update
         with patch.dict(sys.modules, vision=SimpleNamespace(Tracker=lambda: tracker, ROI=(0, 0, 40, 40))), \
-             patch.object(overlay, 'LiveSource', return_value=source), patch.object(overlay, '_validate_capture'), \
+             patch.object(overlay, 'ReplaySource', return_value=source), patch.object(overlay, '_validate_capture'), \
              patch.object(overlay.time, 'monotonic', return_value=10.1):
-            overlay._tracking_worker({}, {'excluded': ()}, stop, results, (100, 100))
+            overlay._tracking_worker({'video': 'fixture'}, {'excluded': (), 'capture_target': None},
+                                     stop, results, (100, 100), target=None)
         tracker.update.assert_called_once()
         source.close.assert_called_once_with()
         self.assertTrue(results.empty())
@@ -542,7 +545,7 @@ class RouteHudTest(unittest.TestCase):
 
     def test_worker_separates_capture_update_and_missing_window_frame(self):
         source, stop, results = Mock(), Mock(), queue.Queue(maxsize=1)
-        shared, samples = {'excluded': ()}, []
+        shared, samples = {'excluded': (), 'capture_target': None}, []
         context = overlay.CaptureContext(10, (800, 450), (0, 0, 40, 40), (0, 0), 'window')
         source.capture_context = context
         source.arrival_epoch = 17
@@ -568,7 +571,7 @@ class RouteHudTest(unittest.TestCase):
         with patch.dict(sys.modules, vision=SimpleNamespace(Tracker=lambda: tracker, ROI=(0, 0, 40, 40))), \
              patch.object(overlay, 'LiveSource', return_value=source), patch.object(overlay, '_validate_capture'), \
              patch.object(overlay.time, 'monotonic', side_effect=lambda: clock[0]):
-            overlay._tracking_worker({}, shared, stop, results, (100, 100))
+            overlay._tracking_worker({}, shared, stop, results, (100, 100), target=None)
         (first, not_idle), (second, idle) = samples
         self.assertIsNone(not_idle)
         self.assertEqual((first.trusted, first.arrival_epoch, first.captured_at), (True, 17, 10.))
@@ -602,8 +605,9 @@ class RouteHudTest(unittest.TestCase):
             source.capture_context = context
             return rgb, t
 
-        frames = iter([(10., screen), (10.25, screen), (10.5, screen._replace(backend='window')),
-                       (10.75, None), (11., screen._replace(backend='window'))])
+        frames = iter([(10., screen), (10.25, screen),
+                       (10.5, screen._replace(backend='window', generation=object())),
+                       (10.75, None), (11., screen._replace(backend='window', generation=object()))])
         source.read.side_effect = read
         source.arrival_epoch = None
         stop.is_set.side_effect = lambda: stop.wait.call_count >= 5
@@ -612,7 +616,8 @@ class RouteHudTest(unittest.TestCase):
         with patch.dict(sys.modules, vision=SimpleNamespace(Tracker=Tracker, ROI=(0, 0, 40, 40))), \
              patch.object(overlay, 'LiveSource', return_value=source), patch.object(overlay, '_validate_capture'), \
              patch.object(overlay.time, 'monotonic', return_value=11.):
-            overlay._tracking_worker({}, {'excluded': ()}, stop, results, (400, 400))
+            overlay._tracking_worker({}, {'excluded': (), 'capture_target': None},
+                                     stop, results, (400, 400), target=Mock())
         self.assertEqual(events, [10., 10.25, 'reset', 10.5, 'reset', 11.])
         self.assertEqual([r.independent for r in published if r.trusted], [True, False, True, True])
         self.assertEqual([r.diagnostic.stage for r in published if r.trusted],

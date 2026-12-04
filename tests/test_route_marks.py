@@ -6,7 +6,7 @@ import unittest
 from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import app
 from exploration import Exploration
@@ -23,6 +23,9 @@ class RouteMarks(unittest.TestCase):
         self.root = tk.Tk()
         self.addCleanup(self.root.destroy)
         self.planner = app.App(self.root)
+        self.enterContext(patch.object(self.planner, '_choose_live_target', side_effect=lambda _:
+                                      Mock(hwnd=77, witness=SimpleNamespace(foreground_epoch=lambda *_: 1))))
+        self.enterContext(patch('overlay._validate_capture'))  # uses injected crop contexts, not native capture
         self.planner.search_catalog()
         self.home = self.planner.home
         self.area = self.home.area
@@ -74,10 +77,12 @@ class RouteMarks(unittest.TestCase):
         self.assertTrue(self.planner.is_explored(self.area, self.a))
 
     def feed_arrival(self, nav, point, start=0):
-        from overlay import TrackingResult
+        from overlay import CaptureContext, TrackingResult
+        context = CaptureContext(nav.target.hwnd, (40, 40), (0, 0, 40, 40), (0, 0), target=nav.target)
         for t in (start, start+.25, start+.5):
             sequence = (nav.last_sequence or 0)+1
-            nav.results.put(TrackingResult((point['x'], point['y']), '已定位', 4, None, True, t, sequence))
+            nav.results.put(TrackingResult((point['x'], point['y']), '已定位', 4, None, True, t, sequence,
+                                           context=context, arrival_epoch=1))
             nav.root.after_cancel(nav.after_id)
             nav._tick()
 
@@ -163,12 +168,14 @@ class RouteMarks(unittest.TestCase):
             self.planner.navigate(False)
         nav = self.planner.nav
         self.addCleanup(nav.close)
-        from overlay import TrackingResult
+        from overlay import CaptureContext, TrackingResult
+        context = CaptureContext(nav.target.hwnd, (40, 40), (0, 0, 40, 40), (0, 0), target=nav.target)
         start = time.monotonic() - 1
         for sequence, t in enumerate((0, .25, .5), 1):
             if sequence == 3:
                 nav._queue_action('done')
-            nav.results.put(TrackingResult((self.a['x'], self.a['y']), '已定位', 4, start+t, True, t, sequence))
+            nav.results.put(TrackingResult((self.a['x'], self.a['y']), '已定位', 4, start+t, True, t, sequence,
+                                           context=context, arrival_epoch=1))
             nav.root.after_cancel(nav.after_id)
             nav._tick()
         self.assertEqual(nav.session.index, 1)

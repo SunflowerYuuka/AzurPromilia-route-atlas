@@ -14,10 +14,11 @@ from typing import NamedTuple
 import numpy as np
 from PIL import Image, ImageOps, ImageTk
 
+from capture_target import CAPTURE_MODES, FIXED, FOREGROUND_COMPAT, TargetLost, WindowTarget
 from navigation_session import NavigationSession, visible_route
 from routes import ROUTE_FOLLOWING
 from theme import theme_manager
-from window_capture import MAX_FRAME_AGE, NoNewWindowFrame, WindowFrameSource, WindowGeneration
+from window_capture import MAX_FRAME_AGE, NoNewWindowFrame, WindowFrameSource, WindowGeneration, WindowMinimized
 
 
 DEFAULT_KEYS = dict(done='F6', skip='F7', undo='F8', interact='F9', view='F10', hide='F11', close='F12')
@@ -51,6 +52,7 @@ if WINDOWS:
 
     hwnd_t, uint, ptr = wt.HWND, wt.UINT, ctypes.POINTER
     foreground = native('GetForegroundWindow', hwnd_t)
+    is_iconic = native('IsIconic', wt.BOOL, hwnd_t)
     title_of = native('GetWindowTextW', ctypes.c_int, hwnd_t, wt.LPWSTR, ctypes.c_int)
     client_rect = native('GetClientRect', wt.BOOL, hwnd_t, ptr(wt.RECT))
     screen_point = native('ClientToScreen', wt.BOOL, hwnd_t, ptr(wt.POINT))
@@ -266,7 +268,9 @@ class CaptureContext(NamedTuple):
     box: tuple[int, int, int, int]
     origin: tuple[int, int]
     backend: str = 'screen'
-    generation: WindowGeneration | None = None  # set when the native session is retired
+    generation: WindowGeneration | None = None  # set when the capture generation is retired
+    target: WindowTarget | None = None  # runtime-only pin; never serialized
+    foreground_epoch: int | None = None  # screen acquisition's observed episode
 
 
 class CaptureFocus:
@@ -315,8 +319,10 @@ def _validate_capture(context, excluded):
     # LiveSource. Use the same physical-pixel DPI context on either thread.
     previous_dpi = set_capture_dpi(-4) if set_capture_dpi else None
     try:
+        if context.target is not None and context.generation is None:
+            raise ValueError('无法确认窗口取景代际')
         if context.backend == 'screen' and foreground() != context.handle:
-            raise ValueError('已暂停 · 请切回游戏')
+            raise ValueError('已暂停 · 请切回指定游戏窗口')
         if context.generation is not None:
             context.generation.validate()
             size, origin = context.generation.geometry[:2]
@@ -328,108 +334,128 @@ def _validate_capture(context, excluded):
             raise ValueError('取景已更新 · 正在重新定位')
         if context.backend == 'screen':
             _check_crop_visibility(context, excluded)
+            if context.target is not None and not _client_box_fully_visible(context):
+                raise ValueError('已暂停 · 小地图未完全可见或被遮挡')
             if foreground() != context.handle:
-                raise ValueError('已暂停 · 请切回游戏')
+                raise ValueError('已暂停 · 请切回指定游戏窗口')
+            if context.target is not None:
+                context.generation.validate()  # geometry and the pin must survive the visibility checks
+                if (context.foreground_epoch is not None and
+                        context.target.witness.foreground_epoch(context.handle) != context.foreground_epoch):
+                    raise ValueError('已暂停 · 前台窗口已切换，请重新取景')
     finally:
         if previous_dpi:
             set_capture_dpi(previous_dpi)
 
 
 class LiveSource:
-    def __init__(self, roi, title, auto_scale=True, *, window_source=None, focus=None, stop=None):
-        self.roi = roi
-        self.auto_scale = auto_scale
-        self.title = [str(title)] if title else ['蓝色星原', 'Azur Promilia', 'AzurPromilia']
-        self.handle = self.size = self.capture_context = self.arrival_epoch = None
-        self.window_source = window_source
-        self.focus = focus
-        self.stop = stop
-        if window_source is not None:
-            window_source.bind_target_check(self._confirm_foreground_target)
-        self._last_stamp = -math.inf
+    def __init__(self, roi, title=None, auto_scale=True, *, target=None, capture_mode=FIXED,
+                 window_source=None, stop=None):
+        if target is None:
+            raise ValueError('请先明确选择本次导航的游戏窗口')
         if not WINDOWS:
             raise ValueError('实机捕获需要 Windows')
-        # Capture thread only. Screen coordinates match Pillow physical pixels on HiDPI.
+        if capture_mode not in CAPTURE_MODES:
+            raise ValueError('未知取景模式，请检查导航设置')
+        self.roi, self.auto_scale, self.target = roi, auto_scale, target
+        self.capture_mode, self.stop = capture_mode, stop
+        self.handle = target.hwnd
+        self.capture_context = self.arrival_epoch = None
+        self._last_stamp = -math.inf
+        self._screen_generation = None
+        self.window_source = None
+        if capture_mode == FIXED:
+            self.window_source = window_source if window_source is not None else WindowFrameSource(
+                focus=target.witness.foreground_epoch, stop=stop)
+            self.window_source.bind_target(target)
         if set_capture_dpi:
             set_capture_dpi(-4)
 
-    def _confirm_foreground_target(self, hwnd):
-        if not hwnd or foreground() != hwnd:
-            return False
-        title = _window_title(hwnd).casefold()
-        return any(t.casefold() in title for t in self.title) and foreground() == hwnd
+    def _stopped(self):
+        return self.stop is not None and self.stop.is_set()
 
     def _check_running(self):
-        if self.stop is not None and self.stop.is_set():
+        if self._stopped():
             raise ValueError('取景已停止')
 
-    def read(self, excluded):
-        self._check_running()
-        self.arrival_epoch = None
-        active = foreground()
-        epoch = self.focus.observe(active) if self.focus is not None and active else None
-        in_game = self._confirm_foreground_target(active)
-        if (self.window_source is not None and self.handle is not None
-                and self.window_source.closed_hwnd == self.handle):
-            # Do not reopen a closed HWND in the background (the number may be reused).
-            self.close()
-            self.handle = self.size = None
-            raise ValueError('取景已更新 · 正在重新定位')
-        handle = active if in_game else self.handle if self.window_source is not None else None
-        if handle is None:
-            raise ValueError('已暂停 · 请切回游戏')
-        try:
-            size, (origin_x, origin_y) = _client_geometry(handle)
-            x, y, w, h = client_roi(self.roi, size, self.auto_scale)
-        except (OSError, ValueError):
-            self.close()
-            self.handle = self.size = None
-            raise
-        changed = self.handle is not None and (self.handle, self.size) != (handle, size)
-        self.handle, self.size = handle, size
-        if changed:
-            self.close()
-            raise ValueError('取景已更新 · 正在重新定位')
-        left, top = origin_x+x, origin_y+y
-        context = CaptureContext(handle, size, (left, top, left+w, top+h), (origin_x, origin_y))
-        if self.window_source is not None:
-            try:
-                if in_game and self.window_source.closed_hwnd == handle:
-                    self.window_source.allow_foreground_reopen(handle)
-                rgb, captured_at = self.window_source.read(handle, size, (x, y, x+w, y+h))
-                if captured_at <= self._last_stamp:
-                    raise ValueError('窗口取景暂无新画面')
-                window_context = context._replace(backend='window', generation=self.window_source.generation)
-                _validate_capture(window_context, excluded)
-            except NoNewWindowFrame:
-                raise
-            except (OSError, ValueError):
-                if not in_game:
-                    raise
-            else:
-                self._check_running()
-                self.capture_context = window_context
-                self.arrival_epoch = self.window_source.arrival_epoch
-                self._last_stamp = captured_at
-                return rgb, captured_at
-        self._check_running()
-        if not in_game or foreground() != handle:
-            raise ValueError('已暂停 · 请切回游戏')
-        _check_crop_visibility(context, excluded)
-        self._check_running()
-        rgb = _grab_roi(left, top, w, h)
-        captured_at = time.monotonic()
-        _validate_capture(context, excluded)
-        self._check_running()
-        self.capture_context = context
-        self._last_stamp = captured_at
-        if epoch is not None and self.focus.observe(handle) == epoch:
-            self.arrival_epoch = epoch
-        return np.asarray(rgb), captured_at
-
-    def close(self):
+    def _retire_generation(self):
         if self.window_source is not None:
             self.window_source.close()
+        if self._screen_generation is not None:
+            self._screen_generation.set()
+            self._screen_generation = None
+
+    def read(self, excluded):
+        self.capture_context = self.arrival_epoch = None
+        self._check_running()
+        try:
+            result = self._read(excluded)
+            if result[0] is None and result[1] is None:
+                raise WindowMinimized('已暂停 · 指定窗口已最小化，等待新画面')
+            return result
+        except TargetLost:
+            self.close()
+            raise
+
+    def _read(self, excluded):
+        generation_epoch = self.target.validate()
+        handle = self.handle
+        if is_iconic(handle):
+            self._retire_generation()
+            self.target.validate()
+            return None, None  # caller maps this sentinel to a typed no-fresh-frame pause
+        try:
+            size, origin = _client_geometry(handle)
+            x, y, w, h = client_roi(self.roi, size, self.auto_scale)
+        except (OSError, ValueError):
+            self._retire_generation()
+            self.target.validate()
+            raise
+        left, top = origin[0]+x, origin[1]+y
+        context = CaptureContext(handle, size, (left, top, left+w, top+h), origin, target=self.target)
+        if self.capture_mode == FIXED:
+            rgb, stamp = self.window_source.read(handle, size, (x, y, x+w, y+h))
+            if stamp <= self._last_stamp:
+                raise ValueError('窗口取景暂无新画面')
+            context = context._replace(backend='window', generation=self.window_source.generation)
+            epoch = self.window_source.arrival_epoch
+        else:
+            def measure(hwnd):
+                if self.target.validate() != generation_epoch or is_iconic(hwnd):
+                    raise ValueError('取景已更新 · 正在重新定位')
+                return _client_geometry(hwnd)
+
+            geometry = size, origin
+            previous = self._screen_generation
+            if previous is not None:
+                try:
+                    previous.validate()
+                except ValueError:
+                    self._retire_generation()
+                    raise
+            generation = previous or WindowGeneration(handle, geometry, measure, self._stopped)
+            self._screen_generation = generation
+            context = context._replace(generation=generation)
+            _validate_capture(context, excluded)
+            observe = self.target.witness.foreground_epoch
+            epoch = observe(handle)
+            if epoch is None:
+                raise ValueError('无法确认前台连续性，已停用自动到达确认')
+            context = context._replace(foreground_epoch=epoch)
+            generation.validate()
+            self._check_running()
+            if foreground() != handle:
+                raise ValueError('已暂停 · 请切回指定游戏窗口')
+            rgb = np.asarray(_grab_roi(left, top, w, h))
+            stamp = time.monotonic()
+        _validate_capture(context, excluded)
+        self._check_running()
+        self.capture_context, self.arrival_epoch, self._last_stamp = context, epoch, stamp
+        return rgb, stamp
+
+    def close(self):
+        self._retire_generation()
+        self.target.close()
 
 
 def _window_title(handle):
@@ -501,16 +527,20 @@ class _ForegroundEpoch:
         return self.value
 
 
+def _client_box_fully_visible(context):
+    dc = get_dc(context.handle)
+    try:
+        return bool(dc and _client_crop_visible(dc, context.handle, context.box))
+    finally:
+        if dc:
+            release_dc(context.handle, dc)
+
+
 def _alert_crop_still_visible(context, excluded):
     previous_dpi = set_capture_dpi(-4) if set_capture_dpi else None
     try:
         _check_crop_visibility(context, excluded)
-        dc = get_dc(context.handle)
-        try:
-            return bool(dc and _client_crop_visible(dc, context.handle, context.box))
-        finally:
-            if dc:
-                release_dc(context.handle, dc)
+        return _client_box_fully_visible(context)
     finally:
         if previous_dpi:
             set_capture_dpi(previous_dpi)
@@ -519,9 +549,9 @@ def _alert_crop_still_visible(context, excluded):
 class RareGameSource:
     """Foreground-only client crops; no tracking state or access to the desktop DC."""
 
-    def __init__(self, profile, roi, title, auto_scale, shared, *, epoch):
+    def __init__(self, profile, roi, title, auto_scale, shared, *, epoch, target=None):
         self.profile, self.roi, self.auto_scale, self.shared = profile, roi, auto_scale, shared
-        self.epoch = epoch
+        self.epoch, self.target = epoch, target
         self.titles = tuple(t.casefold() for t in ([str(title)] if title else
                                                   ['蓝色星原', 'Azur Promilia', 'AzurPromilia']))
         self.previous = None
@@ -534,6 +564,10 @@ class RareGameSource:
 
     def _sample(self):
         hwnd = foreground()
+        if self.target is not None:
+            if hwnd != self.target.hwnd:
+                return None
+            geometry_epoch = self.target.validate()
         title = _window_title(hwnd)
         epoch = self.epoch()
         if (epoch is None or title.casefold() != self.profile.window_title.casefold()
@@ -552,9 +586,11 @@ class RareGameSource:
             return None  # break pending hit/absence evidence when the capture context changes
 
         def eligible():
-            return (self.epoch() == epoch and foreground() == hwnd and _window_title(hwnd) == title
+            return ((self.target is None or self.target.validate() == geometry_epoch)
+                    and self.epoch() == epoch and foreground() == hwnd and _window_title(hwnd) == title
                     and _window_identity(hwnd) == process and _client_geometry(hwnd) == (size, origin)
-                    and foreground() == hwnd and self.epoch() == epoch)
+                    and foreground() == hwnd and self.epoch() == epoch
+                    and (self.target is None or self.target.validate() == geometry_epoch))
 
         def capture(channel, box):
             if channel is None:
@@ -603,9 +639,10 @@ class RareGameSource:
         return at, mini_hit, view_hit, validate
 
 
-def _rare_worker(settings, shared, stop):
-    # Fail closed for planning, replay, missing/invalid calibrations and non-Windows.
-    if not WINDOWS or settings.get('video') or settings.get('rare_kibo_enabled') is not True:
+def _rare_worker(settings, shared, stop, *, target=None):
+    # The optional GDI alert path must never introduce a second source in fixed mode.
+    if (not WINDOWS or settings.get('video') or settings.get('rare_kibo_enabled') is not True
+            or settings.get('capture_mode') != FOREGROUND_COMPAT or target is None):
         return
     from rare_kibo import alert_sound, load_profile, monitor
     from vision import ROI
@@ -616,18 +653,11 @@ def _rare_worker(settings, shared, stop):
         roi = tuple(map(int, settings.get('roi') or ROI))
         if set_capture_dpi:
             set_capture_dpi(-4)
-        epoch = _ForegroundEpoch()
-        epoch.thread.start()
-        try:
-            if not epoch.ready.wait(.5) or epoch.read() is None or stop.is_set():
-                return
-            source = RareGameSource(profile, roi, settings.get('game_title'),
-                                    settings.get('roi_auto', roi == tuple(ROI)), shared, epoch=epoch.read)
-            monitor(stop, source.sample, lambda eligible: alert_sound.request(
-                settings.get('rare_kibo_wav'), eligible, automatic=True))
-        finally:
-            epoch.stop.set()
-            epoch.thread.join()  # only the monitor thread waits; one hook worker at a time
+        source = RareGameSource(profile, roi, settings.get('game_title'),
+                                settings.get('roi_auto', roi == tuple(ROI)), shared,
+                                epoch=lambda: target.witness.foreground_epoch(target.hwnd), target=target)
+        monitor(stop, source.sample, lambda eligible: alert_sound.request(
+            settings.get('rare_kibo_wav'), eligible, automatic=True))
     except Exception as exc:
         # Optional alert errors cannot suspend the tracking worker or publish results.
         logging.getLogger(__name__).warning('Rare Kibo monitoring paused (%s)', type(exc).__name__)
@@ -714,7 +744,7 @@ class TrackingResult(NamedTuple):
     diagnostic: TrackingDiagnostic | None = None
 
 
-def _tracking_worker(settings, shared, stop, results, map_size, *, terrain_mask_for=None):
+def _tracking_worker(settings, shared, stop, results, map_size, *, target=None, terrain_mask_for=None):
     """Optionally accept a per-capture mask producer (rgb, timestamp) -> native mask."""
     source = tracker = None
     fast = False
@@ -757,13 +787,11 @@ def _tracking_worker(settings, shared, stop, results, map_size, *, terrain_mask_
         # Only apply the color mask to the native HUD, not a manual crop or replay.
         native_roi = (55, 33, 180, 180)
         native_mask = not video and roi == native_roi
-        focus = shared.get('capture_focus')
         if video:
             source = ReplaySource(video, roi)
         else:
-            window_source = WindowFrameSource(focus=focus.observe if focus is not None else None, stop=stop)
-            source = LiveSource(roi, settings.get('game_title'), settings.get('roi_auto', roi == tuple(ROI)),
-                                window_source=window_source, focus=focus, stop=stop)
+            source = LiveSource(roi, auto_scale=settings.get('roi_auto', roi == tuple(ROI)), target=target,
+                                capture_mode=settings.get('capture_mode', FIXED), stop=stop)
         area = settings.get('susu_area')
         _, sample_interval = tracking_profile(area, os.environ, replay=bool(video))
         if area:
@@ -840,10 +868,22 @@ def _tracking_worker(settings, shared, stop, results, map_size, *, terrain_mask_
                     elif stage == 'locked':  # Rejected by the worker's existing output bounds check.
                         stage = 'unavailable'
                     publish(None, '定位中 · 请重新校准' if start-lost >= 3 else '定位中', votes, stage=stage)
-            except NoNewWindowFrame:
-                # A short poll miss is telemetry, not a position sample or a tracker reset.
+            except NoNewWindowFrame as exc:
+                # A short, healthy poll miss is telemetry. Minimize retires the
+                # generation and must clear all evidence, even before restoration.
                 if not stop.is_set():
-                    shared['capture_idle'] = TrackingDiagnostic('no_frame', capture_ms, None)
+                    if isinstance(exc, WindowMinimized):
+                        if previous_context is not None:
+                            tracker.reset_tracking()
+                            previous_context = previous_pixels = None
+                        publish(None, str(exc), 0, stage='no_frame')
+                    else:
+                        shared['capture_idle'] = TrackingDiagnostic('no_frame', capture_ms, None)
+            except TargetLost as exc:
+                if previous_context is not None:
+                    tracker.reset_tracking()
+                publish(None, str(exc), 0)
+                break
             except EOFError:
                 publish(None, '回放结束', 0)
                 break
@@ -970,7 +1010,12 @@ def _clip_ray(cx, cy, tx, ty, w, h):
 class Navigator:
     """Owns two aligned top-level windows, a viewer and two stoppable workers."""
     def __init__(self, root, route, map_image, image_path, on_progress, on_close, settings, *,
-                 on_indexed_progress=None, progress_error=None):
+                 target=None, on_indexed_progress=None, progress_error=None):
+        self.target = target
+        if not settings.get('video'):
+            if target is None:
+                raise ValueError('请先选择本次导航的游戏窗口')
+            target.validate()
         self.root, self.route, self.map = root, route, map_image
         self.image_path, self.on_progress, self.on_close = image_path, on_progress, on_close
         self.on_indexed_progress = on_indexed_progress
@@ -1027,16 +1072,23 @@ class Navigator:
         self.stop_button.pack(fill='both', expand=True)
         self.stop_window.deiconify()
         self.stop_window.update_idletasks()
-        self.shared = {'excluded': (), 'capture_focus': CaptureFocus() if WINDOWS and not settings.get('video') else None}
+        self.shared = {'excluded': (), 'capture_target': target,
+                       'capture_focus': target.witness if target is not None else None}
         self._show()
         self._bounds()
-        self.threads = [threading.Thread(target=_tracking_worker, args=(dict(settings), self.shared, self.stop, self.results, map_image.size), daemon=True)]
+        self.threads = [threading.Thread(target=_tracking_worker, args=(dict(settings), self.shared, self.stop, self.results, map_image.size),
+                                         kwargs={'target': target}, daemon=True)]
         self.rare_monitor_stop = None
         if WINDOWS:
             if settings.get('rare_kibo_enabled') is True and not settings.get('video'):
-                from rare_kibo import alert_monitor
-                frozen_settings = dict(settings)
-                self.rare_monitor_stop = alert_monitor.start(lambda stop: _rare_worker(frozen_settings, self.shared, stop))
+                if settings.get('capture_mode') == FOREGROUND_COMPAT:
+                    from rare_kibo import alert_monitor
+                    frozen_settings = dict(settings)
+                    self.rare_monitor_stop = alert_monitor.start(
+                        lambda stop: _rare_worker(frozen_settings, self.shared, stop, target=target))
+                else:
+                    self.warning = '稀有奇波提示仅用于前台兼容导航'
+                    self.actions.put(('error', self.warning))
             self.threads.append(threading.Thread(target=_keys_worker, args=(self.keys, self.stop, self.actions, self._queue_action), daemon=True))
         else:
             self.interactive = True
@@ -1127,8 +1179,12 @@ class Navigator:
         sample_start = None
         self._bounds()
         focus = self.shared.get('capture_focus')
-        if focus is not None:
-            epoch = focus.observe()
+        observe_focus = (getattr(focus, 'foreground_epoch', None) or focus.observe) if focus is not None else None
+        if observe_focus is not None:
+            try:
+                epoch = observe_focus()
+            except (OSError, ValueError):
+                epoch = None
             if epoch != self.last_focus_epoch:
                 self.session.reset_arrival()
                 self.last_focus_epoch = epoch
@@ -1165,6 +1221,20 @@ class Navigator:
             trusted = result.trusted and result.position is not None
             status, votes = result.status, result.votes
             window = result.context is not None and result.context.backend == 'window'
+            expected_target = self.shared.get('capture_target')
+            if result.context is not None and result.context.target is not None:
+                try:
+                    if result.context.generation is None:
+                        raise ValueError('无法确认窗口取景代际')
+                    result.context.generation.validate()
+                    if (result.context.foreground_epoch is not None and
+                            result.context.target.witness.foreground_epoch() != result.context.foreground_epoch):
+                        raise ValueError('已暂停 · 前台窗口已切换，请重新取景')
+                except (OSError, ValueError) as exc:
+                    trusted, status, votes = False, str(exc), 0
+            if (trusted and expected_target is not None and
+                    (result.context is None or result.context.target is not expected_target)):
+                trusted, status, votes = False, '无法确认结果属于指定窗口', 0
             if trusted and result.context is not None:
                 try:
                     _validate_capture(result.context, self.shared['excluded'])
@@ -1189,10 +1259,13 @@ class Navigator:
             sample_boundary = result.captured_at if window else sample_start
             in_flight = (sample_boundary is not None and self.target_changed_at is not None and
                          sample_boundary <= self.target_changed_at)
-            arrival_allowed = not window
-            if focus is not None and result.context is not None:
+            arrival_allowed = not window and (result.context is None or result.context.target is None)
+            if observe_focus is not None and result.context is not None:
                 # Position trust and permission to vote for arrival are separate.
-                current = focus.observe(result.context.handle)
+                try:
+                    current = observe_focus(result.context.handle if result.context.target is not None else None)
+                except (OSError, ValueError):
+                    current = None
                 arrival_allowed = current is not None and current == result.arrival_epoch
                 if current != self.last_focus_epoch:
                     self.session.reset_arrival()
@@ -1519,6 +1592,8 @@ class Navigator:
             return
         self.closed = True
         self.stop.set()
+        if self.target is not None:
+            self.target.close()
         if self.rare_monitor_stop is not None:
             from rare_kibo import alert_monitor
             alert_monitor.cancel(self.rare_monitor_stop)

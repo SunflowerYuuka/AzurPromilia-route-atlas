@@ -18,6 +18,7 @@ class WindowFrameTests(unittest.TestCase):
         self.source = WindowFrameSource(capture_factory=self.capture, geometry=lambda _: self.geometry,
                                         clock=lambda: self.now, native_clock=lambda: self.native_now)
         self.source.bind_target_check(lambda _: True)
+        self.source._confirm_target = lambda _: True
         self.native_now = 1
         self.addCleanup(self.source.close)
 
@@ -130,6 +131,7 @@ class WindowFrameTests(unittest.TestCase):
     def test_callback_during_unapproved_start_does_not_copy(self):
         fg, observed = [True], []
         self.source.bind_target_check(lambda _: fg[0])
+        self.source._confirm_target = lambda _: fg[0]
         class Frame:
             width, height, timespan = 262, 212, 12
             @property
@@ -224,8 +226,14 @@ class WindowFrameTests(unittest.TestCase):
             self.read(hwnd=78)
 
 
-@unittest.skipUnless(overlay.WINDOWS, 'Windows source selector')
 class LiveSelectorTests(unittest.TestCase):
+    def setUp(self):
+        self.target = Mock(hwnd=77, witness=SimpleNamespace(foreground_epoch=lambda *_: None))
+        self.target.validate.return_value = 0
+        self.enterContext(patch.object(overlay, 'WINDOWS', True))
+        self.enterContext(patch.object(overlay, 'set_capture_dpi', None, create=True))
+        self.enterContext(patch.object(overlay, 'is_iconic', return_value=False, create=True))
+
     def test_stop_during_wgc_startup_does_not_grab_legacy_screen(self):
         import queue
         import sys
@@ -241,7 +249,7 @@ class LiveSelectorTests(unittest.TestCase):
                 return Mock()
 
         geometry = ((800, 450), (100, 200), (99, 169, 901, 651))
-        with patch.object(overlay, 'foreground', return_value=77), \
+        with patch.object(overlay, 'foreground', return_value=77, create=True), \
              patch.object(overlay, '_window_title', return_value='Test Game'), \
              patch.object(overlay, '_client_geometry', return_value=geometry[:2]), \
              patch.object(overlay, '_check_crop_visibility'), \
@@ -251,32 +259,32 @@ class LiveSelectorTests(unittest.TestCase):
              patch.dict(sys.modules, vision=SimpleNamespace(Tracker=lambda: tracker, ROI=(0, 0, 40, 40))):
             with patch.object(stop, 'wait', side_effect=lambda _: stop.set()):
                 overlay._tracking_worker({'game_title': 'Test Game', 'roi': (0, 0, 40, 40), 'roi_auto': False},
-                                         {'excluded': ()}, stop, results, (100, 100))
+                                         {'excluded': ()}, stop, results, (100, 100), target=self.target)
         screen.assert_not_called()
         self.assertTrue(results.empty(), list(results.queue))
         tracker.update.assert_not_called()
 
-    def test_empty_slot_preserves_window_backend_but_mapping_failure_falls_back(self):
+    def test_empty_slot_and_mapping_failure_never_fall_back(self):
         import window_capture as wgc
         rgb = np.full((40, 40, 3), 9, dtype='uint8')
         window = Mock(generation=None, arrival_epoch=None, closed_hwnd=None)
-        with patch.object(overlay, 'foreground', return_value=77), \
+        with patch.object(overlay, 'foreground', return_value=77, create=True), \
              patch.object(overlay, '_window_title', return_value='Test Game'), \
              patch.object(overlay, '_client_geometry', return_value=((800, 450), (100, 200))), \
              patch.object(overlay, '_check_crop_visibility'), patch.object(overlay, '_grab_roi', return_value=rgb) as screen, \
              patch.object(overlay.time, 'monotonic', return_value=10.5), \
-             patch.object(overlay, '_validate_capture', side_effect=[None, ValueError('DWM changed'), None]):
-            source = overlay.LiveSource((0, 0, 40, 40), 'Test Game', False, window_source=window)
+             patch.object(overlay, '_validate_capture', side_effect=[None, ValueError('DWM changed')]):
+            source = overlay.LiveSource((0, 0, 40, 40), 'Test Game', False, target=self.target, window_source=window)
             self.addCleanup(source.close)
             window.read.side_effect = [(rgb, 10.), wgc.NoNewWindowFrame('empty'), (rgb, 10.25)]
             source.read(())
             with self.assertRaises(wgc.NoNewWindowFrame):
                 source.read(())
             screen.assert_not_called()
-            self.assertEqual(source.capture_context.backend, 'window')
-            source.read(())
-            self.assertEqual(source.capture_context.backend, 'screen')
-            screen.assert_called_once()
+            with self.assertRaisesRegex(ValueError, 'DWM changed'):
+                source.read(())
+            self.assertIsNone(source.capture_context)
+            screen.assert_not_called()
 
     def test_matching_retires_generation_on_dwm_only_geometry_change(self):
         import queue
@@ -304,78 +312,18 @@ class LiveSelectorTests(unittest.TestCase):
         self.assertFalse(results.get_nowait().trusted)
         tracker.reset_tracking.assert_called_once_with()
 
-    def test_window_frame_older_than_published_screen_is_not_replayed(self):
+    def test_window_frame_older_than_last_result_is_not_replayed(self):
         rgb = np.full((40, 40, 3), 9, dtype='uint8')
-        window = Mock(generation=None, arrival_epoch=None)
-        window.read.side_effect = [ValueError('startup'), (rgb, 9.99), (rgb, 10.5)]
-        with patch.object(overlay, 'foreground', return_value=77), \
-             patch.object(overlay, '_window_title', return_value='Test Game'), \
-             patch.object(overlay, '_client_geometry', return_value=((800, 450), (100, 200))), \
-             patch.object(overlay, '_check_crop_visibility'), patch.object(overlay, '_grab_roi', return_value=rgb), \
-             patch.object(overlay.time, 'monotonic', side_effect=[10., 10.25]):
-            source = overlay.LiveSource((0, 0, 40, 40), 'Test Game', False, window_source=window)
+        import window_capture as wgc
+        geometry = ((800, 450), (100, 200), (100, 200, 900, 650))
+        generation = wgc.WindowGeneration(77, geometry, lambda _: geometry)
+        window = Mock(generation=generation, arrival_epoch=None)
+        window.read.side_effect = [(rgb, 10.), (rgb, 9.99), (rgb, 10.5)]
+        with patch.object(overlay, '_client_geometry', return_value=geometry[:2]):
+            source = overlay.LiveSource((0, 0, 40, 40), 'Test Game', False, target=self.target, window_source=window)
             self.addCleanup(source.close)
             self.assertEqual(source.read(())[1], 10.)
-            self.assertEqual(source.read(())[1], 10.25)
-            self.assertEqual(source.capture_context.backend, 'screen')
+            with self.assertRaisesRegex(ValueError, '暂无新画面'):
+                source.read(())
             self.assertEqual(source.read(())[1], 10.5)
             self.assertEqual(source.capture_context.backend, 'window')
-
-    def test_native_close_unpins_hwnd_until_it_is_selected_in_foreground_again(self):
-        rgb = np.full((40, 40, 3), 9, dtype='uint8')
-        window = Mock(generation=None, arrival_epoch=None, closed_hwnd=None)
-        window.read.side_effect = [(rgb, 10.), (rgb, 10.25)]
-        fg = [77]
-        with patch.object(overlay, 'foreground', side_effect=lambda: fg[0]), \
-             patch.object(overlay, '_window_title', side_effect=lambda h: 'Test Game' if h == 77 else 'Other'), \
-             patch.object(overlay, '_client_geometry', return_value=((800, 450), (100, 200))):
-            source = overlay.LiveSource((0, 0, 40, 40), 'Test Game', False, window_source=window)
-            self.addCleanup(source.close)
-            source.read(())
-            fg[0] = 88
-            window.closed_hwnd = 77  # numerical handle could be reused by another window
-            with self.assertRaises(ValueError):
-                source.read(())
-            self.assertEqual(window.read.call_count, 1)
-
-    def test_pinned_target_fallback_and_geometry_generation(self):
-        state = {'fg': 77, 'size': (800, 450)}
-        window = Mock()
-        window.arrival_epoch = window.generation = None
-        rgb = np.full((40, 40, 3), 71, dtype='uint8')
-        window.read.side_effect = [ValueError('timeout'), (rgb, 10.), (rgb, 11.),
-                                   ValueError('timeout'), (rgb, 12.), (rgb, 13.)]
-        with patch.object(overlay, 'foreground', side_effect=lambda: state['fg']), \
-             patch.object(overlay, '_window_title', side_effect=lambda h: 'Test Game' if h == 77 else 'Other'), \
-             patch.object(overlay, '_client_geometry', side_effect=lambda _: (state['size'], (100, 200))), \
-             patch.object(overlay, '_check_crop_visibility') as visibility, \
-             patch.object(overlay, '_grab_roi', return_value=rgb) as screen, \
-             patch.object(overlay.time, 'monotonic', return_value=9.):
-            source = overlay.LiveSource((0, 0, 40, 40), 'Test Game', False, window_source=window)
-            self.addCleanup(source.close)
-            source.read(())
-            old = source.capture_context
-            self.assertEqual(old.backend, 'screen')
-            self.assertEqual(screen.call_count, 1)
-            self.assertGreater(visibility.call_count, 0)
-            state['fg'] = 88
-            for _ in range(2):
-                source.read(())
-                self.assertEqual(source.capture_context.handle, 77)
-                self.assertEqual(source.capture_context.backend, 'window')
-                self.assertIsNone(source.arrival_epoch)
-            with self.assertRaises(ValueError):
-                source.read(())
-            self.assertEqual(screen.call_count, 1)
-            state['fg'] = 77
-            window.arrival_epoch = 3
-            source.read(())
-            self.assertIsNotNone(source.arrival_epoch)
-            self.assertNotEqual(source.capture_context, old)
-            before_resize = source.capture_context
-            state['size'] = (900, 500)
-            with self.assertRaisesRegex(ValueError, '取景已更新'):
-                source.read(())
-            source.read(())
-            self.assertNotEqual(source.capture_context, before_resize)
-            self.assertEqual([c.args[0] for c in window.read.call_args_list], [77]*6)
