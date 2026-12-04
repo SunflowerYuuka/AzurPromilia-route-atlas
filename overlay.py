@@ -1040,8 +1040,8 @@ class Navigator:
             self.threads.append(threading.Thread(target=_keys_worker, args=(self.keys, self.stop, self.actions, self._queue_action), daemon=True))
         else:
             self.interactive = True
-            for action, key in self.keys.items():
-                seq = key.replace('Ctrl+', 'Control-').replace('+', '-')
+            for action in DEFAULT_KEYS:
+                seq = self.keys[action].replace('Ctrl+', 'Control-').replace('+', '-')
                 self.hud.bind(f'<{seq}>', lambda _, a=action: self._act(a))
         for thread in self.threads:
             thread.start()

@@ -128,6 +128,24 @@ class RouteDeletion(unittest.TestCase):
             self.assertEqual(backup.parent, self.data / ARCHIVE)
             self.assertEqual(backup.read_bytes(), raw)
 
+    def test_archive_rejects_legacy_route_after_edit_creates_second_manifest(self):
+        legacy = self.lib.routes / 'legacy-name.json'
+        legacy_bytes = json.dumps(make_route('legacy'), indent=2).encode('utf-8')
+        legacy.write_bytes(legacy_bytes)
+        route, = self.lib.all()
+        route['name'] = 'Edited legacy route'
+        self.lib.save(route)
+        canonical = self.manifest('legacy')
+        edited_bytes = canonical.read_bytes()
+        self.assertEqual(json.loads(edited_bytes)['name'], 'Edited legacy route')
+
+        with self.assertRaisesRegex(ValueError, '找不到唯一的路线清单，未归档任何路线'):
+            self.lib.archive_route('legacy')
+
+        self.assertEqual(legacy.read_bytes(), legacy_bytes)
+        self.assertEqual(canonical.read_bytes(), edited_bytes)
+        self.assertFalse((self.data / ARCHIVE).exists())
+
     def test_archive_rejects_non_regular_source_and_destination(self):
         self.assertTrue(hasattr(self.lib, 'archive_route'), 'archive API is not implemented')
         source = self.manifest('invalid')

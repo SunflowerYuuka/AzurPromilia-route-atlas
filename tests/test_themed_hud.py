@@ -82,7 +82,7 @@ class ThemedHudTest(unittest.TestCase):
             with self.subTest(status=status, enabled=enabled, heading=heading, expires=expires):
                 self.assertEqual(display(status, enabled, heading, expires, 10.), expected)
 
-    def navigator(self):
+    def navigator(self, **settings):
         root = Mock()
         root._root.return_value = root
         root._azur_theme_manager = None
@@ -97,10 +97,21 @@ class ThemedHudTest(unittest.TestCase):
         route = {'mode': 'target_navigation', 'progress': ['done'], 'points': [
             dict(x=160, y=160, name='previous'), dict(x=200, y=200, name='preview', images=['preview.png'])]}
         nav = overlay.Navigator(root, route, Image.new('RGB', (400, 400)), None, None, Mock(),
-                                {'geometry': '240x160+0+0', 'show_character_heading': True})
+                                {'geometry': '240x160+0+0', 'show_character_heading': True, **settings})
         nav.position, nav.status = (201, 200), '已定位'
         nav.diagnostic = overlay.TrackingDiagnostic('no_frame', 12, 52)
         return root, nav
+
+    def test_fallback_ignores_unknown_actions_without_overriding_shortcuts(self):
+        keys = {'interact': 'Ctrl+F9', 'future_action': 'Ctrl+F9', 'future_other': 'F22'}
+        _, nav = self.navigator(keys=keys)
+        bindings = dict(call.args for call in nav.hud.bind.call_args_list)
+        self.assertNotIn('<F22>', bindings)
+        self.assertNotIn('<F9>', bindings)
+        self.assertTrue(nav.interactive)
+        bindings['<Control-F9>'](None)
+        self.assertFalse(nav.interactive, 'the supported shortcut must still dispatch interact')
+        self.assertEqual(keys, {'interact': 'Ctrl+F9', 'future_action': 'Ctrl+F9', 'future_other': 'F22'})
 
     def test_narrow_hud_prefers_status_and_keeps_actions(self):
         _, nav = self.navigator()

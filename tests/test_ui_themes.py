@@ -4,12 +4,14 @@ import tkinter as tk
 import unittest
 from pathlib import Path
 from tkinter import ttk
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from PIL import Image
 
 import app
 import theme
+from routes import Library, ROUTE_FOLLOWING
 from susu_ui import choose_points
 
 
@@ -50,6 +52,53 @@ class ComboboxPopdownThemes(unittest.TestCase):
                                    'curselection': (1,), 'active': 1})
 
 
+def write_planner_fixture(base):
+    image = base / 'map.png'
+    map_info = dict(id='base', version='1', width=1000, height=500)
+    Image.new('RGB', (map_info['width'], map_info['height']), 'navy').save(image)
+    (base / 'map-source.json').write_text('{"map_id":"base","version":"1"}', encoding='utf-8')
+    (base / 'settings.json').write_text('{"theme":"c"}', encoding='utf-8')
+    # Settings mark this library initialized, so App will not seed the sample.
+    route = dict(id='theme-fixture', name='Theme fixture', map=map_info,
+                 mode=ROUTE_FOLLOWING, progress=[], points=[
+        dict(id='plant', name='Plant', type='resource', x=140, y=90),
+        dict(id='waypoint', name='Waypoint', type='waypoint', x=320, y=210),
+    ])
+    Library(base, map_info).save(route)
+    return image
+
+
+class PlannerThemeFixture(unittest.TestCase):
+    def test_shared_fixture_loads_and_draws_a_route_line_without_tk(self):
+        base = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        write_planner_fixture(base)
+        canvas = Mock(winfo_width=lambda: 1000, winfo_height=lambda: 500)
+
+        def build(planner):
+            # Stand in for the UI surface only; App still loads, selects and draws the route.
+            planner.canvas = canvas
+            planner.list = Mock(curselection=lambda: ())
+            planner.source_label = Mock()
+            planner.combo = Mock()
+            planner.route_buttons = []
+            planner.route_mode = Mock(winfo_children=lambda: ())
+
+        with (patch.object(app, 'ASSETS', base), patch.object(app, 'DATA', base),
+              patch('susu_data.areas', return_value=[]), patch.object(app, 'theme_manager'),
+              patch.object(app, 'tk', SimpleNamespace(StringVar=Mock())),
+              patch.object(app.App, 'build', build), patch.object(app.App, '_paint_basemap')):
+            planner = app.App(Mock())
+
+        self.assertIsNotNone(planner.route, 'theme fixture must provide an explicit saved route')
+        self.assertEqual([route['id'] for route in planner.items], ['theme-fixture'])
+        self.assertEqual(planner.route['map'], planner.map_info)
+        self.assertGreater(canvas.create_line.call_count, 0)
+        line = canvas.create_line.call_args
+        self.assertEqual(line.args, (140., 90., 320., 210.))
+        self.assertEqual(line.kwargs['tags'], 'route_line')
+        self.assertEqual((base / 'settings.json').read_text(encoding='utf-8'), '{"theme":"c"}')
+
+
 class UIThemes(unittest.TestCase):
     def setUp(self):
         self.root = tk.Tk()
@@ -81,10 +130,7 @@ class UIThemes(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         base = Path(directory.name)
-        image = base / 'map.png'
-        Image.new('RGB', (1000, 500), 'navy').save(image)
-        (base / 'map-source.json').write_text('{"map_id":"base","version":"1"}')
-        (base / 'settings.json').write_text('{"theme":"c"}')
+        image = write_planner_fixture(base)
         pin = dict(id=11, name='Plant', category='Plants', x=140, y=90)
         area = dict(id='first', name='First', image=image, version='v', width=1000,
                     height=500, points=[pin])
