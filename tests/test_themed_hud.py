@@ -156,7 +156,7 @@ class ThemedHudTest(unittest.TestCase):
         canvas = nav.canvas
         for width, height in ((240, 160), (360, 300)):
             for key, display in [('F10', 'F10'), ('Ctrl+F10', 'Ctrl+F10'),
-                                 ('Ctrl+F' + '0' * 40 + '10', 'Ctrl+F10')]:
+                                 ('Ctrl+F' + '0' * 40 + '10', 'Ctrl+F10'), (7, '7')]:
                 with self.subTest(width=width, key=key):
                     nav.keys['view'] = key
                     canvas.width, canvas.height = width, height

@@ -904,6 +904,7 @@ def hud_tracking_display(status: str, heading_enabled: bool, heading: float | No
 
 def _hud_shortcut(key):
     """Normalize equivalent function-key spellings for display, not binding."""
+    key = str(key)
     prefix, separator, button = key.strip().rpartition('+')
     if button.upper().startswith('F') and button[1:].isdigit():
         try:
