@@ -68,7 +68,10 @@ def validate_draft(data):
                 rare_kibo_enabled=data['rare_kibo_enabled'], rare_kibo_wav=data['rare_kibo_wav'],
                 record_diagnostics=data.get('record_diagnostics', False),
                 diagnostic_screenshots=data.get('diagnostic_screenshots', True),
-                diagnostic_coordinates=data.get('diagnostic_coordinates', True))
+                diagnostic_coordinates=data.get('diagnostic_coordinates', True),
+                experimental_boss=data.get('experimental_boss', False) is True,
+                experimental_egg=data.get('experimental_egg', False) is True,
+                experimental_coarse=data.get('experimental_coarse', False) is True)
 
 
 def save_fields(settings, fields, save):
@@ -197,6 +200,11 @@ def configure(parent, settings, save) -> tk.Toplevel:
               style='Muted.TLabel', wraplength=440).grid(row=3, column=0, columnspan=2, sticky='w', pady=(8, 4))
     ttk.Label(diagnostics, text='相同场景先全关记录，再每次只开一项；报障请附日志、截图和相对时间。',
               style='Muted.TLabel', wraplength=440).grid(row=5, column=0, columnspan=2, sticky='w')
+    for row, key, label in ((6, 'experimental_boss', '实验：Boss 红/金边框遮罩（默认关闭）'),
+                            (7, 'experimental_egg', '实验：结构化闪烁蛋遮罩（默认关闭）'),
+                            (8, 'experimental_coarse', '实验：失锁后粗搜候选（默认关闭）')):
+        var = flag(key, settings.get(key, False) is True)
+        ttk.Checkbutton(diagnostics, text=label, variable=var).grid(row=row, column=0, columnspan=2, sticky='w', pady=2)
     ttk.Button(diagnostics, text='打开日志目录', command=lambda: os.startfile(str(settings.get('_diagnostics_directory', '')))
                if settings.get('_diagnostics_directory') and os.name == 'nt' else messagebox.showinfo('日志目录', '日志仅在用户点击此按钮时打开；Windows 系统资源管理器可用。', parent=win)).grid(row=4, column=0, sticky='w')
     ttk.Label(diagnostics, text=settings.get('_diagnostics_filename', '当前会话尚无日志')).grid(row=4, column=1, sticky='w')

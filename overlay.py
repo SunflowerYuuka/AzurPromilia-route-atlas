@@ -743,6 +743,7 @@ class TrackingResult(NamedTuple):
     arrival_epoch: int | None = None  # None for background or uncertain focus
     diagnostic: TrackingDiagnostic | None = None
     diagnostic_crop: object | None = None
+    experiment_notes: tuple = ()
 
 
 def _tracking_worker(settings, shared, stop, results, map_size, *, target=None, terrain_mask_for=None):
@@ -753,10 +754,11 @@ def _tracking_worker(settings, shared, stop, results, map_size, *, target=None, 
     capture_ms = update_ms = None
     sequence = 0
     diagnostic_pixels = None
+    experiment_notes = ()
 
     def publish(pos, status, votes, trusted=False, *, independent=True, context=None,
                 heading=None, arrival_epoch=None, stage='unavailable'):
-        nonlocal sequence, diagnostic_pixels
+        nonlocal sequence, diagnostic_pixels, experiment_notes
         if stop.is_set():
             return
         sequence += 1
@@ -772,7 +774,23 @@ def _tracking_worker(settings, shared, stop, results, map_size, *, target=None, 
                                              pixels[0], pixels[1], pixels[2])
         result = TrackingResult(pos, status, votes, sample_start, trusted, captured_at, sequence,
                                 independent, context, heading, arrival_epoch,
-                                TrackingDiagnostic(stage, capture_ms, update_ms), diagnostic_crop)
+                                TrackingDiagnostic(stage, capture_ms, update_ms), diagnostic_crop,
+                                experiment_notes)
+        session = shared.get('diagnostic_session')
+        if session is not None and session.enabled:
+            from tracking_diagnostics import DiagnosticEvent
+            for note in experiment_notes:
+                event = 'coarse_candidate' if note.phase == 'coarse_candidate' else 'mask_hit' if note.phase == 'mask_hit' else 'rejected' if note.phase in {'mask_ignored','verify_current','verify_second','rejected'} else 'search_failed' if note.phase in {'timeout','no_candidate'} else None
+                if event is None: continue
+                reason = note.reason if note.reason in {'timeout','stale','invalid','insufficient_evidence','motion_conflict','no_candidate'} else ''
+                if note.sample != str(sequence):
+                    continue
+                session.emit(DiagnosticEvent(event=event, elapsed_ms=0., sample_id=str(sequence),
+                    stage=note.phase, reason=reason, backend=context.backend if context else 'replay',
+                    generation=note.generation, source=note.source if note.source in {'','candidate','sift','loftr','dense','coarse'} else 'candidate',
+                    candidate_count=note.candidate_count, candidate_xy=note.candidate if note.trusted is None else None,
+                    trusted_xy=note.trusted, captured_at=note.captured_at, capture_ms=capture_ms), crop=diagnostic_crop)
+        experiment_notes = ()
         shared['capture_idle'] = None
         try:
             results.get_nowait()
@@ -783,6 +801,17 @@ def _tracking_worker(settings, shared, stop, results, map_size, *, target=None, 
         from vision import Tracker, ROI
         from minimap_evidence import canonical_mask, enough_terrain
         from minimap_symbols import MinimapCalibration, character_heading, color_terrain_mask, load_calibration
+        from experimental_minimap import ExperimentFlags, ExperimentalMasker
+        experiment_flags = ExperimentFlags.from_settings(settings)
+        masker = ExperimentalMasker(experiment_flags)
+        diagnostic_session = shared.get('diagnostic_session')
+        diagnostic_sample = 0
+        def observe_experiment(data):
+            from experimental_minimap import ExperimentDiagnostic
+            nonlocal experiment_notes
+            experiment_notes += (ExperimentDiagnostic(data['stage'], data['reason'], data['source'],
+                data['sample'], data.get('generation'), data.get('captured_at'), data.get('candidate_xy'),
+                data.get('trusted_xy'), data.get('candidate_count', 0)),)
 
         try:
             symbols = load_calibration(settings.get('minimap_symbols') or os.environ.get('AZUR_MINIMAP_SYMBOLS'))
@@ -814,6 +843,9 @@ def _tracking_worker(settings, shared, stop, results, map_size, *, target=None, 
             if weights:
                 options.update(loftr_weights=weights, device=os.environ.get('AZUR_LOFTR_DEVICE', 'cpu'))
             tracker = tracker_for(area, **options)
+            if fast and hasattr(tracker, 'diagnostic_observer'):
+                tracker.diagnostic_observer = observe_experiment
+                tracker.configure_experiments(coarse_enabled=experiment_flags.coarse)
         else:
             tracker = Tracker()
         lost = None
@@ -841,6 +873,17 @@ def _tracking_worker(settings, shared, stop, results, map_size, *, target=None, 
                 independent = pixels != previous_pixels
                 previous_pixels = pixels
                 mask_kwargs = {}
+                diagnostic_sample += 1
+                mask_generation = getattr(context.generation, 'generation', None) if context and context.generation else None
+                mask_observation = masker.update(rgb, sample_id=str(diagnostic_sample), captured_at=float(captured_at),
+                                                 generation=mask_generation, terrain_shift=None)
+                if mask_observation.mask is not None:
+                    mask_kwargs['terrain_mask'] = mask_observation.mask
+                    mask_kwargs['allow_raw_fallback'] = False  # SIFT/LoFTR never see a masked raw crop.
+                experiment_notes = tuple(ExperimentDiagnostic('mask_hit' if outcome in {'hit', 'bright', 'held'} else 'mask_ignored',
+                    'insufficient_evidence' if outcome in {'ignored', 'no_evidence', 'invalidated'} else 'insufficient_evidence' if outcome == 'insufficient_terrain' else '',
+                    semantic, str(diagnostic_sample), mask_generation, float(captured_at))
+                    for semantic, outcome in mask_observation.outcomes)
                 if terrain_mask_for is not None:
                     mask = terrain_mask_for(rgb, captured_at)
                     if mask is not None:
@@ -860,7 +903,13 @@ def _tracking_worker(settings, shared, stop, results, map_size, *, target=None, 
                     mask_kwargs['validate'] = validate
                 update_start = time.monotonic()
                 try:
+                    if fast:
+                        mask_kwargs.update(diagnostic_sample=str(diagnostic_sample), generation=mask_generation)
                     pos, trusted, votes = tracker.update(rgb, captured_at, **mask_kwargs)
+                    if fast:
+                        experiment_notes += tuple(tracker.notes)
+                    elif hasattr(tracker, 'last_stage'):
+                        experiment_notes += ()
                 finally:
                     update_ms = (time.monotonic() - update_start) * 1000
                 if context is not None and not trusted:
@@ -1100,6 +1149,7 @@ class Navigator:
         self.diagnostic_session = DiagnosticSession(settings.get('_diagnostics_root', 'diagnostics'), flags=diagnostic_flags,
                                                    screenshots=settings.get('diagnostic_screenshots', True),
                                                    coordinates=settings.get('diagnostic_coordinates', True))
+        self.shared['diagnostic_session'] = self.diagnostic_session
         self._show()
         self._bounds()
         self.threads = [threading.Thread(target=_tracking_worker, args=(dict(settings), self.shared, self.stop, self.results, map_image.size),
@@ -1305,6 +1355,21 @@ class Navigator:
             if (getattr(self, 'diagnostic_session', None) is not None and self.diagnostic_session.enabled
                     and result.diagnostic is not None and result.diagnostic.stage in {'no_frame', 'search_failed', 'rejected', 'locked'}):
                 from tracking_diagnostics import DiagnosticEvent
+                for note in result.experiment_notes:
+                    phase = getattr(note, 'phase', '')
+                    event = 'coarse_candidate' if phase == 'coarse_candidate' else 'mask_hit' if phase in {'boss', 'egg', 'mask_hit', 'mask_ignored'} else 'motion_veto' if phase == 'motion_veto' else 'timeout' if phase == 'timeout' else 'no_candidate' if phase == 'no_candidate' else 'verification' if phase in {'verify_current', 'verify_second', 'duplicate'} else None
+                    if event is None:
+                        continue
+                    stage = 'rejected' if phase in {'verify_current', 'verify_second', 'motion_veto', 'timeout'} else event
+                    reason = note.reason if note.reason in {'timeout', 'stale', 'invalid', 'insufficient_evidence', 'motion_conflict', 'no_candidate'} else ''
+                    self.diagnostic_session.emit(DiagnosticEvent(event=event, elapsed_ms=float(result.diagnostic.update_ms or 0),
+                        sample_id=str(result.sequence), stage=stage, reason=reason,
+                        backend=(result.context.backend if result.context else 'replay'),
+                        generation=getattr(result.context.generation, 'generation', None) if result.context and result.context.generation else None,
+                        source=note.source if note.source in {'', 'candidate', 'sift', 'loftr', 'dense', 'coarse'} else 'candidate',
+                        candidate_count=note.candidate_count, candidate_xy=note.candidate if note.trusted is None else None,
+                        trusted_xy=note.trusted, captured_at=result.captured_at, capture_ms=result.diagnostic.capture_ms),
+                        crop=result.diagnostic_crop)
                 self.diagnostic_session.emit(DiagnosticEvent(event=result.diagnostic.stage, elapsed_ms=float(result.diagnostic.capture_ms or 0),
                                                              sample_id=(result.diagnostic_crop.sample_id if result.diagnostic_crop else str(result.sequence)), stage=result.diagnostic.stage if result.diagnostic.stage in {'no_frame','search_failed','rejected','locked'} else 'search_failed',
                                                              capture_ms=result.diagnostic.capture_ms,

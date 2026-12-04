@@ -9,6 +9,8 @@ import numpy as np
 
 from minimap_evidence import MotionHistory, canonical_mask, enough_terrain
 from vision import Tracker, load_gray
+from experimental_minimap import ExperimentDiagnostic, bounded_coarse_proposal
+from experimental_minimap import ExperimentDiagnostic, bounded_coarse_proposal
 
 # RANSAC similarity fit from the 1120x760 recording map to this image revision.
 # 153 inliers. The small off-diagonal terms account for subpixel fit noise.
@@ -234,8 +236,24 @@ class TrackingStage(StrEnum):
 
 class FastSusuTracker:
     """The capture loop owns trust; the single background job only proposes."""
-    def __init__(self, local, search, pool=None, *, prepare=None):
+    def __init__(self, local, search, pool=None, *, prepare=None, diagnostic_observer=None, coarse_search=None):
         self.local, self.search = local, search
+        self.diagnostic_observer = diagnostic_observer
+        self.coarse_search = coarse_search
+        self.coarse_enabled = False
+        self.coarse_next_search = -math.inf
+        self.coarse_phase = False
+        self.coarse_sample = ''
+        self.coarse_generation = None
+        self.coarse_captured_at = None
+        self.origin_sample = ''
+        self.origin_generation = None
+        self.origin_captured_at = None
+        self.notes = []
+        self.diagnostic_history = []
+        self.last_proposal_source = 'standard'
+        self.current_sample = ''
+        self.current_generation = None
         self.pool = pool if pool is not None else ThreadPoolExecutor(max_workers=1, thread_name_prefix='map-search')
         self.warming = self.pool.submit(prepare) if prepare is not None else None
         self.position = None
@@ -254,11 +272,27 @@ class FastSusuTracker:
         self.last_method = 'none'
         self.last_stage = TrackingStage.INDEXING if self.warming is not None else TrackingStage.SEARCHING
 
+    def configure_experiments(self, *, coarse_enabled=False, coarse_search=None):
+        self.coarse_enabled = coarse_enabled is True
+        if coarse_search is not None:
+            self.coarse_search = coarse_search
+
+    def _diagnose(self, phase, reason='', source='none', votes=0, candidate=None, trusted=None, sample='', generation=None, captured_at=None):
+        note = ExperimentDiagnostic(phase, reason, source, str(sample), generation, captured_at, candidate, trusted, votes)
+        self.notes.append(note)
+        self.diagnostic_history.append(note)
+        self.last_stage = phase
+        if self.diagnostic_observer is not None:
+            self.diagnostic_observer({'stage': phase, 'reason': reason, 'source': source, 'candidate_count': votes,
+                'candidate_xy': candidate, 'trusted_xy': trusted, 'sample': str(sample), 'generation': generation,
+                'captured_at': captured_at, 'motion_veto': phase == 'motion_veto', 'timeout': phase == 'timeout'})
+
     def close(self):
         self.pool.shutdown(wait=False, cancel_futures=True)
 
     def _accept(self, xy, t, scale, votes, validate, method):
         if not self.motion.gate.agrees(xy, t, self.motion.evidence, scale):
+            self._diagnose('motion_veto', 'motion_conflict', method, votes, xy, sample=self.current_sample, generation=self.current_generation, captured_at=t)
             return self.position, False, 0
         if validate is not None:
             validate()
@@ -267,11 +301,13 @@ class FastSusuTracker:
         self.position, self.scale, self.last_good = xy, scale, t
         self.last_method = method
         self.last_stage = TrackingStage.LOCKED
+        self._diagnose('locked', '', method, votes, trusted=xy, sample=self.current_sample, generation=self.current_generation, captured_at=t)
         self.pending = None
         return xy, True, votes
 
-    def update(self, rgb, captured_at, *, validate=None, terrain_mask=None, allow_raw_fallback=False):
+    def update(self, rgb, captured_at, *, validate=None, terrain_mask=None, allow_raw_fallback=False, diagnostic_sample='', generation=None):
         frame, t = np.asarray(rgb), float(captured_at)
+        self.current_sample, self.current_generation = str(diagnostic_sample), generation
         self.last_method = 'none'
         if (not math.isfinite(t) or frame.dtype != np.uint8 or frame.ndim != 3
                 or frame.shape[2] != 3 or min(frame.shape[:2]) < 40
@@ -287,6 +323,7 @@ class FastSusuTracker:
         self.previous_pixels = pixels
         if not independent:
             self.last_stage = TrackingStage.DUPLICATE
+            self._diagnose('duplicate', 'duplicate', sample=self.current_sample, generation=generation, captured_at=t)
             return self.position, False, 0
         canonical = cv2.resize(frame, (180, 180))
         mask = canonical_mask(terrain_mask, frame.shape)
@@ -311,6 +348,8 @@ class FastSusuTracker:
             self.pending = None
             if 0 < t - seen <= .8:
                 outcome = TrackingStage.REJECTED
+                self._diagnose('verify_second', 'pending_recheck', self.last_proposal_source, votes,
+                               sample=self.current_sample, generation=generation, captured_at=t)
                 xy = self.local.match(canonical, anchor, scale, 16, mask)
                 if xy is not None:
                     result = self._accept(xy, t, scale, votes, validate, 'relock')
@@ -318,6 +357,8 @@ class FastSusuTracker:
                         return result
             else:
                 outcome = TrackingStage.EXPIRED
+                self._diagnose('timeout', 'timeout', self.last_proposal_source, sample=self.current_sample,
+                               generation=generation, captured_at=t)
         if self.job is not None and self.job[0].done():
             future, epoch, seen = self.job
             self.job = None
@@ -330,15 +371,38 @@ class FastSusuTracker:
                 else:
                     if xy is None:
                         outcome = outcome or TrackingStage.NO_CANDIDATE
+                        self._diagnose('no_candidate', 'no_candidate', self.last_proposal_source, sample=self.current_sample,
+                                       generation=generation, captured_at=t)
+                        self.coarse_sample, self.coarse_generation, self.coarse_captured_at = self.origin_sample, self.origin_generation, self.origin_captured_at
+                        if self.coarse_enabled and self.coarse_search is not None and t >= self.coarse_next_search and (mask is None or mask.all()):
+                            self.coarse_next_search = t + 1.0
+                            self.coarse_phase = True
+                            self.coarse_sample, self.coarse_generation, self.coarse_captured_at = self.origin_sample, self.origin_generation, self.origin_captured_at
+                            self.job = self.pool.submit(self.coarse_search, frame.copy()), epoch, t
                     else:
+                        source = 'coarse' if self.coarse_phase else 'standard'
+                        self.coarse_phase = False
+                        self.last_proposal_source = source
+                        if source == 'coarse':
+                            self.current_sample, self.current_generation = self.coarse_sample, self.coarse_generation
+                            self._diagnose('coarse_candidate', 'proposal', source, votes, xy,
+                                           sample=self.coarse_sample, generation=self.coarse_generation,
+                                           captured_at=self.coarse_captured_at)
+                            self.current_sample, self.current_generation = str(diagnostic_sample), generation
+                        self._diagnose('verify_current', 'candidate', source, votes, xy,
+                                       sample=self.current_sample, generation=generation, captured_at=t)
                         current = self.local.match(canonical, xy, scale, min(64., 12+40*(t-seen)), mask)
                         if current is not None:
                             self.pending = current, scale, votes, t
                             self.last_stage = TrackingStage.SEARCHING
                             return self.position, False, votes
                         outcome = TrackingStage.REJECTED
+                        self._diagnose('rejected', 'correlation_failed', source, votes, xy,
+                                       sample=self.current_sample, generation=generation, captured_at=t)
             elif epoch == self.epoch:
                 outcome = outcome or TrackingStage.EXPIRED
+                self._diagnose('timeout', 'timeout', self.last_proposal_source, sample=self.current_sample,
+                               generation=generation, captured_at=t)
         if self.warming is not None:
             if not self.warming.done():
                 self.last_stage = TrackingStage.INDEXING
@@ -352,11 +416,47 @@ class FastSusuTracker:
             self.warming = None
         if (self.job is None and t >= self.next_search
                 and (mask is None or mask.all() or (allow_raw_fallback and enough_terrain(mask)))):
+            self.origin_sample, self.origin_generation, self.origin_captured_at = str(diagnostic_sample), generation, t
+            self.diagnostic_history.append(ExperimentDiagnostic('search_started', 'standard_search', 'standard',
+                self.origin_sample, generation, t))
             self.job = self.pool.submit(self.search, frame.copy()), self.epoch, t
             self.next_search = t + .5
         searching = self.job is not None and self.job[1] == self.epoch
         self.last_stage = outcome or (TrackingStage.SEARCHING if searching else TrackingStage.WAITING)
         return self.position, False, 0
+
+
+class CoarseTerrain:
+    """Bounded lower-resolution shortlist, refined only by the strict local matcher."""
+    def __init__(self, local):
+        self.local = local
+        self.next_search = -math.inf
+
+    def __call__(self, frame, previous=None):
+        import time
+        now = time.monotonic()
+        if now < self.next_search:
+            return None, 1., 0
+        self.next_search = now + 1.
+        query = cv2.cvtColor(cv2.resize(frame, (90, 90), interpolation=cv2.INTER_AREA), cv2.COLOR_RGB2GRAY)
+        terrain = cv2.resize(self.local.gray, None, fx=.5, fy=.5, interpolation=cv2.INTER_AREA)
+        score = cv2.matchTemplate(terrain, query, cv2.TM_CCOEFF_NORMED)
+        score[~np.isfinite(score)] = -1
+        candidates = []
+        for _ in range(3):
+            _, peak, _, (x,y) = cv2.minMaxLoc(score)
+            if peak < .52: break
+            candidates.append((2*x+90, 2*y+90)); cv2.circle(score, (x,y), 10, -1, -1)
+        for anchor in candidates:
+            xy = self.local.match(cv2.resize(frame, (180,180)), anchor, 1., 64, None)
+            if xy is not None: return xy, 1., 1
+        return None, 1., 0
+
+
+def propose_coarse(low_res, refine, *, now, next_allowed):
+    values, _ = bounded_coarse_proposal(low_res, refine, now=now, next_allowed=next_allowed,
+                                        epoch=0, expected_epoch=0)
+    return (values[0] if values else None, now + 1.)
 
 
 def tracker_for(area, *, loftr_weights=None, device='cpu', fast=False):

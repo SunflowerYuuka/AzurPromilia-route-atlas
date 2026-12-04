@@ -20,10 +20,10 @@ MAX_EVENT_BYTES = 4096
 MAX_REASON_CHARS = 80
 MAX_SAMPLE_ID_CHARS = 12
 QUEUE_SIZE = 64
-EVENTS = frozenset({'no_frame', 'search_failed', 'rejected', 'locked', 'lost', 'mask_hit', 'coarse_candidate'})
-STAGES = EVENTS | {''}
+EVENTS = frozenset({'no_frame', 'search_failed', 'rejected', 'locked', 'lost', 'mask_hit', 'coarse_candidate', 'verification', 'motion_veto', 'timeout', 'no_candidate', 'proposal'})
+STAGES = EVENTS | {'mask', 'mask_hit', 'mask_ignored', 'verify_current', 'verify_second', 'motion_veto', 'timeout', 'no_candidate', 'duplicate', 'proposal', 'search_started', 'rejected', ''}
 KEY_EVENTS = EVENTS - {'no_frame'}
-REASONS = frozenset({'', 'timeout', 'stale', 'invalid', 'insufficient_evidence', 'motion_conflict', 'no_candidate'})
+REASONS = frozenset({'', 'timeout', 'stale', 'invalid', 'insufficient_evidence', 'motion_conflict', 'no_candidate', 'candidate', 'proposal', 'rejected', 'budget', 'duplicate', 'pending_recheck', 'mask_rejected'})
 BACKENDS = frozenset({'', 'window', 'screen', 'replay'})
 SOURCES = frozenset({'', 'candidate', 'sift', 'loftr', 'dense', 'coarse'})
 
