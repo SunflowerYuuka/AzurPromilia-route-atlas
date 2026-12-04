@@ -4,6 +4,12 @@
 
 **[下载 v0.2.3（Windows x64）](https://github.com/SunflowerYuuka/AzurPromilia-route-atlas/releases/download/v0.2.3/AzurPromilia-LoFTR-Installer-0.2.3.zip)** · **[新手教程：从选点到跑完第一条路线](docs/tutorial.md)** · [发布说明与 SHA-256 清单](https://github.com/SunflowerYuuka/AzurPromilia-route-atlas/releases/tag/v0.2.3)
 
+## v0.2.4b 本地测速版（不属于 GitHub 正式发布）
+
+完整解压到新目录后直接启动。选择素素区域地图并启动实机导航，默认启用「局部跟随」与后台重定位；选录屏示例地图或内部回放仍使用原有定位。使用游戏「锁定方向」小地图进行同路线比较。已锁定补帧与首次找位置不是一回事，冷启动需在后台建立索引。
+
+排查时可从同一 PowerShell 会话设置 `$env:AZUR_FAST_TRACKING='0'` 恢复原定位流程，或 `$env:AZUR_MINIMAP_MASK='template'` 恢复原逐图标遮罩；启动程序后再比较。换目录不隔离探索资料，若只做测速请先备份自己的 LocalAppData 资料或不更改路线、探索记录。
+
 ## 第一次用：选哪个入口？
 
 **先完整解压 ZIP。** 同一个包里有两个入口，不必因为文件名里有 `LoFTR-Installer` 就安装深度学习环境。

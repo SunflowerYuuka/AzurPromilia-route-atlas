@@ -575,7 +575,7 @@ class ReplaySource:
 
 
 def _fast_tracking(area, env, replay):
-    return bool(area and not replay and env.get('AZUR_FAST_TRACKING') == '1')
+    return bool(area and not replay and env.get('AZUR_FAST_TRACKING', '1') == '1')
 
 
 def tracking_profile(area, env, *, replay=False):

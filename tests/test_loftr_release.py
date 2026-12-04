@@ -195,14 +195,14 @@ class InstallerRelease(unittest.TestCase):
                 (out / name).write_bytes(body)
             self.assertTrue(hasattr(release, 'package_release'), 'Missing versioned installer packaging')
             release.package_release(src, work, out)
-            archive = out / 'AzurPromilia-LoFTR-Installer-0.2.3.zip'
+            archive = out / 'AzurPromilia-LoFTR-Installer-0.2.4b.zip'
             with zipfile.ZipFile(archive) as z:
                 self.assertIsNone(z.testzip())
                 expected = (public + exes + [lock, cpu_lock, 'NOTICES/Release.txt']
                             + ['loftr-runtime/'+rel for rel in assets + [m+'.py' for m in modules]])
                 self.assertCountEqual(z.namelist(), expected)
                 self.assertEqual(z.read(lock), lock_bytes)
-            sums = (out / 'SHA256SUMS-v0.2.3.txt').read_text('ascii')
+            sums = (out / 'SHA256SUMS-v0.2.4b.txt').read_text('ascii')
             self.assertIn(hashlib.sha256(archive.read_bytes()).hexdigest()+'  '+archive.name, sums.splitlines())
             for artifact in json.loads(lock_bytes)['artifacts'] + json.loads(cpu_bytes)['artifacts']:
                 self.assertEqual(1, sum(artifact['sha256'] in line and str(artifact['size']) in line
@@ -211,8 +211,8 @@ class InstallerRelease(unittest.TestCase):
                 self.assertEqual(z.read(cpu_lock), cpu_bytes)
             for name, body in previous.items():
                 self.assertEqual((out / name).read_bytes(), body)
-            self.assertCountEqual([p.name for p in out.iterdir()], [archive.name, 'SHA256SUMS-v0.2.3.txt', *previous])
-            sums_path = out / 'SHA256SUMS-v0.2.3.txt'
+            self.assertCountEqual([p.name for p in out.iterdir()], [archive.name, 'SHA256SUMS-v0.2.4b.txt', *previous])
+            sums_path = out / 'SHA256SUMS-v0.2.4b.txt'
             prior_archive, prior_sums = archive.read_bytes(), sums_path.read_bytes()
             with self.assertRaisesRegex(FileExistsError, 'already exists'):
                 release.package_release(src, work, out)

@@ -21,7 +21,7 @@ ROOT = Path(__file__).resolve().parents[1]
 NAME = 'AzurPromilia-Route-Atlas-Windows-x64'
 TRIAL = 'AzurPromilia-LoFTR-Trial'
 # Bump only for a reviewed, non-updater release.
-VERSION = '0.2.3'
+VERSION = '0.2.4b'
 LOCK = 'requirements-loftr-win.txt'
 CPU_LOCK = 'requirements-loftr-cpu-win.txt'
 MODULES = ('app', 'routes', 'route_symbols', 'exploration', 'point_editor', 'settings_ui',
