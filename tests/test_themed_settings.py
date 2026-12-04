@@ -173,7 +173,7 @@ class ThemedSettingsTests(unittest.TestCase):
         win = App.configure(app, home)
         self.assertIsNotNone(win, 'App.configure must retain and return the dialog')
         notebook = self.notebook(win)
-        self.assertEqual(list(notebook.pages), ['外观', '取景与定位', '快捷键', '提示音'])
+        self.assertEqual(list(notebook.pages), ['外观', '取景与定位', '快捷键', '提示音', '定位诊断'])
         footer = self.control(win, '保存').parent
         # The packer must reserve footer space before laying out shrinkable content.
         self.assertLess(win.pack_order.index(footer), win.pack_order.index(notebook))

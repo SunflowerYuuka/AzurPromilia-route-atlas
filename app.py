@@ -16,6 +16,7 @@ from theme import draw_emblem, theme_manager
 BASE = Path(__file__).resolve().parent
 ASSETS = BASE / 'assets'
 DATA = Path(os.environ.get('AZUR_NAV_DATA', Path(os.environ.get('LOCALAPPDATA', Path.home())) / 'AzurPromiliaNavigator'))
+DIAGNOSTICS_DIR = DATA / 'diagnostics'
 VIDEO = os.environ.get('AZUR_REPLAY_VIDEO')
 KEYS = dict(done='F6', skip='F7', undo='F8', interact='F9', view='F10', hide='F11', close='Ctrl+Shift+Q')
 
@@ -760,12 +761,15 @@ class App:
 
     def configure(self, parent=None):
         from settings_ui import configure
+        # Private UI-only presentation values are never persisted.
         win = getattr(self, '_settings_window', None)
         if win is not None and win.winfo_exists():
             win.lift()
         else:
+            settings_for_ui = dict(self.settings)
+            settings_for_ui['_diagnostics_directory'] = str(DIAGNOSTICS_DIR)
             win = self._settings_window = configure(
-                self.root if parent is None else parent, self.settings, self.save_settings)
+                self.root if parent is None else parent, settings_for_ui, self.save_settings)
         return win
 
     def navigate(self,replay,return_home=False, *, target=None, capture_mode=None):
@@ -777,6 +781,9 @@ class App:
         if self.route['map'].get('image') or (area is None and self.route['map']['id']!=self.map_info['id']):
             messagebox.showinfo('导航区域','此自定义地图尚未校准。',parent=self.root);return
         cfg=dict(self.settings)
+        cfg['_diagnostics_root'] = str(DIAGNOSTICS_DIR)
+        if replay:
+            cfg['experimental_boss'] = cfg['experimental_egg'] = cfg['experimental_coarse'] = False
         if area:
             cfg['susu_area']=area
             cfg['route_symbols']=self.route_symbols

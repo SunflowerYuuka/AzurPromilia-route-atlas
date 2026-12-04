@@ -1,4 +1,5 @@
 import re
+import os
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 
@@ -13,6 +14,7 @@ APPEARANCE = '外观'
 POSITIONING = '取景与定位'
 SHORTCUTS = '快捷键'
 SOUNDS = '提示音'
+DIAGNOSTICS = '定位诊断'
 ACTIONS = dict(done='完成', skip='跳过', undo='撤销', interact='切换穿透',
                view='查看当前点附图', hide='隐藏 / 显示',
                close='返回规划器（F12 / Ctrl+Shift+Q 始终有效）')
@@ -63,7 +65,10 @@ def validate_draft(data):
     return dict(theme=theme_for(data['theme']).id, opacity=opacity, geometry=geometry,
                 roi=roi, roi_auto=data['roi_auto'], game_title=data['game_title'], capture_mode=mode,
                 show_character_heading=data['show_character_heading'], keys=keys,
-                rare_kibo_enabled=data['rare_kibo_enabled'], rare_kibo_wav=data['rare_kibo_wav'])
+                rare_kibo_enabled=data['rare_kibo_enabled'], rare_kibo_wav=data['rare_kibo_wav'],
+                record_diagnostics=data.get('record_diagnostics', False),
+                diagnostic_screenshots=data.get('diagnostic_screenshots', True),
+                diagnostic_coordinates=data.get('diagnostic_coordinates', True))
 
 
 def save_fields(settings, fields, save):
@@ -94,7 +99,7 @@ def configure(parent, settings, save) -> tk.Toplevel:
     notebook = ttk.Notebook(win)
     notebook.pack(fill='both', expand=True, padx=16, pady=(16, 0))
     pages = {}
-    for name in (APPEARANCE, POSITIONING, SHORTCUTS, SOUNDS):
+    for name in (APPEARANCE, POSITIONING, SHORTCUTS, SOUNDS, DIAGNOSTICS):
         page = ttk.Frame(notebook, padding=16)
         page.columnconfigure(1, weight=1)
         notebook.add(page, text=name)
@@ -181,6 +186,20 @@ def configure(parent, settings, save) -> tk.Toplevel:
     if not WINDOWS:
         toggle.state(['disabled'])
         preview.state(['disabled'])
+
+    diagnostics = pages[DIAGNOSTICS]
+    for row, key, label in ((0, 'record_diagnostics', '记录定位诊断（实验开关开启时自动记录）'),
+                            (1, 'diagnostic_screenshots', '保存关键事件小地图裁图'),
+                            (2, 'diagnostic_coordinates', '保存候选与可信坐标（分开标注）')):
+        var = flag(key, settings.get(key, key != 'record_diagnostics') is True)
+        ttk.Checkbutton(diagnostics, text=label, variable=var).grid(row=row, column=0, columnspan=2, sticky='w', pady=3)
+    ttk.Label(diagnostics, text='仅记录本次导航已有的小地图帧与显式指标；日志保存在用户资料目录，不含窗口标题、路线内容或绝对路径。达到上限停止收集。',
+              style='Muted.TLabel', wraplength=440).grid(row=3, column=0, columnspan=2, sticky='w', pady=(8, 4))
+    ttk.Label(diagnostics, text='相同场景先全关记录，再每次只开一项；报障请附日志、截图和相对时间。',
+              style='Muted.TLabel', wraplength=440).grid(row=5, column=0, columnspan=2, sticky='w')
+    ttk.Button(diagnostics, text='打开日志目录', command=lambda: os.startfile(str(settings.get('_diagnostics_directory', '')))
+               if settings.get('_diagnostics_directory') and os.name == 'nt' else messagebox.showinfo('日志目录', '日志仅在用户点击此按钮时打开；Windows 系统资源管理器可用。', parent=win)).grid(row=4, column=0, sticky='w')
+    ttk.Label(diagnostics, text=settings.get('_diagnostics_filename', '当前会话尚无日志')).grid(row=4, column=1, sticky='w')
 
     def cancel():
         manager.set_theme(previous_theme)

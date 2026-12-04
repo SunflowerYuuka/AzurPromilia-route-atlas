@@ -812,6 +812,8 @@ def _tracking_worker(settings, shared, stop, results, map_size, *, target=None, 
             try:
                 try:
                     rgb, captured_at = source.read(shared['excluded'])
+                    if settings.get('record_diagnostics') or any(settings.get(flag) for flag in ('experimental_boss', 'experimental_egg', 'experimental_coarse')):
+                        shared['diagnostic_frame'] = (rgb.shape[1], rgb.shape[0], rgb.tobytes())
                 finally:
                     capture_ms = (time.monotonic() - start) * 1000
                 context = None if video else source.capture_context
@@ -1073,7 +1075,13 @@ class Navigator:
         self.stop_window.deiconify()
         self.stop_window.update_idletasks()
         self.shared = {'excluded': (), 'capture_target': target,
-                       'capture_focus': target.witness if target is not None else None}
+                       'capture_focus': target.witness if target is not None else None,
+                       'diagnostic_frame': None}
+        from tracking_diagnostics import DiagnosticSession
+        diagnostic_flags = dict(settings)
+        self.diagnostic_session = DiagnosticSession(settings.get('_diagnostics_root', 'diagnostics'), flags=diagnostic_flags,
+                                                   screenshots=settings.get('diagnostic_screenshots', True),
+                                                   coordinates=settings.get('diagnostic_coordinates', True))
         self._show()
         self._bounds()
         self.threads = [threading.Thread(target=_tracking_worker, args=(dict(settings), self.shared, self.stop, self.results, map_image.size),
@@ -1276,6 +1284,17 @@ class Navigator:
                 self.steps.append(None)
                 self.feedback = '已到达 · 未标记探索'
                 self.feedback_until = time.monotonic() + 3
+            if (getattr(self, 'diagnostic_session', None) is not None and self.diagnostic_session.enabled
+                    and result.diagnostic is not None and result.diagnostic.stage in {'no_frame', 'search_failed', 'rejected', 'locked'}):
+                from tracking_diagnostics import DiagnosticEvent
+                self.diagnostic_session.emit(DiagnosticEvent(event=result.diagnostic.stage, elapsed_ms=float(result.diagnostic.capture_ms or 0),
+                                                             sample_id=str(result.sequence), stage=result.diagnostic.stage,
+                                                             backend=(result.context.backend if result.context else ''),
+                                                             generation=(getattr(result.context.generation, 'generation', None) if result.context and result.context.generation else None),
+                                                             source='candidate', candidate_count=result.votes,
+                                                             candidate_xy=result.position if not result.trusted else None,
+                                                             trusted_xy=result.position if result.trusted else None),
+                                             sample_rgb=self.shared.get('diagnostic_frame'))
             dirty = True
         if self.last_window_stamp is not None:
             try:
@@ -1592,6 +1611,9 @@ class Navigator:
             return
         self.closed = True
         self.stop.set()
+        diagnostic_session = getattr(self, 'diagnostic_session', None)
+        if diagnostic_session is not None:
+            diagnostic_session.close(timeout=.25)
         if self.target is not None:
             self.target.close()
         if self.rare_monitor_stop is not None:
