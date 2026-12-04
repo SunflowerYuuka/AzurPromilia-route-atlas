@@ -38,6 +38,10 @@ class ExperimentDiagnostic:
 
 def _find_ring(rgb, reference=None):
     h,w=rgb.shape[:2]
+    # A color/shape heuristic is not sufficient identity evidence. Boss masks
+    # require an explicitly supplied local reference template.
+    if reference is None:
+        return None
     if reference is not None:
         t=np.asarray(reference)
         if t.ndim!=3 or t.shape[2]!=3 or min(t.shape[:2])<9:return None
@@ -92,7 +96,13 @@ class ExperimentalMasker:
             elif self._bright:
                 old,box=self._bright;independent=str(sample_id)!=old[0] and captured_at>old[1];dt=captured_at-old[1]
                 if terrain_shift is None:valid=False;dx=dy=0
-                else:dx,dy=terrain_shift;valid=math.isfinite(dx) and math.isfinite(dy) and math.hypot(dx,dy)<=24
+                else:
+                    dx = terrain_shift.dx if hasattr(terrain_shift, 'dx') else terrain_shift[0]
+                    dy = terrain_shift.dy if hasattr(terrain_shift, 'dy') else terrain_shift[1]
+                    support = getattr(terrain_shift, 'support', 0)
+                    residual = getattr(terrain_shift, 'residual', 0.)
+                    valid=(support >= 8 and math.isfinite(residual) and residual <= 2.25
+                           and math.isfinite(dx) and math.isfinite(dy) and math.hypot(dx,dy)<=24)
                 if independent and old[2]==generation and old[3]==f.shape and 0<dt<=.55 and valid:
                     x,y,bw,bh=box;x,y=round(x-dx),round(y-dy);holes.append((max(0,x),max(0,y),min(w,x+bw),min(h,y+bh)));outcomes.append(('egg','held'))
                 else:outcomes.append(('egg','invalidated'));invalid_egg=True

@@ -246,6 +246,8 @@ class FastSusuTracker:
         self.coarse_sample = ''
         self.coarse_generation = None
         self.coarse_captured_at = None
+        self.coarse_origin_sample = ''
+        self.coarse_query_time = None
         self.origin_sample = ''
         self.origin_generation = None
         self.origin_captured_at = None
@@ -377,7 +379,9 @@ class FastSusuTracker:
                         if self.coarse_enabled and self.coarse_search is not None and t >= self.coarse_next_search and (mask is None or mask.all()):
                             self.coarse_next_search = t + 1.0
                             self.coarse_phase = True
-                            self.coarse_sample, self.coarse_generation, self.coarse_captured_at = self.origin_sample, self.origin_generation, self.origin_captured_at
+                            self.coarse_origin_sample = self.origin_sample
+                            self.coarse_sample, self.coarse_generation, self.coarse_captured_at = str(diagnostic_sample), generation, t
+                            self.coarse_query_time = t
                             self.job = self.pool.submit(self.coarse_search, frame.copy()), epoch, t
                     else:
                         source = 'coarse' if self.coarse_phase else 'standard'

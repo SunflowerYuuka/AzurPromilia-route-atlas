@@ -253,6 +253,21 @@ def _intersection(a, b):
     return max(a[0], b[0]) < min(a[2], b[2]) and max(a[1], b[1]) < min(a[3], b[3])
 
 
+def combine_terrain_masks(strict_mask, optional_mask, *, color_allow_raw=False):
+    """Combine masks conservatively; strict exclusions always win."""
+    if strict_mask is None:
+        return optional_mask, bool(color_allow_raw)
+    if optional_mask is None:
+        return strict_mask, False
+    if np.asarray(strict_mask).shape != np.asarray(optional_mask).shape:
+        raise ValueError('terrain masks must share native crop shape')
+    strict = np.asarray(strict_mask) > 0
+    optional = np.asarray(optional_mask) > 0
+    if strict.shape != optional.shape:
+        raise ValueError('terrain masks must share native crop shape')
+    return np.uint8(strict & optional) * 255, False
+
+
 def client_roi(roi, size, auto_scale=True):
     """Top-left HUD anchors, in physical client pixels (not window borders)."""
     factor = min(size[0]/1920, size[1]/1080) if auto_scale else 1.
@@ -875,8 +890,14 @@ def _tracking_worker(settings, shared, stop, results, map_size, *, target=None, 
                 mask_kwargs = {}
                 diagnostic_sample += 1
                 mask_generation = getattr(context.generation, 'generation', None) if context and context.generation else None
+                terrain_shift = None
+                if fast and getattr(tracker.motion, 'linked', False):
+                    evidence = tracker.motion.evidence
+                    if (evidence is not None and tracker.last_good is not None and
+                            captured_at > tracker.last_good and evidence.support >= 8 and evidence.residual <= 2.25):
+                        terrain_shift = evidence
                 mask_observation = masker.update(rgb, sample_id=str(diagnostic_sample), captured_at=float(captured_at),
-                                                 generation=mask_generation, terrain_shift=None)
+                                                 generation=mask_generation, terrain_shift=terrain_shift)
                 if mask_observation.mask is not None:
                     mask_kwargs['terrain_mask'] = mask_observation.mask
                     mask_kwargs['allow_raw_fallback'] = False  # SIFT/LoFTR never see a masked raw crop.
@@ -887,14 +908,23 @@ def _tracking_worker(settings, shared, stop, results, map_size, *, target=None, 
                 if terrain_mask_for is not None:
                     mask = terrain_mask_for(rgb, captured_at)
                     if mask is not None:
-                        mask_kwargs['terrain_mask'] = mask
+                        if mask_observation.mask is not None:
+                            mask, _ = combine_terrain_masks(mask_observation.mask, mask)
+                            mask_kwargs.update(terrain_mask=mask, allow_raw_fallback=False)
+                        else:
+                            mask_kwargs['terrain_mask'] = mask
                 elif native_mask and context is not None and context.size == (1920, 1080):
                     x, y, w, h = native_roi
                     ox, oy = context.origin
                     if context.box == (ox+x, oy+y, ox+x+w, oy+y+h):
                         mask = color_terrain_mask(rgb)
                         if mask is not None and enough_terrain(canonical_mask(mask, rgb.shape)):
-                            mask_kwargs.update(terrain_mask=mask, allow_raw_fallback=True)
+                            optional_mask = mask
+                            if mask_observation.mask is not None:
+                                combined, _ = combine_terrain_masks(mask_observation.mask, optional_mask, color_allow_raw=False)
+                                mask_kwargs.update(terrain_mask=combined, allow_raw_fallback=False)
+                            else:
+                                mask_kwargs.update(terrain_mask=optional_mask, allow_raw_fallback=True)
                 if context is not None:
                     def validate():
                         _validate_capture(context, shared['excluded'])
