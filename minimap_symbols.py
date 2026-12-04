@@ -253,6 +253,18 @@ def minigame_mask(rgb, templates):
     return keep if not boxes or enough_terrain(canonical_mask(keep, rgb.shape)) else np.full_like(keep, 255)
 
 
+def color_terrain_mask(rgb):
+    """Cheap optional HUD holes; do not paint over the source pixels."""
+    if not _matches_size(rgb, (180, 180)):
+        return None
+    r, g, b = cv2.split(rgb)
+    glyphs = ((r > 210) & (g > 210) & (b > 210)) | ((r > 215) & (g > 160) & (b < 140))
+    if not glyphs.any():
+        return None
+    mask = 1 - cv2.dilate(glyphs.astype(np.uint8), np.ones((7, 7), np.uint8))
+    return mask * 255 if enough_terrain(mask) else None
+
+
 def _rms(query, reference):
     return float(np.sqrt(np.mean(np.square(query.astype(np.float32) - reference))))
 

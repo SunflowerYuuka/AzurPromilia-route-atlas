@@ -613,8 +613,8 @@ def _tracking_worker(settings, shared, stop, results, map_size, *, terrain_mask_
     try:
         from vision import Tracker, ROI
         from minimap_evidence import canonical_mask, enough_terrain
-        from minimap_symbols import (MinimapCalibration, character_heading, load_calibration,
-                                     load_minigame_templates, minigame_mask, terrain_mask)
+        from minimap_symbols import (MinimapCalibration, character_heading, color_terrain_mask,
+                                     load_calibration, load_minigame_templates, minigame_mask, terrain_mask)
 
         try:
             symbols = load_calibration(settings.get('minimap_symbols') or os.environ.get('AZUR_MINIMAP_SYMBOLS'))
@@ -631,8 +631,9 @@ def _tracking_worker(settings, shared, stop, results, map_size, *, terrain_mask_
         # The built-in template geometry was defined for this native HUD.
         # A same-sized manual crop or arbitrary replay does not establish it.
         native_roi = (55, 33, 180, 180)
-        minigames = (load_minigame_templates()
-                     if terrain_mask_for is None and not video and roi == native_roi else ())
+        mask_mode = os.environ.get('AZUR_MINIMAP_MASK', 'color')
+        builtin_mask = terrain_mask_for is None and not video and roi == native_roi
+        minigames = load_minigame_templates() if builtin_mask and mask_mode == 'template' else ()
         source = ReplaySource(video, roi) if video else LiveSource(roi, settings.get('game_title'), settings.get('roi_auto', roi == tuple(ROI)))
         area = settings.get('susu_area')
         _, sample_interval = tracking_profile(area, os.environ)
@@ -666,11 +667,14 @@ def _tracking_worker(settings, shared, stop, results, map_size, *, terrain_mask_
                         mask_kwargs['terrain_mask'] = mask
                 else:
                     mask = None
-                    if minigames and context is not None and context.size == (1920, 1080):
+                    if builtin_mask and context is not None and context.size == (1920, 1080):
                         x, y, w, h = native_roi
                         ox, oy = context.origin
                         if context.box == (ox+x, oy+y, ox+x+w, oy+y+h):
-                            mask = minigame_mask(rgb, minigames)
+                            if mask_mode == 'color':
+                                mask = color_terrain_mask(rgb)
+                            elif minigames:
+                                mask = minigame_mask(rgb, minigames)
                     if symbols.icons:
                         local_mask = terrain_mask(rgb, symbols.icons)
                         mask = local_mask if mask is None else np.minimum(mask, local_mask)

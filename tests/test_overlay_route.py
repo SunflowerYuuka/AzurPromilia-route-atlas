@@ -292,7 +292,8 @@ class RouteHudTest(unittest.TestCase):
         tracker.update.return_value = (90, 90), True, 8
         modules = {'vision': SimpleNamespace(Tracker=lambda: tracker, ROI=(55, 33, 180, 180))}
         symbols = minimap_symbols
-        with patch.dict(sys.modules, modules), patch.object(overlay, 'LiveSource', return_value=source), \
+        with patch.dict(overlay.os.environ, AZUR_MINIMAP_MASK='template'), \
+             patch.dict(sys.modules, modules), patch.object(overlay, 'LiveSource', return_value=source), \
              patch.object(overlay, '_validate_capture'), \
              patch.object(symbols, 'load_calibration', side_effect=[symbols.MinimapCalibration(),
                           symbols.MinimapCalibration(icons=(local,))]):
