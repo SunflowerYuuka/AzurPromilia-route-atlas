@@ -608,7 +608,13 @@ class App:
 
     def configure(self, parent=None):
         from settings_ui import configure
-        configure(self.root if parent is None else parent, self.settings, self.save_settings)
+        win = getattr(self, '_settings_window', None)
+        if win is not None and win.winfo_exists():
+            win.lift()
+        else:
+            win = self._settings_window = configure(
+                self.root if parent is None else parent, self.settings, self.save_settings)
+        return win
 
     def navigate(self,replay,return_home=False):
         from overlay import Navigator

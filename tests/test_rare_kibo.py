@@ -468,9 +468,12 @@ class SettingsTests(unittest.TestCase):
             app = type('ConfigOwner', (), {'config_path': config, 'settings': data})()
             audio = str(make_wave(Path(tmp)/'试听.wav'))
             def opened(settings):
-                configure(root, settings, lambda: App.save_settings(app))
-                dialog = next(child for child in root.winfo_children() if isinstance(child, tk.Toplevel))
-                return dialog, list(descendants(dialog))
+                dialog = configure(root, settings, lambda: App.save_settings(app))
+                widgets = list(descendants(dialog))
+                tabs = next(w for w in widgets if isinstance(w, ttk.Notebook))
+                sounds = next(tab for tab in tabs.tabs() if tabs.tab(tab, 'text') == '提示音')
+                tabs.select(sounds)
+                return dialog, widgets
             dialog, widgets = opened(data)
             toggle = next(w for w in widgets if isinstance(w, ttk.Checkbutton) and '稀有奇波' in w.cget('text'))
             self.assertFalse(toggle.instate(['selected']))

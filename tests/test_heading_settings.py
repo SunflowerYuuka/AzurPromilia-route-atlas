@@ -31,9 +31,11 @@ class HeadingSettingsTest(unittest.TestCase):
                 with self.subTest(initial=initial):
                     data = dict(initial, active='untouched')
                     owner = SimpleNamespace(config_path=path, settings=data)
-                    configure(root, data, lambda: App.save_settings(owner))
-                    dialog = next(w for w in root.winfo_children() if isinstance(w, tk.Toplevel))
-                    toggle = next((w for w in widgets(dialog) if isinstance(w, ttk.Checkbutton)
+                    dialog = configure(root, data, lambda: App.save_settings(owner))
+                    tabs = next(w for w in widgets(dialog) if isinstance(w, ttk.Notebook))
+                    positioning = next(tab for tab in tabs.tabs() if tabs.tab(tab, 'text') == '取景与定位')
+                    tabs.select(positioning)
+                    toggle = next((w for w in widgets(dialog.nametowidget(positioning)) if isinstance(w, ttk.Checkbutton)
                                    and '显示角色朝向' in w.cget('text')), None)
                     if toggle is None:
                         dialog.destroy()
