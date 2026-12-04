@@ -1,85 +1,269 @@
-"""Bounded, local-only diagnostics. No ambient user data is inspected or serialized."""
+"""Bounded, local-only diagnostic sessions. Only explicit tracking fields are serialized."""
 from dataclasses import dataclass
-import io, json, math, queue, threading, time, uuid
-from pathlib import Path
 from datetime import datetime, timezone
+import io
+import json
+import math
+import multiprocessing
+import os
+from pathlib import Path
+import queue
+import threading
+import time
+import uuid
 
-MAX_SESSIONS, MAX_JSONL, MAX_IMAGES, MAX_IMAGE_COUNT, QUEUE_SIZE = 16, 4*1024*1024, 12*1024*1024, 120, 64
-KEY_EVENTS = frozenset({'lost', 'rejected', 'mask_hit', 'coarse_candidate', 'locked'})
+MAX_SESSIONS = 16
+MAX_JSONL = 4 * 1024 * 1024
+MAX_IMAGES = 12 * 1024 * 1024
+MAX_IMAGE_COUNT = 120
+MAX_EVENT_BYTES = 4096
+MAX_REASON_CHARS = 80
+MAX_SAMPLE_ID_CHARS = 12
+QUEUE_SIZE = 64
+EVENTS = frozenset({'no_frame', 'search_failed', 'rejected', 'locked', 'lost', 'mask_hit', 'coarse_candidate'})
+STAGES = EVENTS | {''}
+KEY_EVENTS = EVENTS - {'no_frame'}
+REASONS = frozenset({'', 'timeout', 'stale', 'invalid', 'insufficient_evidence', 'motion_conflict', 'no_candidate'})
+BACKENDS = frozenset({'', 'window', 'screen', 'replay'})
+SOURCES = frozenset({'', 'candidate', 'sift', 'loftr', 'dense', 'coarse'})
+
+
 @dataclass(frozen=True)
 class DiagnosticEvent:
-    event:str; elapsed_ms:float; sample_id:str; stage:str=''; reason:str=''; backend:str=''; generation:int|None=None; source:str=''; candidate_count:int|None=None; scores:tuple|None=None; timings_ms:tuple|None=None; candidate_xy:tuple|None=None; trusted_xy:tuple|None=None
+    event: str
+    elapsed_ms: float
+    sample_id: str
+    stage: str = ''
+    reason: str = ''
+    backend: str = ''
+    generation: int | None = None
+    source: str = ''
+    candidate_count: int | None = None
+    scores: tuple | None = None
+    timings_ms: tuple | None = None
+    candidate_xy: tuple | None = None
+    trusted_xy: tuple | None = None
+    captured_at: float | None = None
 
-def _number(v): return v if isinstance(v,(int,float)) and not isinstance(v,bool) and math.isfinite(v) else None
-def _xy(v):
-    if not isinstance(v,(tuple,list)) or len(v)!=2:return None
-    try: out=tuple(float(x) for x in v)
-    except (TypeError,ValueError):return None
-    return out if all(math.isfinite(x) for x in out) else None
+
+@dataclass(frozen=True)
+class DiagnosticCrop:
+    sample_id: str
+    captured_at: float
+    backend: str
+    generation: int | None
+    valid_roi: bool
+    width: int
+    height: int
+    rgb: bytes
+
+
+def _num(value, low=-1_000_000, high=1_000_000):
+    return value if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and low <= value <= high else None
+
+
+def _xy(value):
+    if not isinstance(value, (tuple, list)) or len(value) != 2:
+        return None
+    out = tuple(_num(v) for v in value)
+    return out if all(v is not None for v in out) else None
+
+
+def _reserve(root, session_id):
+    """Reserve one counted session-directory slot; placeholders are treated as existing sessions."""
+    lock_path = root / '.session-cap.lock'
+    try:
+        import msvcrt
+        lock = lock_path.open('a+b')
+        lock.seek(0, os.SEEK_END)
+        if lock.tell() < 1:
+            lock.write(b'0')
+            lock.flush()
+        lock.seek(0)
+        msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+    except ImportError:
+        import fcntl
+        lock = lock_path.open('a+b')
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+    try:
+        claimed = sum(1 for p in root.iterdir() if p.is_dir() and (p.name.startswith('session-') or p.name.startswith('.claim-')))
+        if claimed >= MAX_SESSIONS:
+            return None
+        # Create a visible slot placeholder before releasing the global lock.
+        claim = root / ('.claim-' + session_id)
+        claim.mkdir()
+        return claim
+    finally:
+        try:
+            import msvcrt
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+        except ImportError:
+            import fcntl
+            fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+        lock.close()
+
+
 class DiagnosticSession:
-    def __init__(self,root,*,flags,screenshots=True,coordinates=True, writer_hook=None):
-        self.writer_hook=writer_hook
-        self.root=Path(root); self.flags={k:bool(flags.get(k)) for k in ('experimental_boss','experimental_egg','experimental_coarse')}; self.enabled=any(self.flags.values()) or bool(flags.get('record_diagnostics'))
-        self.screenshots=bool(screenshots and flags.get('diagnostic_screenshots',True)); self.coordinates=bool(coordinates and flags.get('diagnostic_coordinates',True)); self.errors=queue.Queue(maxsize=1); self.q=queue.Queue(maxsize=QUEUE_SIZE); self.stop=threading.Event(); self._writer_failed=False; self._sessions_full=False; self.drops=0; self.last={}; self.path=None
-        if self.enabled:self.session_id=uuid.uuid4().hex; self.worker=threading.Thread(target=self._run,name='diagnostic-writer',daemon=True); self.worker.start()
-    def emit(self,event:DiagnosticEvent,*,sample_rgb=None):
-        if not self.enabled:return False
-        if not isinstance(event,DiagnosticEvent):raise TypeError('event must be DiagnosticEvent')
-        if self._writer_failed or self._sessions_full:return False
-        frame=None
-        if sample_rgb is not None:
-            if not self.screenshots:return False
-            if not isinstance(sample_rgb,tuple) or len(sample_rgb)!=3:raise ValueError('sample_rgb must be (width,height,RGB bytes)')
-            w,h,data=sample_rgb
-            if not isinstance(w,int) or not isinstance(h,int) or w<1 or h<1 or w*h>262144 or not isinstance(data,(bytes,bytearray,memoryview)) or len(data)!=w*h*3:raise ValueError('invalid minimap crop')
-            frame=(w,h,bytes(data))
-        now=time.monotonic(); key=event.event
-        if key in self.last and now-self.last[key]<1 and key not in KEY_EVENTS:self.drops+=1;return False
-        row={k:v for k,v in {'event':str(event.event)[:80],'elapsed_ms':_number(event.elapsed_ms),'sample_id':str(event.sample_id)[:80],'stage':str(event.stage)[:80],'reason':str(event.reason)[:160],'backend':str(event.backend)[:40],'generation':event.generation if isinstance(event.generation,int) else None,'source':str(event.source)[:40],'candidate_count':event.candidate_count if isinstance(event.candidate_count,int) and event.candidate_count>=0 else None}.items()}
-        for f in ('scores','timings_ms'):
-            v=getattr(event,f)
-            if v is not None:row[f]=[x for x in v[:16] if _number(x) is not None]
-        if self.coordinates:
-            for f in ('candidate_xy','trusted_xy'):
-                v=_xy(getattr(event,f))
-                if v is not None:row[f]=v
-        if frame and now-self.last.get('_img',0)<1:frame=None
-        self.last[key]=now
-        if frame:self.last['_img']=now
-        if self._writer_failed:return False
-        try:self.q.put_nowait((row,frame));return True
-        except queue.Full:self.drops+=1;return False
-    def _fail(self,e):
-        try:self.errors.put_nowait(str(e))
-        except queue.Full:pass
-        self._writer_failed=True
+    def __init__(self, root, *, flags, screenshots=True, coordinates=True, writer_hook=None):
+        self.root = Path(root)
+        self.flags = {k: bool(flags.get(k)) for k in ('experimental_boss', 'experimental_egg', 'experimental_coarse')}
+        self.enabled = any(self.flags.values()) or bool(flags.get('record_diagnostics'))
+        self.screenshots = bool(screenshots and flags.get('diagnostic_screenshots', True))
+        self.coordinates = bool(coordinates and flags.get('diagnostic_coordinates', True))
+        self.errors = queue.Queue(maxsize=1)
+        self.q = queue.Queue(maxsize=QUEUE_SIZE)
+        self.stop = threading.Event()
+        self.writer_hook = writer_hook
+        self._writer_failed = False
+        self._drops = 0
+        self._started_at = time.monotonic()
+        self._last = {}
+        self.path = None
+        self._reserved = False
+        self._started = threading.Event()
+        self._reservation_error = False
+        if self.enabled:
+            self.session_id = uuid.uuid4().hex
+            self.worker = threading.Thread(target=self._run, name='diagnostic-writer', daemon=True)
+            self.worker.start()
+            self._started.wait(.2)
+
+    def _fail(self, exc):
+        try:
+            self.errors.put_nowait(str(exc))
+        except queue.Full:
+            pass
+        self._writer_failed = True
         self.stop.set()
+
+    def emit(self, event: DiagnosticEvent, *, crop: DiagnosticCrop | None = None):
+        if not self.enabled or self._writer_failed:
+            return False
+        if not isinstance(event, DiagnosticEvent):
+            raise TypeError('event must be DiagnosticEvent')
+        if crop is not None and not self.screenshots:
+            crop = None
+        if crop is not None:
+            if (not crop.valid_roi or crop.sample_id != event.sample_id or crop.backend != event.backend
+                    or crop.generation != event.generation or event.captured_at is None or crop.captured_at != event.captured_at):
+                crop = None
+        if crop is not None:
+            if (not isinstance(crop.width, int) or not isinstance(crop.height, int) or crop.width < 1 or crop.height < 1
+                    or crop.width * crop.height > 262144 or not isinstance(crop.rgb, bytes)
+                    or len(crop.rgb) != crop.width * crop.height * 3):
+                crop = None
+        if event.event not in EVENTS or event.stage not in STAGES or event.reason not in REASONS or event.backend not in BACKENDS or event.source not in SOURCES:
+            return False
+        if event.captured_at is not None and _num(event.captured_at, 0, 86_400_000) is None:
+            return False
+        if (not isinstance(event.sample_id, str) or not event.sample_id.isascii()
+                or not event.sample_id.isdecimal() or len(event.sample_id) > MAX_SAMPLE_ID_CHARS):
+            return False
+        if len(event.reason) > MAX_REASON_CHARS:
+            return False
+        elapsed = _num(event.elapsed_ms, 0, 86_400_000)
+        generation = event.generation if isinstance(event.generation, int) and 0 <= event.generation <= 2**31 - 1 else None
+        count = event.candidate_count if isinstance(event.candidate_count, int) and not isinstance(event.candidate_count, bool) and 0 <= event.candidate_count <= 1000 else None
+        if elapsed is None or (event.generation is not None and generation is None) or (event.candidate_count is not None and count is None):
+            return False
+        row = {'event': event.event, 'elapsed_ms': round(time.monotonic() - self._started_at, 3),
+               'sample_id': event.sample_id, 'stage': event.stage,
+               'reason': event.reason, 'backend': event.backend, 'generation': generation, 'source': event.source,
+               'candidate_count': count}
+        for field in ('scores', 'timings_ms'):
+            vals = getattr(event, field)
+            max_len = 4
+            if vals is not None:
+                if not isinstance(vals, (tuple, list)) or len(vals) > max_len:
+                    return False
+                clean = [_num(v, -1_000_000, 1_000_000) for v in vals]
+                if any(v is None for v in clean):
+                    return False
+                row[field] = clean
+        if self.coordinates:
+            if event.candidate_xy is not None and event.trusted_xy is not None:
+                return False
+            for field in ('candidate_xy', 'trusted_xy'):
+                xy = _xy(getattr(event, field))
+                if getattr(event, field) is not None and xy is None:
+                    return False
+                if xy is not None:
+                    row[field] = xy
+        encoded = (json.dumps(row, ensure_ascii=True, allow_nan=False, separators=(',', ':')) + '\n').encode('ascii')
+        if len(encoded) > MAX_EVENT_BYTES:
+            return False
+        now = time.monotonic()
+        key = (event.event, event.stage)
+        if key in self._last and now - self._last[key] < 1 and event.event not in KEY_EVENTS:
+            self._drops += 1
+            return False
+        self._last[key] = now
+        if crop is not None and now - self._last.get('_image', 0) < 1:
+            crop = None
+        try:
+            self.q.put_nowait((row, crop if self.screenshots else None))
+            if crop is not None:
+                self._last['_image'] = now
+            return True
+        except queue.Full:
+            self._drops += 1
+            return False
+
     def _run(self):
         try:
-            if self.writer_hook is not None:
+            if self.writer_hook:
                 self.writer_hook()
-            self.root.mkdir(parents=True,exist_ok=True)
-            resolved=self.root.resolve(strict=True)
-            if self.root.is_symlink() or any(parent.is_symlink() for parent in self.root.parents):raise OSError('diagnostic directory may not be redirected')
-            if sum(1 for p in self.root.iterdir() if p.is_dir() and p.name.startswith('session-'))>=MAX_SESSIONS:
-                self._sessions_full=True
-                self._fail(OSError('session limit reached'))
+            self.root.mkdir(parents=True, exist_ok=True)
+            if self.root.is_symlink():
+                raise OSError('diagnostic directory may not be redirected')
+            claim = _reserve(self.root, self.session_id)
+            if claim is None:
+                self._reservation_error = True
+                self._fail(OSError('session limit reached; collection stopped'))
+                self._started.set()
                 return
-            self.path=self.root/('session-'+datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')+'-'+self.session_id[:8]);self.path.mkdir(); log=self.path/'events.jsonl'; used=ibytes=count=0
+            self.path = self.root / ('session-' + self.session_id)
+            claim.rename(self.path)
+            self._reserved = True
+            self._started.set()
+            log = self.path / 'events.jsonl'
+            used = image_bytes = image_count = 0
             while not self.stop.is_set() or not self.q.empty():
-                try:row,frame=self.q.get(timeout=.05)
-                except queue.Empty:continue
-                if self.drops:row['dropped_events']=self.drops;self.drops=0
-                if frame:
+                try:
+                    row, crop = self.q.get(timeout=.05)
+                except queue.Empty:
+                    continue
+                if self._drops:
+                    row['dropped_events'] = self._drops
+                    self._drops = 0
+                if crop is not None:
                     from PIL import Image
-                    out=io.BytesIO();Image.frombytes('RGB',(frame[0],frame[1]),frame[2]).save(out,format='JPEG',quality=80); data=out.getvalue()
-                    if count>=MAX_IMAGE_COUNT or ibytes+len(data)>MAX_IMAGES:self._fail(OSError('image limit reached'));break
-                    name=f'image-{count:03d}-{row["sample_id"][:24]}.jpg';(self.path/name).write_bytes(data);row['image_file']=name;ibytes+=len(data);count+=1
-                encoded=(json.dumps(row,ensure_ascii=False,allow_nan=False,separators=(',',':'))+'\n').encode('utf-8')
-                if used+len(encoded)>MAX_JSONL:self._fail(OSError('JSONL limit reached'));break
-                with log.open('ab') as f:f.write(encoded)
-                used+=len(encoded)
-                if used>=MAX_JSONL or count>=MAX_IMAGE_COUNT or ibytes>=MAX_IMAGES:self._fail(OSError('session limit reached'))
-        except Exception as e:self._fail(e)
-    def close(self,timeout=.25):
-        if self.enabled:self.stop.set();self.worker.join(max(0,timeout))
+                    out = io.BytesIO()
+                    Image.frombytes('RGB', (crop.width, crop.height), crop.rgb).save(out, format='JPEG', quality=80)
+                    image = out.getvalue()
+                    if image_count >= MAX_IMAGE_COUNT or image_bytes + len(image) > MAX_IMAGES:
+                        self._fail(OSError('image limit reached; collection stopped'))
+                        break
+                    name = f'image-{image_count:03d}-{row["sample_id"]}.jpg'
+                    (self.path / name).write_bytes(image)
+                    row['image_file'] = name
+                    image_count += 1
+                    image_bytes += len(image)
+                encoded = (json.dumps(row, ensure_ascii=True, allow_nan=False, separators=(',', ':')) + '\n').encode('ascii')
+                if len(encoded) > MAX_EVENT_BYTES or used + len(encoded) > MAX_JSONL:
+                    self._fail(OSError('JSONL limit reached; collection stopped'))
+                    break
+                with log.open('ab') as stream:
+                    stream.write(encoded)
+                used += len(encoded)
+                if used >= MAX_JSONL or image_count >= MAX_IMAGE_COUNT or image_bytes >= MAX_IMAGES:
+                    self._fail(OSError('session limit reached; collection stopped'))
+        except Exception as exc:
+            self._fail(exc)
+            self._started.set()
+
+    def close(self, timeout=.25):
+        if self.enabled:
+            self.stop.set()
+            self.worker.join(max(0, timeout))

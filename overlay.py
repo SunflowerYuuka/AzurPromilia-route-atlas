@@ -742,6 +742,7 @@ class TrackingResult(NamedTuple):
     heading: float | None = None  # clockwise from map north; only for this capture
     arrival_epoch: int | None = None  # None for background or uncertain focus
     diagnostic: TrackingDiagnostic | None = None
+    diagnostic_crop: object | None = None
 
 
 def _tracking_worker(settings, shared, stop, results, map_size, *, target=None, terrain_mask_for=None):
@@ -751,16 +752,27 @@ def _tracking_worker(settings, shared, stop, results, map_size, *, target=None, 
     sample_start = captured_at = None
     capture_ms = update_ms = None
     sequence = 0
+    diagnostic_pixels = None
 
     def publish(pos, status, votes, trusted=False, *, independent=True, context=None,
                 heading=None, arrival_epoch=None, stage='unavailable'):
-        nonlocal sequence
+        nonlocal sequence, diagnostic_pixels
         if stop.is_set():
             return
         sequence += 1
+        diagnostic_crop = None
+        pixels = diagnostic_pixels
+        diagnostic_pixels = None
+        event_sample_id = str(sequence)
+        if pixels is not None and captured_at is not None:
+            from tracking_diagnostics import DiagnosticCrop
+            backend = context.backend if context is not None else 'replay'
+            generation = getattr(context.generation, 'generation', None) if context is not None and context.generation else None
+            diagnostic_crop = DiagnosticCrop(event_sample_id, float(captured_at), backend, generation, True,
+                                             pixels[0], pixels[1], pixels[2])
         result = TrackingResult(pos, status, votes, sample_start, trusted, captured_at, sequence,
                                 independent, context, heading, arrival_epoch,
-                                TrackingDiagnostic(stage, capture_ms, update_ms))
+                                TrackingDiagnostic(stage, capture_ms, update_ms), diagnostic_crop)
         shared['capture_idle'] = None
         try:
             results.get_nowait()
@@ -812,12 +824,14 @@ def _tracking_worker(settings, shared, stop, results, map_size, *, target=None, 
             try:
                 try:
                     rgb, captured_at = source.read(shared['excluded'])
+                    diagnostic_pixels = None
                     if settings.get('record_diagnostics') or any(settings.get(flag) for flag in ('experimental_boss', 'experimental_egg', 'experimental_coarse')):
-                        shared['diagnostic_frame'] = (rgb.shape[1], rgb.shape[0], rgb.tobytes())
+                        diagnostic_pixels = (rgb.shape[1], rgb.shape[0], rgb.tobytes())
                 finally:
                     capture_ms = (time.monotonic() - start) * 1000
                 context = None if video else source.capture_context
                 if previous_context is not None and context != previous_context:
+                    diagnostic_pixels = None
                     tracker.reset_tracking()
                     previous_pixels = None
                 previous_context = context
@@ -851,6 +865,11 @@ def _tracking_worker(settings, shared, stop, results, map_size, *, target=None, 
                     update_ms = (time.monotonic() - update_start) * 1000
                 if context is not None and not trusted:
                     validate()
+                if context is not None and context.backend == 'window':
+                    try:
+                        _validate_capture(context, shared['excluded'])
+                    except (OSError, ValueError):
+                        diagnostic_pixels = None
                 valid = trusted and pos is not None and 0 <= pos[0] < map_size[0] and 0 <= pos[1] < map_size[1]
                 if valid:
                     # Tracker verifies two consistent samples before restoring confidence.
@@ -1075,8 +1094,7 @@ class Navigator:
         self.stop_window.deiconify()
         self.stop_window.update_idletasks()
         self.shared = {'excluded': (), 'capture_target': target,
-                       'capture_focus': target.witness if target is not None else None,
-                       'diagnostic_frame': None}
+                       'capture_focus': target.witness if target is not None else None}
         from tracking_diagnostics import DiagnosticSession
         diagnostic_flags = dict(settings)
         self.diagnostic_session = DiagnosticSession(settings.get('_diagnostics_root', 'diagnostics'), flags=diagnostic_flags,
@@ -1288,13 +1306,14 @@ class Navigator:
                     and result.diagnostic is not None and result.diagnostic.stage in {'no_frame', 'search_failed', 'rejected', 'locked'}):
                 from tracking_diagnostics import DiagnosticEvent
                 self.diagnostic_session.emit(DiagnosticEvent(event=result.diagnostic.stage, elapsed_ms=float(result.diagnostic.capture_ms or 0),
-                                                             sample_id=str(result.sequence), stage=result.diagnostic.stage,
+                                                             sample_id=(result.diagnostic_crop.sample_id if result.diagnostic_crop else str(result.sequence)), stage=result.diagnostic.stage if result.diagnostic.stage in {'no_frame','search_failed','rejected','locked'} else 'search_failed',
                                                              backend=(result.context.backend if result.context else ''),
                                                              generation=(getattr(result.context.generation, 'generation', None) if result.context and result.context.generation else None),
                                                              source='candidate', candidate_count=result.votes,
                                                              candidate_xy=result.position if not result.trusted else None,
-                                                             trusted_xy=result.position if result.trusted else None),
-                                             sample_rgb=self.shared.get('diagnostic_frame'))
+                                                             trusted_xy=result.position if result.trusted else None,
+                                                             captured_at=result.captured_at),
+                                             crop=result.diagnostic_crop)
             dirty = True
         if self.last_window_stamp is not None:
             try:
