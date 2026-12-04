@@ -10,6 +10,7 @@ from PIL import Image, ImageTk
 from routes import Library, MODE_LABELS, ROUTE_FOLLOWING
 from susu_ui import RouteModeControl
 from point_editor import edit_point, preview
+from theme import draw_emblem, theme_manager
 
 BASE = Path(__file__).resolve().parent
 ASSETS = BASE / 'assets'
@@ -61,6 +62,9 @@ class App:
             self.settings=json.loads(self.config_path.read_text('utf-8'))
         except (OSError,ValueError):
             self.settings={}
+        if not isinstance(self.settings, dict):
+            self.settings={}
+        theme_manager(root).set_theme(self.settings.get('theme'))
         self.nav=None
         self.progress_errors = {}
         self.planner_undo = {}
@@ -81,11 +85,21 @@ class App:
         root.protocol('WM_DELETE_WINDOW',self.close)
 
     def build(self):
-        from theme import NAVY, apply_theme
-        apply_theme(self.root)
-        header=tk.Frame(self.root,bg=NAVY,padx=16,pady=10)
+        manager = theme_manager(self.root)
+        header=tk.Frame(self.root,padx=16,pady=10)
         header.pack(fill='x')
-        tk.Label(header,text='星原  /  探索导航',bg='#163961',fg='white',font=('Microsoft YaHei UI',16,'bold')).pack(side='left')
+        mark = tk.Canvas(header, width=28, height=28, highlightthickness=0)
+        mark.pack(side='left', padx=(0, 8))
+        heading_label = tk.Label(header, text='星原  /  探索导航', font=('Microsoft YaHei UI',16,'bold'))
+        heading_label.pack(side='left')
+
+        def paint_header(t):
+            header.configure(background=t.heading)
+            heading_label.configure(background=t.heading, foreground=t.heading_text)
+            mark.configure(background=t.heading)
+            draw_emblem(mark, 14, 14, t)
+
+        manager.bind(header, paint_header)
         for label,fn in [('设置',self.configure),('导出 ZIP',self.export),('导入 ZIP',self.import_route),('素素地图 · 查找资源',self.search_catalog)]:
             ttk.Button(header,text=label,command=fn).pack(side='right',padx=3)
         main=ttk.Panedwindow(self.root,orient='horizontal')
@@ -99,8 +113,9 @@ class App:
         for title,mode in [('浏览 / 拖动','browse'),('添加资源','resource'),('段上插点','waypoint'),('设起点','start')]:
             ttk.Button(tools,text=title,command=lambda m=mode:self.set_mode(m)).pack(side='left',padx=1)
         ttk.Button(tools,text='全图',width=5,command=self.fit).pack(side='right')
-        self.canvas=tk.Canvas(left,bg='#172e47',highlightthickness=0,width=540,height=420)
+        self.canvas=tk.Canvas(left,highlightthickness=0,width=540,height=420)
         self.canvas.pack(fill='both',expand=True)
+        manager.bind(self.canvas, self._paint_map_surround)
         for event,fn in [('<Configure>',lambda _:self.draw()),('<ButtonPress-1>',self.press),('<B1-Motion>',self.move),('<ButtonRelease-1>',self.release),('<MouseWheel>',self.wheel)]:
             self.canvas.bind(event,fn)
         foot=ttk.Frame(left)
@@ -118,8 +133,9 @@ class App:
         self.route_mode=RouteModeControl(side,self.change_route_mode)
         self.route_mode.pack(anchor='w')
         ttk.Label(side,textvariable=self.subtitle).pack(anchor='w',pady=4)
-        self.list=tk.Listbox(side,exportselection=False,activestyle='none',width=31,height=11,bd=0,highlightthickness=1,highlightbackground='#aec7df',selectbackground='#245da0',font=('Microsoft YaHei UI',10))
+        self.list=tk.Listbox(side,exportselection=False,activestyle='none',width=31,height=11,bd=0,highlightthickness=1,font=('Microsoft YaHei UI',10))
         self.list.pack(fill='both',expand=True)
+        manager.bind(self.list, lambda t: self.list.configure(**t.list_options))
         self.list.bind('<<ListboxSelect>>',lambda _:self.draw())
         self.list.bind('<Double-Button-1>',lambda _:self.edit())
         self.list.bind('<ButtonPress-1>',lambda e:setattr(self,'list_drag',self.list.nearest(e.y)))
@@ -227,12 +243,28 @@ class App:
     def world(self,x,y):
         s,l,t=self.transform();return (x-l)/s,(y-t)/s
 
+    def _paint_map_surround(self, palette):
+        self.canvas.configure(background=palette.map_blank)
+        if self.canvas.find_withtag('planner_basemap'):
+            self._paint_basemap(self.transform())
+
+    def _paint_basemap(self, transform):
+        c = self.canvas
+        s, l, t = transform
+        tile = self.img.transform((c.winfo_width(), c.winfo_height()), Image.Transform.AFFINE,
+                                  (1/s, 0, -l/s, 0, 1/s, -t/s), Image.Resampling.BILINEAR,
+                                  fillcolor=c.cget('background'))
+        self.photo = ImageTk.PhotoImage(tile, master=c)
+        if c.find_withtag('planner_basemap'):
+            c.itemconfigure('planner_basemap', image=self.photo)
+        else:
+            c.create_image(0, 0, image=self.photo, anchor='nw', tags='planner_basemap')
+
     def draw(self):
         c=self.canvas;c.delete('all');w=c.winfo_width();h=c.winfo_height()
         if w<2 or h<2:return
         s,l,t=self.transform()
-        self.photo=ImageTk.PhotoImage(self.img.transform((w,h),Image.Transform.AFFINE,(1/s,0,-l/s,0,1/s,-t/s),Image.Resampling.BILINEAR,fillcolor='#172e47'))
-        c.create_image(0,0,image=self.photo,anchor='nw')
+        self._paint_basemap((s,l,t))
         pts=self.route['points'];coords=[(l+p['x']*s,t+p['y']*s) for p in pts]
         if len(coords)>1 and (self.route['mode']==ROUTE_FOLLOWING or self.mode=='waypoint'):
             c.create_line(*[v for xy in coords for v in xy],fill='#ffd471',width=2,dash=(6,3),tags='route_line')

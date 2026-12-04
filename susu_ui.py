@@ -8,6 +8,7 @@ from PIL import Image, ImageTk
 
 from marker_style import MarkerRenderer
 from routes import MODE_LABELS, ROUTE_FOLLOWING, TARGET_NAVIGATION
+from theme import draw_emblem, theme_manager
 
 
 SITE = 'https://lsxy.susudesu.com/'
@@ -46,10 +47,8 @@ def _listbox(parent, height):
     frame = ttk.Frame(parent)
     frame.pack(fill='both', expand=True, pady=3)
     box = tk.Listbox(frame, height=height, width=32, exportselection=False,
-                     background='#f5faff', foreground='#254660', relief='flat',
-                     highlightthickness=1, highlightbackground='#d8e6f2',
-                     highlightcolor='#3d81ba', selectbackground='#cfe9ff',
-                     selectforeground='#123e62', activestyle='dotbox', borderwidth=0)
+                     relief='flat', highlightthickness=1, activestyle='dotbox', borderwidth=0)
+    theme_manager(box).bind(box, lambda t: box.configure(**t.list_options))
     scroll = ttk.Scrollbar(frame, orient='vertical', command=box.yview)
     box.configure(yscrollcommand=scroll.set)
     scroll.pack(side='right', fill='y')
@@ -57,38 +56,41 @@ def _listbox(parent, height):
     return box
 
 
-def _draw_cover(event):
-    """Paint the atlas jacket at the actual window width."""
-    c = event.widget
-    w, h = event.width, event.height
+def _draw_cover(c, t):
+    """Paint only the decorative jacket, independent of the map canvas."""
+    w, h = c.winfo_width(), c.winfo_height()
+    c.configure(background=t.cover)
     c.delete('all')
-    # A pale morning sun, layered peaks and a little airborne sailing ship.
-    sun = w * .69
-    c.create_oval(sun-32, 5, sun+32, 69, fill='#fff4d2', outline='')
-    for color, ridge in [('#c7e1f0', [(0,.89),(.23,.86),(.31,.75),(.38,.81),(.5,.36),(.54,.55),(.6,.29),(.69,.71),(.78,.37),(.87,.63),(.96,.33),(1,.48)]),
-                         ('#a2cbdc', [(0,.96),(.31,.95),(.44,.8),(.55,.89),(.66,.53),(.72,.73),(.82,.44),(.94,.79),(1,.65)]),
-                         ('#7dacbf', [(0,1),(.45,1),(.6,.92),(.68,.81),(.74,.9),(.88,.66),(.93,.78),(1,.56)])]:
-        points = [(x*w, y*h) for x, y in ridge] + [(w,h),(0,h)]
-        c.create_polygon(*points, fill=color, outline='')
-    for x, y, length in [(.37,.26,47),(.49,.63,67),(.71,.47,38),(.89,.21,59)]:
-        c.create_line(w*x,h*y,w*x+length,h*y, fill='#f7fcff', width=2)
-    x, y = .77*w, .27*h
-    c.create_line(x-102,y+8,x-62,y+1,x-34,y+13,x,y, smooth=True, dash=(3,5), fill='#aa893e')
-    c.create_polygon(x-10,y+2,x+13,y,x+7,y+7,x-5,y+8, fill='#426e87', outline='')
-    c.create_polygon(x,y-13,x,y,x-9,y+1, fill='#ffffff', outline='#abc8d8')
-    c.create_polygon(x+2,y-10,x+9,y-2,x+2,y-1, fill='#f2ca7a', outline='')
-    for dx, dy in [(-99,8),(-47,9),(31,-8)]:
-        a, b = x+dx, y+dy
-        c.create_polygon(a,b-4,a+2,b-1,a+5,b,a+2,b+1,a,b+4,a-1,b+1,a-4,b,a-1,b-1,fill='#c7a351',outline='')
-    c.create_line(23,h*.27,46,h*.27,fill='#b78b42',width=2)
-    c.create_text(54,h*.27,anchor='w',text='素素地图',font=('Microsoft YaHei UI',10),fill='#476980')
-    c.create_text(21,h*.66,anchor='w',text='冒险地图手册',font=('Microsoft YaHei UI',22,'bold'),fill='#18466a')
+    if w < 2 or h < 2:
+        return
+    if t.decoration == 'atlas':
+        c.create_oval(w*.51-25, 6, w*.51+25, 56, fill=t.detail, outline='')
+        for fill, offset in ((t.hover, 0), (t.line, 12)):
+            c.create_polygon(0,h, w*.27,h*.9, w*.39,28+offset, w*.45,49+offset,
+                             w*.53,26+offset, w*.65,58+offset, w,h*.65, w,h, fill=fill, outline='')
+        c.create_polygon(12,8, 285,8, 274,h-8, 12,h-8, fill=t.heading, outline='')
+    elif t.decoration == 'terminal':
+        for x in range(14, w, 12):
+            c.create_line(x,h-3,x,h-(11 if x % 60 == 14 else 7),fill=t.line)
+        c.create_rectangle(12,8,279,h-15,fill=t.heading,outline=t.detail)
+    elif t.decoration == 'stickers':
+        c.create_oval(w*.39,8,w*.39+48,56,fill=t.detail,outline=t.line)
+        c.create_oval(w*.48,25,w*.48+30,55,fill=t.hover,outline=t.line)
+        c.create_line(34,h/2,254,h/2,fill=t.heading,width=h-18,capstyle='round')
+    else:
+        c.create_rectangle(0,h-12,w,h-5,fill=t.detail,outline='')
+        c.create_polygon(12,8, 290,8, 279,h/2, 290,h-16, 12,h-16, fill=t.heading, outline=t.line)
+    draw_emblem(c, 35, h*.45, t)
+    c.create_text(54,h*.28,anchor='w',text='素素地图',font=('Microsoft YaHei UI',10),fill=t.heading_text)
+    c.create_text(54,h*.62,anchor='w',text=t.name,font=('Microsoft YaHei UI',19,'bold'),fill=t.heading_text)
 
 
 class _Picker(tk.Toplevel):
     def __init__(self, parent, areas, on_create, on_navigate, on_legacy, on_exit, is_explored, on_explored, on_mark_route,
                  on_import, on_export, on_settings, include_mode):
         super().__init__(parent)
+        manager = theme_manager(self)
+        manager.bind(self, lambda t: self.configure(background=t.paper))
         self.include_mode = include_mode
         self.title('素素地图 · 路线首页')
         self.on_navigate = on_navigate
@@ -117,10 +119,11 @@ class _Picker(tk.Toplevel):
         panel.pack(fill='both', expand=True)
         panel.columnconfigure(0, weight=1)
         panel.rowconfigure(1, weight=1)
-        cover = tk.Canvas(panel, height=76, background='#dfeff9', highlightthickness=0)
+        cover = tk.Canvas(panel, height=76, highlightthickness=0)
         cover.grid(row=0, column=0, columnspan=2, sticky='ew', pady=(0, 10))
-        cover.bind('<Configure>', _draw_cover)
-        toolbar = ttk.Frame(cover)
+        cover.bind('<Configure>', lambda _: _draw_cover(cover, manager.current))
+        manager.bind(cover, lambda t: _draw_cover(cover, t))
+        toolbar = ttk.Frame(cover, style='Cover.TFrame')
         toolbar.place(relx=1, x=-12, rely=.5, anchor='e')
         self.on_export = on_export
         for label, callback in [('导入 ZIP', on_import), ('导出 ZIP', self._export), ('设置', on_settings)]:
@@ -137,16 +140,22 @@ class _Picker(tk.Toplevel):
         map_panel.grid(row=1, column=0, sticky='nsew', padx=(0, 10))
         top = ttk.Frame(map_panel, style='Card.TFrame')
         top.pack(fill='x', pady=(0, 8))
-        ttk.Label(top, text='区域地图', background='white', font=('Microsoft YaHei UI', 13, 'bold')).pack(side='left')
+        ttk.Label(top, text='区域地图', style='Card.TLabel', font=('Microsoft YaHei UI', 13, 'bold')).pack(side='left')
         self.area_menu = ttk.Combobox(top, state='readonly', width=20, values=[area['name'] for area in areas])
         self.area_menu.pack(side='right')
         self.area_menu.bind('<<ComboboxSelected>>', self._switch)
-        ttk.Label(map_panel, text='单击添加点　·　左 / 右键拖动　·　滚轮缩放', style='Muted.TLabel',
-                  background='white').pack(side='bottom', anchor='w', pady=(6, 0))
-        ttk.Label(map_panel, text='↑ 高处　 ↓ 低处　 ✓ 已探索　 ① 路线顺序', foreground='#245da0',
-                  background='white').pack(side='bottom', anchor='w', pady=(4, 0))
-        self.canvas = tk.Canvas(map_panel, width=240, height=180, bg='#dfeef5', highlightthickness=0)
+        ttk.Label(map_panel, text='单击添加点　·　左 / 右键拖动　·　滚轮缩放', style='Muted.Card.TLabel').pack(
+            side='bottom', anchor='w', pady=(6, 0))
+        ttk.Label(map_panel, text='↑ 高处　 ↓ 低处　 ✓ 已探索　 ① 路线顺序', style='Card.TLabel').pack(
+            side='bottom', anchor='w', pady=(4, 0))
+        self.canvas = tk.Canvas(map_panel, width=240, height=180, highlightthickness=0)
         self.canvas.pack(fill='both', expand=True)
+
+        def paint_map_surround(t):
+            self.canvas.configure(background=t.map_blank)
+            self.canvas.itemconfigure('map_error', fill=t.heading_text)
+
+        manager.bind(self.canvas, paint_map_surround)
         self.markers = MarkerRenderer(self.canvas)
         self.pan_redraw = None
 
@@ -186,7 +195,7 @@ class _Picker(tk.Toplevel):
         self.results.bind('<Return>', self._add_result)
         self.results.bind('<<ListboxSelect>>', self._highlight)
 
-        ttk.Label(side, textvariable=self.route_count, background='white', font=('Microsoft YaHei UI', 12, 'bold')).grid(
+        ttk.Label(side, textvariable=self.route_count, style='Card.TLabel', font=('Microsoft YaHei UI', 12, 'bold')).grid(
             row=1, column=0, sticky='w', pady=(8, 1))
         list_panel = ttk.Frame(side, style='Card.TFrame')
         list_panel.grid(row=2, column=0, sticky='nsew')
@@ -201,7 +210,7 @@ class _Picker(tk.Toplevel):
         self.mark_route_button.pack(side='left', expand=True, fill='x', padx=(4, 0))
         label_bar = ttk.Frame(side, style='Card.TFrame')
         label_bar.grid(row=4, column=0, sticky='ew', pady=(8, 6))
-        ttk.Label(label_bar, text='路线名称', background='white').pack(side='left', padx=(0, 6))
+        ttk.Label(label_bar, text='路线名称', style='Card.TLabel').pack(side='left', padx=(0, 6))
         self.name = ttk.Entry(label_bar, textvariable=self.route_name, width=16)
         self.name.pack(side='left', fill='x', expand=True)
         self.route_mode = RouteModeControl(side, lambda _: self._draw())
@@ -281,22 +290,24 @@ class _Picker(tk.Toplevel):
         frame = ttk.Frame(popup, padding=6)
         frame.pack(fill='both', expand=True)
         ttk.Button(frame, text='完成', command=self._close_categories).pack(side='bottom', fill='x', pady=(6, 0))
+        manager = theme_manager(popup)
+        manager.bind(popup, lambda t: popup.configure(background=t.paper))
         canvas = tk.Canvas(frame, width=215, height=min(260, max(64, 32 * len(self.category_vars))),
-                           background='white', highlightthickness=0)
+                           highlightthickness=0)
+        manager.bind(canvas, lambda t: canvas.configure(background=t.surface))
         scroll = ttk.Scrollbar(frame, orient='vertical', command=canvas.yview)
         scroll.pack(side='right', fill='y')
         canvas.configure(yscrollcommand=scroll.set)
         canvas.pack(side='left', fill='both', expand=True)
-        rows = tk.Frame(canvas, background='white')
+        rows = tk.Frame(canvas)
+        manager.bind(rows, lambda t: rows.configure(background=t.surface))
         window = canvas.create_window(0, 0, anchor='nw', window=rows)
         canvas.bind('<Configure>', lambda e: canvas.itemconfigure(window, width=e.width))
         rows.bind('<Configure>', lambda _: canvas.configure(scrollregion=canvas.bbox('all')))
         popup.bind('<MouseWheel>', lambda e: canvas.yview_scroll(-1 if e.delta > 0 else 1, 'units'))
         self.category_checks = {}
         for name, var in self.category_vars.items():
-            check = tk.Checkbutton(rows, text=name, variable=var, command=self._filter, anchor='w',
-                                   background='white', foreground='#19344f', selectcolor='#dbeaff',
-                                   activebackground='#edf4fd', activeforeground='#163961', padx=8)
+            check = ttk.Checkbutton(rows, text=name, variable=var, command=self._filter, style='Card.TCheckbutton')
             icon = self.markers.photo(self.category_icons[name], 20)
             if icon is not None:
                 check.configure(image=icon, compound='left')
@@ -406,7 +417,8 @@ class _Picker(tk.Toplevel):
         else:
             c.delete('basemap')
         if self.source is None:
-            c.create_text(12, 12, anchor='nw', fill='#345568', width=max(160, c.winfo_width()-24), text=self.image_error)
+            c.create_text(12, 12, anchor='nw', fill=theme_manager(self).current.heading_text,
+                          width=max(160, c.winfo_width()-24), text=self.image_error, tags='map_error')
             self._highlight()
             return
         w, h = c.winfo_width(), c.winfo_height()
