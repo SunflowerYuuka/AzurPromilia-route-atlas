@@ -29,6 +29,24 @@ class AsyncTrackingTests(unittest.TestCase):
         self.assertEqual(xy, (204., 210.))
         pool.submit.assert_called_once()
 
+    def test_old_background_result_is_not_verified_on_a_new_frame(self):
+        from concurrent.futures import Future
+        from unittest.mock import Mock
+        import susu_tracker as st
+        first, second = Future(), Future()
+        pool = Mock()
+        pool.submit.side_effect = [first, second]
+        local = Mock()
+        tr = st.FastSusuTracker(local, Mock(), pool)
+        def sample(n, t):
+            return tr.update(np.full((180, 180, 3), n, np.uint8), t)
+        for n, t in enumerate((0, .4, .8, 1.2, 1.6, 2.)):
+            self.assertFalse(sample(n, t)[1])
+        first.set_result(((200, 210), 1., 8))
+        self.assertFalse(sample(9, 2.1)[1])
+        self.assertEqual(pool.submit.call_count, 2)
+        local.match.assert_not_called()
+
     def test_capture_reset_invalidates_running_candidate(self):
         from concurrent.futures import Future
         from unittest.mock import Mock
