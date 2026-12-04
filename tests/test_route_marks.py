@@ -5,6 +5,7 @@ import tkinter as tk
 import unittest
 from contextlib import closing
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import app
@@ -263,6 +264,77 @@ class RouteMarks(unittest.TestCase):
         self.assertEqual(nav.session.index, 1)
         self.assertFalse(self.planner.is_explored(self.area, self.b))
         self.assertEqual(self.planner.route['progress'], [None, 'done'])
+
+    def test_planner_undo_reverses_latest_confirmation_in_a_sparse_gap(self):
+        self.planner.create_catalog_route(self.area, '规划器撤回', [self.a, self.b])
+        route = self.planner.route
+        area_id = self.area['id']
+        a_source, b_source = (f"{route['id']}/{p['id']}" for p in route['points'])
+        db = Exploration(self.path / 'exploration.sqlite')
+        with patch('overlay._keys_worker'), patch('overlay._tracking_worker'):
+            self.planner.navigate(False)
+        nav = self.planner.nav
+        self.addCleanup(nav.close)
+        self.feed_arrival(nav, self.a)
+        self.assertEqual(nav.session.index, 1)
+        nav._act('done')
+        nav.close()
+        self.assertEqual(route['progress'], [None, 'done'])
+        self.assertFalse(db.contains_source(area_id, self.a['id'], a_source))
+        self.assertTrue(db.contains_source(area_id, self.b['id'], b_source))
+
+        self.planner.progress('done')
+        self.assertEqual(route['progress'], ['done', 'done'])
+        self.assertTrue(db.contains_source(area_id, self.a['id'], a_source))
+        # Selecting A on the canvas must not discard its pending undo.
+        a = route['points'][0]
+        scale, left, top = self.planner.transform()
+        click = SimpleNamespace(x=left + a['x']*scale, y=top + a['y']*scale)
+        self.planner.press(click)
+        self.planner.release(click)
+        self.assertEqual(self.planner.index(), 0)
+        self.planner.progress('undo')
+        self.assertEqual(route['progress'], [None, 'done'])
+        saved = next(r for r in self.planner.lib.all() if r['id'] == route['id'])
+        self.assertEqual(saved['progress'], [None, 'done'])
+        self.assertFalse(db.contains_source(area_id, self.a['id'], a_source))
+        self.assertTrue(db.contains_source(area_id, self.b['id'], b_source))
+
+        self.planner.progress('undo')  # No planner token remains for this sparse history.
+        self.assertEqual(route['progress'], [None, 'done'])
+        self.assertTrue(db.contains_source(area_id, self.b['id'], b_source))
+
+    def test_planner_undo_does_not_guess_when_hud_fills_the_last_sparse_gap(self):
+        c = self.area['points'][2]
+        self.planner.create_catalog_route(self.area, '混合撤回', [self.a, self.b, c])
+        route = self.planner.route
+        area_id = self.area['id']
+        sources = [f"{route['id']}/{p['id']}" for p in route['points']]
+        db = Exploration(self.path / 'exploration.sqlite')
+        with patch('overlay._keys_worker'), patch('overlay._tracking_worker'):
+            self.planner.navigate(False)
+            nav = self.planner.nav
+            self.addCleanup(nav.close)
+            self.feed_arrival(nav, self.a)
+            self.feed_arrival(nav, self.b, 1)
+            self.assertEqual(nav.session.index, 2)
+            nav._act('done')
+            nav.close()
+            self.assertEqual(route['progress'], [None, None, 'done'])
+            self.planner.progress('done')
+            self.assertEqual(route['progress'], ['done', None, 'done'])
+            self.planner.navigate(False)
+        nav = self.planner.nav
+        self.addCleanup(nav.close)
+        self.assertEqual(nav.session.index, 1)
+        nav._act('done')
+        nav.close()
+        self.assertEqual(route['progress'], ['done', 'done', 'done'])
+
+        self.planner.progress('undo')
+        self.assertEqual(route['progress'], ['done', 'done', 'done'])
+        for p, source in zip((self.a, self.b, c), sources):
+            self.assertTrue(db.contains_source(area_id, p['id'], source))
 
     def test_double_save_failure_reports_inconsistency_and_blocks_stale_progress(self):
         self.planner.create_catalog_route(self.area, '恢复证据', [self.a, self.b])

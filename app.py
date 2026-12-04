@@ -63,6 +63,8 @@ class App:
             self.settings={}
         self.nav=None
         self.progress_errors = {}
+        self.planner_undo = {}
+        self.ambiguous_progress = set()
         self.route=self.items[0]
         self.mode='browse'
         self.zoom=1.0
@@ -178,7 +180,13 @@ class App:
 
     def save(self,idx=None):
         if not self._progress_error():
+            # This path saves point edits and resets, not indexed progress.
+            route_id = self.route['id']
+            if self.planner_undo.pop(route_id, None) and self.route['progress']:
+                self.ambiguous_progress.add(route_id)
             self.lib.save(self.route);self.refresh(idx)
+            if not self.route['progress']:
+                self.ambiguous_progress.discard(route_id)
 
     def change_route_mode(self, mode):
         if self._progress_error():
@@ -202,8 +210,12 @@ class App:
 
     def set_mode(self,mode):
         if mode in ('waypoint','resource') and not self.permit_structure():return
+        previous_mode=self.mode
         self.mode=mode
-        self.status.set(dict(browse='滚轮缩放，拖动空白处平移；拖动标记可微调位置。',resource='在地图上点击资源位置，再填写名称和说明。',waypoint='点击两点之间的路线段插入路径点，保存后可拖动到实际位置。',start='点击地图指定最近邻排序的出发位置。')[mode])
+        hint=dict(browse='滚轮缩放，拖动空白处平移；拖动标记可微调位置。',resource='在地图上点击资源位置，再填写名称和说明。',waypoint=('点击两点之间的路线段插入路径点，保存后可拖动到实际位置。' if self.route['mode']==ROUTE_FOLLOWING else '此路线隐藏折线；在地图点段上插入，或先切换到「显示路线」。'),start='点击地图指定最近邻排序的出发位置。')[mode]
+        self.status.set(hint)
+        if self.route['mode']!=ROUTE_FOLLOWING and (mode=='waypoint' or previous_mode=='waypoint'):
+            self.draw()
 
     def fit(self):
         self.zoom=1.0;self.pan=[0,0];self.draw()
@@ -222,7 +234,7 @@ class App:
         self.photo=ImageTk.PhotoImage(self.img.transform((w,h),Image.Transform.AFFINE,(1/s,0,-l/s,0,1/s,-t/s),Image.Resampling.BILINEAR,fillcolor='#172e47'))
         c.create_image(0,0,image=self.photo,anchor='nw')
         pts=self.route['points'];coords=[(l+p['x']*s,t+p['y']*s) for p in pts]
-        if len(coords)>1 and self.route['mode']==ROUTE_FOLLOWING:
+        if len(coords)>1 and (self.route['mode']==ROUTE_FOLLOWING or self.mode=='waypoint'):
             c.create_line(*[v for xy in coords for v in xy],fill='#ffd471',width=2,dash=(6,3),tags='route_line')
         for i,(p,(x,y)) in enumerate(zip(pts,coords)):
             is_way=p['type']=='waypoint'
@@ -251,7 +263,8 @@ class App:
         x,y=self.world(e.x,e.y);pts=self.route['points'];s=self.transform()[0]
         if self.mode=='browse':
             near=next((i for i in reversed(range(len(pts))) if math.dist((x,y),(pts[i]['x'],pts[i]['y']))*s<13 and self.filter.get() in ('全部点位','仅路径点' if pts[i]['type']=='waypoint' else '仅资源点')),None)
-            self.drag=(near,e.x,e.y)
+            origin = (pts[near]['x'], pts[near]['y']) if near is not None else None
+            self.drag=(near,e.x,e.y,origin)
             if near is not None:self.list.selection_clear(0,'end');self.list.selection_set(near);self.draw()
             return
         if not (0<=x<self.img.width and 0<=y<self.img.height):return
@@ -270,14 +283,18 @@ class App:
 
     def move(self,e):
         if not self.drag:return
-        i,oldx,oldy=self.drag
+        i,oldx,oldy,origin=self.drag
         if i is None:self.pan[0]+=e.x-oldx;self.pan[1]+=e.y-oldy
-        elif not self.route['progress'] and not self._progress_error():
+        elif (e.x,e.y)!=(oldx,oldy) and not self.route['progress'] and not self._progress_error():
             x,y=self.world(e.x,e.y);self.route['points'][i].update(x=max(0,min(self.img.width-1,round(x))),y=max(0,min(self.img.height-1,round(y))))
-        self.drag=(i,e.x,e.y);self.draw()
+        self.drag=(i,e.x,e.y,origin);self.draw()
 
     def release(self,_):
-        if self.drag and self.drag[0] is not None:self.save(self.drag[0])
+        if self.drag:
+            i,_,_,origin=self.drag
+            if i is not None:
+                p=self.route['points'][i]
+                if (p['x'],p['y'])!=origin:self.save(i)
         self.drag=None
 
     def search_catalog(self):
@@ -404,18 +421,37 @@ class App:
         if feedback := self._progress_error():
             return feedback
         hist = self.route['progress']
+        route_id = self.route['id']
+        steps = self.planner_undo.get(route_id)
         if action == 'undo' and hist:
-            _, feedback, _ = self.navigation_progress(action, len(hist)-1, (None, False))
+            if steps:
+                index, change = steps[-1]
+            elif route_id in self.ambiguous_progress or None in hist:
+                feedback = '无法确定上次操作的点位；未撤销路线进度。'
+                self.status.set(feedback)
+                return feedback
+            else:
+                # With no in-memory provenance (e.g. after a restart), a dense
+                # saved history has no indication of an earlier gap or action order.
+                index, change = len(hist)-1, (None, False)
+            success, feedback, _ = self.navigation_progress(action, index, change, planner=True)
+            if success and steps:
+                steps.pop()
+                if not steps:
+                    self.planner_undo.pop(route_id)
         elif action in ('done', 'skip'):
             index = next((i for i, value in enumerate(hist) if value is None), len(hist))
             if index >= len(self.route['points']):
                 return
-            _, feedback, _ = self.navigation_progress(action, index, None)
+            success, feedback, change = self.navigation_progress(action, index, None, planner=True)
+            if success:
+                # Planner actions fill an empty slot, so at most one token per point.
+                self.planner_undo.setdefault(route_id, []).append((index, change))
         else:
             return
         return feedback
 
-    def navigation_progress(self, action, index, change):
+    def navigation_progress(self, action, index, change, *, planner=False):
         """Apply an indexed manual change and return its undo token on success."""
         from contextlib import nullcontext
         import sqlite3
@@ -445,12 +481,15 @@ class App:
             updated.pop()
         saved = False
         had_mark = False
+        source_changed = False
         try:
             transaction = nullcontext()
             if symbol and action == 'done':
                 had_mark = self.exploration.contains_source(area['id'], symbol['id'], source)
+                source_changed = not had_mark
                 transaction = self.exploration.changing(area['id'], symbol['id'], True, source)
-            elif symbol and action == 'undo' and previous == 'done' and change[1] is not None:
+            elif symbol and action == 'undo' and previous == 'done' and change is not None and change[1] is not None:
+                source_changed = True
                 transaction = self.exploration.changing(area['id'], symbol['id'], change[1], source)
             with transaction:
                 if updated != history:
@@ -467,6 +506,14 @@ class App:
                     self.progress_errors[self.route['id']] = feedback
             self.status.set(feedback)
             return False, feedback, None
+        route_id = self.route['id']
+        if not planner and (saved or source_changed):
+            if self.planner_undo.pop(route_id, None):
+                self.ambiguous_progress.add(route_id)
+        if not updated:
+            self.ambiguous_progress.discard(route_id)
+        elif None in history or None in updated:
+            self.ambiguous_progress.add(route_id)
         if saved:
             self.route['progress'] = updated
             self.refresh(index if action == 'undo' else index+1)

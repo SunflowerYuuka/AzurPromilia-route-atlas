@@ -90,6 +90,20 @@ class HomeActions(unittest.TestCase):
         self.assertTrue(any(w.cget('text') == label for w in widgets if isinstance(w, ttk.Label)), label)
         return controls[0]
 
+    def test_legacy_picker_hides_mode_and_keeps_three_argument_callback(self):
+        from susu_ui import choose_points
+        saved = []
+        picker = choose_points(self.root, [self.w.area], lambda area, name, points: saved.append((area, name, points)))
+        self.addCleanup(picker.destroy)
+        self.root.update()
+        pin = self.w.area['points'][0]
+        picker._append(pin)
+        picker.route_name.set('旧版回调')
+        self.assertFalse(any(isinstance(w, ttk.Checkbutton) and w.cget('text') == '显示路线' and w.winfo_viewable()
+                             for w in children(picker)))
+        self.button('创建路线', picker).invoke()
+        self.assertEqual(saved, [(self.w.area, '旧版回调', [pin])])
+
     def test_toggle_preserves_order_and_updates_export_mode(self):
         control = self.mode_control(self.w, '路线跟随')
         self.assertTrue(control.instate(['selected']))

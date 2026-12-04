@@ -9,6 +9,27 @@ import app
 
 
 class PlannerFlow(unittest.TestCase):
+    def test_waypoint_insertion_temporarily_shows_segment_in_target_mode(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(app, 'DATA', Path(tmp)):
+            root = tk.Tk()
+            self.addCleanup(root.destroy)
+            planner = app.App(root)
+            root.update()
+            planner.change_route_mode('target_navigation')
+            self.assertFalse(planner.canvas.find_withtag('route_line'))
+            planner.set_mode('waypoint')
+            self.assertTrue(planner.canvas.find_withtag('route_line'))
+            p, q = planner.route['points'][:2]
+            s, left, top = planner.transform()
+            with patch.object(app, 'edit_point', lambda parent, point, lib, commit: commit(point)):
+                planner.press(SimpleNamespace(x=left+(p['x']+q['x'])*s/2, y=top+(p['y']+q['y'])*s/2))
+            self.assertEqual(planner.route['points'][1]['type'], 'waypoint')
+            self.assertEqual(planner.route['mode'], 'target_navigation')
+            self.assertFalse(planner.canvas.find_withtag('route_line'))
+            planner.set_mode('waypoint')
+            planner.set_mode('browse')
+            self.assertFalse(planner.canvas.find_withtag('route_line'))
+
     def test_insert_edit_reorder_progress_restart_and_share(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(app, 'DATA', Path(tmp)):
             root = tk.Tk()

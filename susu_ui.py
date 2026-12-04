@@ -205,7 +205,10 @@ class _Picker(tk.Toplevel):
         self.name = ttk.Entry(label_bar, textvariable=self.route_name, width=16)
         self.name.pack(side='left', fill='x', expand=True)
         self.route_mode = RouteModeControl(side, lambda _: self._draw())
-        self.route_mode.grid(row=5, column=0, sticky='w', pady=(0, 4))
+        if self.include_mode:
+            self.route_mode.grid(row=5, column=0, sticky='w', pady=(0, 4))
+        else:
+            self.route_mode.grid_remove()
         actions = ttk.Frame(side, style='Card.TFrame')
         actions.grid(row=6, column=0, sticky='ew')
         self.create_button = ttk.Button(actions, text='创建路线', command=self._create)
