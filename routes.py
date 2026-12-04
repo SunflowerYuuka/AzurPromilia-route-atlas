@@ -187,6 +187,7 @@ class Library:
         self.installed_maps = [self.map_info]
         self.routes = self.root / 'routes'
         self.images = self.root / 'images'
+        self.archived_routes = self.root / 'archived_routes'
         for d in (self.routes, self.images):
             d.mkdir(parents=True, exist_ok=True)
             _require(d.resolve() == d, '资料目录不能指向库外路径')
@@ -201,6 +202,32 @@ class Library:
             self.image_path(ref)
         key = hashlib.sha256(route['id'].encode()).hexdigest()
         _atomic(self.routes / (key + '.json'), _encoded(route))
+
+    def archive_route(self, route_id: str) -> Path:
+        """Move one exact active manifest to a new backup without touching its references."""
+        key = hashlib.sha256(_string(route_id, '路线标识').encode()).hexdigest()
+
+        def check_path(path, kind):
+            info = path.lstat()
+            reparse = getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+            _require(kind(info.st_mode) and not reparse and path.resolve() == path,
+                     '路线清单或目录不是库内的普通路径')
+
+        check_path(self.routes, stat.S_ISDIR)
+        matches = []
+        for path in self.routes.glob('*.json'):
+            check_path(path, stat.S_ISREG)
+            manifest = _route(_json(_read_limited(path, MAX_MANIFEST)), local=True)
+            if manifest['id'] == route_id:
+                matches.append(path)
+        _require(len(matches) == 1, '找不到唯一的路线清单，未归档任何路线')
+        source, = matches
+
+        self.archived_routes.mkdir(exist_ok=True)
+        check_path(self.archived_routes, stat.S_ISDIR)
+        target = self.archived_routes / f'{key}-{uuid.uuid4().hex}.json'
+        _require(not os.path.lexists(target), '路线备份名称已存在，未归档任何路线')
+        return source.rename(target)
 
     def image_path(self, relative):
         path = self.root / _image_name(relative)
