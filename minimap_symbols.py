@@ -1,4 +1,4 @@
-"""Native minimap symbols: opt-in heading and locally calibrated icon masks."""
+"""Native minimap symbols: opt-in heading and optional HUD color mask."""
 from dataclasses import dataclass
 import json
 import math
@@ -8,16 +8,7 @@ import cv2
 import numpy as np
 from PIL import Image
 
-from minimap_evidence import canonical_mask, enough_terrain
-
-
-@dataclass(frozen=True)
-class IconTemplate:
-    size: tuple  # native width, height
-    rgb: np.ndarray
-    support: np.ndarray
-    max_error: float  # per-channel RMS on [0, 255]
-    padding: int
+from minimap_evidence import enough_terrain
 
 
 @dataclass(frozen=True)
@@ -33,7 +24,6 @@ class HeadingCalibration:
 
 @dataclass(frozen=True)
 class MinimapCalibration:
-    icons: tuple = ()
     heading: HeadingCalibration | None = None
     heading_configured: bool = False
 
@@ -62,7 +52,7 @@ def _attested(entry):
     return isinstance(note, str) and bool(note.strip())
 
 
-def _image(root, entry, *, alpha=False):
+def _image(root, entry):
     name = entry.get('image')
     if not isinstance(name, str) or Path(name).name != name or not name.lower().endswith('.png'):
         raise ValueError('Calibration image must be a sibling PNG')
@@ -73,16 +63,11 @@ def _image(root, entry, *, alpha=False):
         if min(image.size) < 5 or max(image.size) > 96 or getattr(image, 'is_animated', False):
             raise ValueError('Invalid calibration PNG dimensions')
         rgba = np.asarray(image.convert('RGBA'))
-    support = np.ascontiguousarray(rgba[:, :, 3] >= 250, dtype=np.uint8)
     rgb = np.ascontiguousarray(rgba[:, :, :3])
-    # Untextured or tiny opaque regions cannot establish identity.
-    opaque = support > 0
-    if (opaque.sum() < max(16, opaque.size * .15) or
-            rgb[opaque].std(axis=0).max() < 6 or (not alpha and not support.all())):
+    if not (rgba[:, :, 3] >= 250).all() or rgb.reshape(-1, 3).std(axis=0).max() < 6:
         raise ValueError('Calibration image lacks usable RGB support')
     rgb.setflags(write=False)
-    support.setflags(write=False)
-    return rgb, support
+    return rgb
 
 
 def _load_heading(root, size, entry):
@@ -92,7 +77,7 @@ def _load_heading(root, size, entry):
     if not (_attested(entry) and entry.get('north_up') is True and entry.get('follows_character') is True):
         return None
     north = _entry(entry.get('north'))
-    marker, _ = _image(root, north)
+    marker = _image(root, north)
     h, w = marker.shape[:2]
     x = _number(north.get('x'), 0, size[0]-w, integer=True)
     y = _number(north.get('y'), 0, size[1]-h, integer=True)
@@ -104,7 +89,7 @@ def _load_heading(root, size, entry):
     shape = None
     for sample in _list(entry.get('samples'), 2, 72):
         sample = _entry(sample)
-        rgb, _ = _image(root, sample)
+        rgb = _image(root, sample)
         if max(rgb.shape[:2]) > 31 or any(n % 2 != 1 for n in rgb.shape[:2]):
             raise ValueError('Heading samples must be odd-sized centered patches up to 31×31')
         if shape is not None and rgb.shape != shape:
@@ -136,121 +121,14 @@ def load_calibration(path):
     if type(data.get('version')) is not int or data['version'] != 1:
         raise ValueError('Unsupported minimap calibration version')
     size = tuple(_number(v, 40, 1024, integer=True) for v in _list(data.get('size'), 2, 2))
-    icons = []
-    for entry in _list(data.get('icons', []), 0, 64):
-        entry = _entry(entry)
-        if not _attested(entry):
-            raise ValueError('Icon calibration requires positive and negative capture evidence')
-        rgb, support = _image(path.parent, entry, alpha=True)
-        if rgb.shape[0] > size[1] or rgb.shape[1] > size[0]:
-            raise ValueError('Icon is larger than native minimap')
-        icons.append(IconTemplate(size, rgb, support, _number(entry.get('max_error'), 1, 24),
-                                  _number(entry.get('padding'), 0, 12, integer=True)))
+    # Legacy icon entries are not read or validated.
     heading_entry = data.get('heading')
-    return MinimapCalibration(tuple(icons), _load_heading(path.parent, size, heading_entry),
+    return MinimapCalibration(heading=_load_heading(path.parent, size, heading_entry),
                               heading_configured=heading_entry is not None)
 
 
 def _matches_size(rgb, size):
     return rgb.dtype == np.uint8 and rgb.shape == (size[1], size[0], 3)
-
-
-def terrain_mask(rgb, templates):
-    """Mask only calibrated image hits, without modifying the raw RGB crop."""
-    keep = np.full(rgb.shape[:2], 255, np.uint8)
-    hits = 0
-    for template in templates:
-        if not _matches_size(rgb, template.size):
-            continue
-        h, w = template.rgb.shape[:2]
-        pad = template.padding
-        limit = 3 * int(template.support.sum()) * template.max_error**2
-        scores = cv2.matchTemplate(rgb, template.rgb, cv2.TM_SQDIFF, mask=template.support)
-        scores[~np.isfinite(scores)] = np.inf
-        while True:
-            score, _, (x, y), _ = cv2.minMaxLoc(scores)
-            if score > limit:
-                break
-            hits += 1
-            if hits > 32:  # Repeated/ambiguous detections: decline the combined mask.
-                return np.full_like(keep, 255)
-            keep[max(0, y-pad):y+h+pad, max(0, x-pad):x+w+pad] = 0
-            scores[max(0, y-h//2):y+h//2+1, max(0, x-w//2):x+w//2+1] = np.inf
-    return keep if not hits or enough_terrain(canonical_mask(keep, rgb.shape)) else np.full_like(keep, 255)
-
-
-_MINIGAME_ASSETS = Path(__file__).resolve().parent / 'assets/susu/assets/icon/MapNode'
-_MINIGAME_FILES = ('mapnode_wumi.webp', 'mapnode_playable_02.webp', 'mapnode_playable_01.webp')
-
-
-def load_minigame_templates():
-    """Load only the three attested bundled assets, preserving aspect ratio."""
-    templates = []
-    for name in _MINIGAME_FILES:
-        try:
-            with Image.open(_MINIGAME_ASSETS / name, formats=('WEBP',)) as image:
-                if min(image.size) < 5 or max(image.size) > 96 or image.is_animated:
-                    continue
-                rgba = image.convert('RGBA')
-        except (OSError, ValueError, Image.DecompressionBombError):
-            continue
-        for height in (16, 20, 24, 28, rgba.height):
-            width = round(rgba.width * height / rgba.height)
-            pixels = np.asarray(rgba.resize((width, height), Image.Resampling.LANCZOS))
-            support = np.ascontiguousarray(pixels[:, :, 3] >= 245, dtype=np.uint8)
-            rgb = np.ascontiguousarray(pixels[:, :, :3])
-            opaque = rgb[support != 0]
-            if len(opaque) < 16 or opaque.std(axis=0).max() < 6:
-                continue
-            rgb.setflags(write=False)
-            support.setflags(write=False)
-            templates.append(IconTemplate((180, 180), rgb, support, 12, 2))
-    return tuple(templates)
-
-
-def minigame_mask(rgb, templates):
-    """Conservatively mask complete, nonoverlapping matches away from the arrow."""
-    keep = np.full(rgb.shape[:2], 255, np.uint8)
-    if not templates or not _matches_size(rgb, (180, 180)):
-        return keep
-    candidates = []
-    for template in templates:
-        h, w = template.rgb.shape[:2]
-        pad = template.padding
-        scores = cv2.matchTemplate(rgb, template.rgb, cv2.TM_SQDIFF, mask=template.support)
-        scores[~np.isfinite(scores)] = np.inf
-        count = 3 * int(template.support.sum())
-        yy, xx = np.ogrid[:scores.shape[0], :scores.shape[1]]
-        xmin, xmax = xx-pad, xx+w-1+pad
-        ymin, ymax = yy-pad, yy+h-1+pad
-        far2 = np.maximum(abs(xmin-90), abs(xmax-90))**2 + np.maximum(abs(ymin-90), abs(ymax-90))**2
-        near2 = np.maximum(np.maximum(xmin-90, 90-xmax), 0)**2 + np.maximum(np.maximum(ymin-90, 90-ymax), 0)**2
-        scores[(far2 > 89**2) | (near2 <= 13**2)] = np.inf
-        for _ in range(33):
-            score, _, (x, y), _ = cv2.minMaxLoc(scores)
-            if score > count * template.max_error**2:
-                break
-            support = template.support != 0
-            delta = np.abs(rgb[y:y+h, x:x+w][support].astype(np.int16) - template.rgb[support])
-            if delta.max() <= 3 * template.max_error:
-                candidates.append((score/count, x, y, x+w, y+h, pad))
-                scores[max(0, y-h//2):y+h//2+1, max(0, x-w//2):x+w//2+1] = np.inf
-            else:
-                # A partial match may average well, but must not suppress
-                # a nearby placement that passes the opaque-pixel check.
-                scores[y, x] = np.inf
-        else:
-            return keep
-    boxes = []
-    for _, x, y, x1, y1, pad in sorted(candidates):
-        if any(x < b and x1 > a and y < d and y1 > c for a, c, b, d, _ in boxes):
-            continue
-        boxes.append((x, y, x1, y1, pad))
-        if len(boxes) > 32:
-            return keep
-    for x, y, x1, y1, pad in boxes:
-        keep[y-pad:y1+pad, x-pad:x1+pad] = 0
-    return keep if not boxes or enough_terrain(canonical_mask(keep, rgb.shape)) else np.full_like(keep, 255)
 
 
 def color_terrain_mask(rgb):

@@ -8,7 +8,6 @@ from unittest.mock import Mock, patch
 
 from PIL import Image
 
-import minimap_symbols
 import overlay
 
 
@@ -273,72 +272,56 @@ class RouteHudTest(unittest.TestCase):
                                  [((8, 9), True, 0, 1), (None, False, .25, 2),
                                   (None, False, None, 3), ((9, 10), True, .75, 4)])
 
-    def test_worker_passes_builtin_mask_and_unmodified_pixels_to_tracking(self):
-        from tests.test_minimap_symbols import MinigameSymbolsTest
-        from PIL import Image
-        bg = Image.new('RGB', (180, 180), (63, 75, 69))
-        marked = bg.copy()
-        with Image.open(MinigameSymbolsTest.assets / 'mapnode_wumi.webp') as icon:
-            icon = icon.convert('RGBA')
-            marked.paste(icon, (42, 46), icon)
-        frames = [overlay.np.array(f) for f in (bg, marked, marked)]
-        local = Mock()
+    def test_worker_passes_optional_native_color_mask_and_unmodified_pixels(self):
+        plain = overlay.np.full((180, 180, 3), (63, 75, 69), dtype='uint8')
+        marked = plain.copy()
+        marked[46:49, 42:45] = (255, 255, 255)
+        before = marked.copy()
         context = overlay.CaptureContext(1, (1920, 1080), (65, 53, 245, 233), (10, 20))
         source = Mock(capture_context=context)
-        source.read.side_effect = zip(frames, (0, .25, .5))
+        source.read.side_effect = [(plain, 0), (marked, .25)]
         stop = Mock()
-        stop.is_set.side_effect = [False]*3 + [True]
+        stop.is_set.side_effect = [False, False, True]
         tracker = Mock()
         tracker.update.return_value = (90, 90), True, 8
         modules = {'vision': SimpleNamespace(Tracker=lambda: tracker, ROI=(55, 33, 180, 180))}
-        symbols = minimap_symbols
-        with patch.dict(overlay.os.environ, AZUR_MINIMAP_MASK='template'), \
+        # Stale environment settings must no longer select the old masking mode.
+        with patch.dict(overlay.os.environ, AZUR_MINIMAP_MASK='template', AZUR_MINIMAP_SYMBOLS=''), \
              patch.dict(sys.modules, modules), patch.object(overlay, 'LiveSource', return_value=source), \
-             patch.object(overlay, '_validate_capture'), \
-             patch.object(symbols, 'load_calibration', side_effect=[symbols.MinimapCalibration(),
-                          symbols.MinimapCalibration(icons=(local,))]):
+             patch.object(overlay, '_validate_capture'):
             overlay._tracking_worker({}, {'excluded': ()}, stop, queue.Queue(1), (180, 180))
-            self.assertEqual(len(tracker.update.call_args_list), 3)
-            self.assertEqual(set(tracker.update.call_args_list[0].kwargs), {'validate'})
-            for call in tracker.update.call_args_list[1:]:
-                self.assertTrue(overlay.np.array_equal(call.args[0], overlay.np.array(marked)))
-                self.assertEqual(call.kwargs['terrain_mask'][46, 42], 0)
-                self.assertTrue(call.kwargs['allow_raw_fallback'])
-            tracker.reset_mock()
-            stop.is_set.side_effect = [False, True]
-            source.read.side_effect = iter([(frames[1], 0)])
-            local_mask = overlay.np.full((180, 180), 255, dtype='uint8')
-            local_mask[114:120, 118:128] = 0
-            with patch.object(symbols, 'terrain_mask', return_value=local_mask):
-                overlay._tracking_worker({}, {'excluded': ()}, stop, queue.Queue(1), (180, 180))
-            keep = tracker.update.call_args.kwargs['terrain_mask']
-            self.assertEqual((keep[46, 42], keep[116, 120]), (0, 0))
+        no_match, match = tracker.update.call_args_list
+        self.assertEqual(set(no_match.kwargs), {'validate'})
+        overlay.np.testing.assert_array_equal(match.args[0], before)
+        keep = match.kwargs.get('terrain_mask')
+        self.assertIsNotNone(keep)
+        self.assertEqual((keep[46, 42], keep[90, 90]), (0, 255))
+        self.assertTrue(match.kwargs['allow_raw_fallback'])
 
-    def test_builtin_masks_require_default_native_layout_but_local_masks_do_not(self):
-        from tests.test_minimap_symbols import MinigameSymbolsTest
-        bg = Image.new('RGB', (180, 180), (63, 75, 69))
-        with Image.open(MinigameSymbolsTest.assets / 'mapnode_wumi.webp') as asset:
-            icon = asset.convert('RGBA')
-        bg.paste(icon, (42, 46), icon)
-        rgb = overlay.np.array(bg)
-        source = Mock(capture_context=overlay.CaptureContext(1, (1920, 1080), (61, 35, 241, 215), (0, 0)))
+    def test_color_mask_requires_native_live_layout(self):
+        rgb = overlay.np.full((180, 180, 3), (63, 75, 69), dtype='uint8')
+        rgb[46:49, 42:45] = (255, 255, 255)
+        native = overlay.CaptureContext(1, (1920, 1080), (55, 33, 235, 213), (0, 0))
+        shifted = overlay.CaptureContext(1, (1920, 1080), (61, 35, 241, 215), (0, 0))
+        resized = overlay.CaptureContext(1, (1280, 720), native.box, (0, 0))
         tracker = Mock()
         tracker.update.return_value = (90, 90), True, 8
         modules = {'vision': SimpleNamespace(Tracker=lambda: tracker, ROI=(55, 33, 180, 180))}
-        local = overlay.np.full((180, 180), 255, dtype='uint8')
-        local[114:120, 118:128] = 0
-        for settings in ({'roi': [61, 35, 180, 180]}, {'video': 'fixture'}, {}):
-            with self.subTest(settings=settings), patch.dict(sys.modules, modules), \
-                 patch.object(overlay, 'LiveSource', return_value=source), \
-                 patch.object(overlay, 'ReplaySource', return_value=source), \
-                 patch.object(overlay, '_validate_capture'), \
-                 patch.object(minimap_symbols, 'load_calibration', return_value=minimap_symbols.MinimapCalibration(icons=(object(),))), \
-                 patch.object(minimap_symbols, 'terrain_mask', return_value=local):
+        for settings, context in (({'roi': [61, 35, 180, 180]}, shifted), ({'video': 'fixture'}, native),
+                                  ({}, shifted), ({}, resized), ({}, None)):
+            with self.subTest(settings=settings, context=context), patch.dict(sys.modules, modules), \
+                 patch.object(overlay, 'LiveSource') as live, patch.object(overlay, 'ReplaySource') as replay, \
+                 patch.object(overlay, '_validate_capture'):
+                source = Mock(capture_context=context)
                 source.read.return_value = rgb, 0
+                live.return_value = replay.return_value = source
                 stop = Mock()
                 stop.is_set.side_effect = [False, True]
+                tracker.reset_mock()
                 overlay._tracking_worker(settings, {'excluded': ()}, stop, queue.Queue(1), (180, 180))
-                overlay.np.testing.assert_array_equal(tracker.update.call_args.kwargs['terrain_mask'], local)
+                tracker.update.assert_called_once()
+                self.assertNotIn('terrain_mask', tracker.update.call_args.kwargs)
+                self.assertNotIn('allow_raw_fallback', tracker.update.call_args.kwargs)
 
     def test_replay_excludes_duplicate_pixels_and_passes_per_frame_mask(self):
         self.start_tick()

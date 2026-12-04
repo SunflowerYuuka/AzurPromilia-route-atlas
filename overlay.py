@@ -622,8 +622,7 @@ def _tracking_worker(settings, shared, stop, results, map_size, *, terrain_mask_
     try:
         from vision import Tracker, ROI
         from minimap_evidence import canonical_mask, enough_terrain
-        from minimap_symbols import (MinimapCalibration, character_heading, color_terrain_mask,
-                                     load_calibration, load_minigame_templates, minigame_mask, terrain_mask)
+        from minimap_symbols import MinimapCalibration, character_heading, color_terrain_mask, load_calibration
 
         try:
             symbols = load_calibration(settings.get('minimap_symbols') or os.environ.get('AZUR_MINIMAP_SYMBOLS'))
@@ -637,12 +636,9 @@ def _tracking_worker(settings, shared, stop, results, map_size, *, terrain_mask_
         if len(roi) != 4 or min(roi[:2]) < 0 or min(roi[2:]) <= 0:
             raise ValueError('无效的小地图取景范围')
         video = settings.get('video')
-        # The built-in template geometry was defined for this native HUD.
-        # A same-sized manual crop or arbitrary replay does not establish it.
+        # Only apply the color mask to the native HUD, not a manual crop or replay.
         native_roi = (55, 33, 180, 180)
-        mask_mode = os.environ.get('AZUR_MINIMAP_MASK', 'color')
-        builtin_mask = terrain_mask_for is None and not video and roi == native_roi
-        minigames = load_minigame_templates() if builtin_mask and mask_mode == 'template' else ()
+        native_mask = not video and roi == native_roi
         source = ReplaySource(video, roi) if video else LiveSource(roi, settings.get('game_title'), settings.get('roi_auto', roi == tuple(ROI)))
         area = settings.get('susu_area')
         _, sample_interval = tracking_profile(area, os.environ, replay=bool(video))
@@ -674,21 +670,13 @@ def _tracking_worker(settings, shared, stop, results, map_size, *, terrain_mask_
                     mask = terrain_mask_for(rgb, captured_at)
                     if mask is not None:
                         mask_kwargs['terrain_mask'] = mask
-                else:
-                    mask = None
-                    if builtin_mask and context is not None and context.size == (1920, 1080):
-                        x, y, w, h = native_roi
-                        ox, oy = context.origin
-                        if context.box == (ox+x, oy+y, ox+x+w, oy+y+h):
-                            if mask_mode == 'color':
-                                mask = color_terrain_mask(rgb)
-                            elif minigames:
-                                mask = minigame_mask(rgb, minigames)
-                    if symbols.icons:
-                        local_mask = terrain_mask(rgb, symbols.icons)
-                        mask = local_mask if mask is None else np.minimum(mask, local_mask)
-                    if mask is not None and not mask.all() and enough_terrain(canonical_mask(mask, rgb.shape)):
-                        mask_kwargs.update(terrain_mask=mask, allow_raw_fallback=True)
+                elif native_mask and context is not None and context.size == (1920, 1080):
+                    x, y, w, h = native_roi
+                    ox, oy = context.origin
+                    if context.box == (ox+x, oy+y, ox+x+w, oy+y+h):
+                        mask = color_terrain_mask(rgb)
+                        if mask is not None and enough_terrain(canonical_mask(mask, rgb.shape)):
+                            mask_kwargs.update(terrain_mask=mask, allow_raw_fallback=True)
                 if context is not None:
                     if previous_context is not None and context != previous_context:
                         tracker.reset_tracking()
