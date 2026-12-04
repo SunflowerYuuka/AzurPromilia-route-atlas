@@ -12,7 +12,63 @@ from pathlib import Path
 from tools import build_windows as release
 
 
+WGC_WHEEL = 'windows_capture-2.0.1-cp39-abi3-win_amd64.whl'
+WGC_FILES = {
+    'windows_capture/__init__.py': b'from .windows_capture import WindowsCapture\n',
+    'windows_capture/windows_capture.pyd': b'fixture extension',
+    'windows_capture-2.0.1.dist-info/licenses/LICENCE': b'fixture MIT licence',
+    'windows_capture-2.0.1.dist-info/METADATA': b'Name: windows-capture\nVersion: 2.0.1\n',
+    'windows_capture-2.0.1.dist-info/WHEEL': b'Tag: cp39-abi3-win_amd64\n',
+    'windows_capture-2.0.1.dist-info/RECORD': b'',
+    'windows_capture-2.0.1.dist-info/sboms/windows-capture-python.cyclonedx.json': b'{}',
+}
+WGC_NOTICE = 'windows-capture-2.0.1-LICENCE.txt'
+
+
+def write_wgc_fixture(root, *, extra=None):
+    wheel = root / WGC_WHEEL
+    with zipfile.ZipFile(wheel, 'w') as archive:
+        for name, data in (WGC_FILES | (extra or {})).items():
+            archive.writestr(name, data)
+    return wheel, hashlib.sha256(wheel.read_bytes()).hexdigest()
+
+
 class InstallerRelease(unittest.TestCase):
+    def test_capture_wheel_staging_keeps_only_runtime_files_and_license(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            wheel, sha = write_wgc_fixture(root)
+            runtime, notices = root / 'staged', root / 'NOTICES'
+            notices.mkdir()
+            with patch.object(release, 'WGC_WHEEL_SHA256', sha, create=True):
+                self.assertTrue(hasattr(release, 'stage_capture_wheel'), 'Missing capture-wheel packaging')
+                release.stage_capture_wheel(wheel, runtime, notices)
+            self.assertEqual({p.relative_to(runtime).as_posix(): p.read_bytes()
+                              for p in runtime.rglob('*') if p.is_file()},
+                             {name: data for name, data in WGC_FILES.items()
+                              if name.startswith('windows_capture/')})
+            self.assertEqual((notices / WGC_NOTICE).read_bytes(), b'fixture MIT licence')
+
+    def test_capture_wheel_staging_rejects_unpinned_bytes_without_writing(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            wheel, _ = write_wgc_fixture(root)
+            self.assertTrue(hasattr(release, 'stage_capture_wheel'), 'Missing capture-wheel packaging')
+            with self.assertRaisesRegex(ValueError, 'SHA-256'):
+                release.stage_capture_wheel(wheel, root / 'staged', root / 'NOTICES')
+            self.assertCountEqual(root.iterdir(), [wheel])
+
+    def test_capture_wheel_staging_rejects_unexpected_members_even_with_matching_hash(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            wheel, sha = write_wgc_fixture(root, extra={'windows_capture/../../outside.py': b'bad'})
+            with patch.object(release, 'WGC_WHEEL_SHA256', sha, create=True):
+                self.assertTrue(hasattr(release, 'stage_capture_wheel'), 'Missing capture-wheel packaging')
+                with self.assertRaisesRegex(ValueError, 'inventory'):
+                    release.stage_capture_wheel(wheel, root / 'staged', root / 'NOTICES')
+            self.assertCountEqual(root.iterdir(), [wheel])
     def test_collect_notices_rejects_wrong_runtime_version(self):
         from unittest.mock import patch
         with tempfile.TemporaryDirectory() as temp:
@@ -158,7 +214,7 @@ class InstallerRelease(unittest.TestCase):
             base = Path(temp)
             src, work, out = (base / part for part in ('source', 'work', 'release'))
             src.mkdir(); work.mkdir(); out.mkdir()
-            modules = ('app dense_verify exploration marker_style minimap_evidence minimap_symbols navigation_session overlay point_editor rare_kibo routes '
+            modules = ('app dense_verify exploration marker_style minimap_evidence minimap_symbols navigation_session overlay point_editor rare_kibo routes window_capture '
                        'route_symbols settings_ui sift_candidates susu_data susu_tracker '
                        'susu_ui theme vision loftr_preflight loftr_startup').split()
             public = ['README.md', 'LICENSE', 'docs/tutorial.md', 'Install-LoFTR.cmd', 'Install-LoFTR.ps1',
@@ -193,16 +249,25 @@ class InstallerRelease(unittest.TestCase):
                         'AzurPromilia-LoFTR-Installer-0.2.1.zip': b'021 archive'}
             for name, body in previous.items():
                 (out / name).write_bytes(body)
-            self.assertTrue(hasattr(release, 'package_release'), 'Missing versioned installer packaging')
+            runtime = work / 'capture-wheel'
+            for name, data in WGC_FILES.items():
+                target = runtime / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(data)
+            (work / 'NOTICES' / WGC_NOTICE).write_bytes(WGC_FILES['windows_capture-2.0.1.dist-info/licenses/LICENCE'])
             release.package_release(src, work, out)
-            archive = out / 'AzurPromilia-LoFTR-Installer-0.2.4b.zip'
+            archive = out / 'AzurPromilia-LoFTR-Installer-0.2.4c.zip'
+            self.assertTrue(archive.is_file(), 'Missing distinct v0.2.4c release')
             with zipfile.ZipFile(archive) as z:
                 self.assertIsNone(z.testzip())
-                expected = (public + exes + [lock, cpu_lock, 'NOTICES/Release.txt']
+                expected = (public + exes + [lock, cpu_lock, 'NOTICES/Release.txt', 'NOTICES/' + WGC_NOTICE]
                             + ['loftr-runtime/'+rel for rel in assets + [m+'.py' for m in modules]])
+                expected += ['loftr-runtime/' + p for p in WGC_FILES if p.startswith('windows_capture/')]
                 self.assertCountEqual(z.namelist(), expected)
+                self.assertEqual(z.read('loftr-runtime/windows_capture/windows_capture.pyd'), b'fixture extension')
+                self.assertEqual(z.read('NOTICES/' + WGC_NOTICE), b'fixture MIT licence')
                 self.assertEqual(z.read(lock), lock_bytes)
-            sums = (out / 'SHA256SUMS-v0.2.4b.txt').read_text('ascii')
+            sums = (out / 'SHA256SUMS-v0.2.4c.txt').read_text('ascii')
             self.assertIn(hashlib.sha256(archive.read_bytes()).hexdigest()+'  '+archive.name, sums.splitlines())
             for artifact in json.loads(lock_bytes)['artifacts'] + json.loads(cpu_bytes)['artifacts']:
                 self.assertEqual(1, sum(artifact['sha256'] in line and str(artifact['size']) in line
@@ -211,8 +276,8 @@ class InstallerRelease(unittest.TestCase):
                 self.assertEqual(z.read(cpu_lock), cpu_bytes)
             for name, body in previous.items():
                 self.assertEqual((out / name).read_bytes(), body)
-            self.assertCountEqual([p.name for p in out.iterdir()], [archive.name, 'SHA256SUMS-v0.2.4b.txt', *previous])
-            sums_path = out / 'SHA256SUMS-v0.2.4b.txt'
+            self.assertCountEqual([p.name for p in out.iterdir()], [archive.name, 'SHA256SUMS-v0.2.4c.txt', *previous])
+            sums_path = out / 'SHA256SUMS-v0.2.4c.txt'
             prior_archive, prior_sums = archive.read_bytes(), sums_path.read_bytes()
             with self.assertRaisesRegex(FileExistsError, 'already exists'):
                 release.package_release(src, work, out)
