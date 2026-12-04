@@ -124,6 +124,30 @@ class DiagnosticTests(unittest.TestCase):
             self.assertEqual(sum(p.name.startswith('session-old-') for p in root.iterdir()), diagnostics.MAX_SESSIONS-1)
             self.assertEqual((root / '.session-cap.lock').read_bytes(), b'0')
 
+    def test_stale_empty_lock_fails_after_bounded_wait_without_removing_it(self):
+        import tracking_diagnostics as diagnostics
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lock_path = root / '.session-cap.lock'
+            lock_path.touch()
+            outcome = []
+
+            def reserve():
+                try:
+                    diagnostics._reserve(root, 'stale-lock-test')
+                except Exception as exc:
+                    outcome.append(exc)
+
+            worker = threading.Thread(target=reserve, daemon=True)
+            worker.start()
+            worker.join(2)
+            self.assertFalse(worker.is_alive(), 'reservation waited indefinitely for the lock sentinel')
+            self.assertEqual(len(outcome), 1)
+            self.assertIsInstance(outcome[0], OSError)
+            self.assertRegex(str(outcome[0]), 'lock.*initializ')
+            self.assertTrue(lock_path.exists())
+            self.assertEqual(lock_path.read_bytes(), b'')
+
     def test_disk_failure_is_nonblocking(self):
         with tempfile.TemporaryDirectory() as tmp:
             gate=threading.Event()

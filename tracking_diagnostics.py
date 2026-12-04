@@ -20,6 +20,7 @@ MAX_EVENT_BYTES = 4096
 MAX_REASON_CHARS = 80
 MAX_SAMPLE_ID_CHARS = 12
 QUEUE_SIZE = 64
+LOCK_INIT_TIMEOUT = 2.0
 EVENTS = frozenset({'no_frame', 'search_failed', 'rejected', 'locked', 'lost', 'mask_hit', 'coarse_candidate', 'verification', 'motion_veto', 'timeout', 'no_candidate', 'proposal'})
 STAGES = EVENTS | {'mask', 'mask_hit', 'mask_ignored', 'verify_current', 'verify_second', 'motion_veto', 'timeout', 'no_candidate', 'duplicate', 'proposal', 'search_started', 'rejected', ''}
 KEY_EVENTS = EVENTS - {'no_frame'}
@@ -78,8 +79,12 @@ def _reserve(root, session_id):
         try:
             lock = lock_path.open('xb')
         except FileExistsError:
+            deadline = time.monotonic() + LOCK_INIT_TIMEOUT
             while lock_path.stat().st_size < 1:
-                time.sleep(.001)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise OSError('session-cap lock initialization timed out')
+                time.sleep(min(.01, remaining))
             lock = lock_path.open('r+b')
         else:
             lock.write(b'0')
