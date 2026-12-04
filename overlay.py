@@ -684,6 +684,19 @@ def tracking_profile(area, env, *, replay=False):
     return ('LoFTR CUDA', .16) if env.get('AZUR_LOFTR_DEVICE') == 'cuda' else ('LoFTR CPU 慢速', .8)
 
 
+class TrackingDiagnostic(NamedTuple):
+    """Local HUD telemetry only; never supplies position or arrival evidence."""
+    stage: str
+    capture_ms: float | None
+    update_ms: float | None
+
+
+_TRACKING_LABELS = {
+    'indexing': '建索引', 'searching': '搜索中', 'no_candidate': '无候选',
+    'rejected': '复核失败', 'no_frame': '无新帧',
+}
+
+
 class TrackingResult(NamedTuple):
     position: tuple | None
     status: str
@@ -696,6 +709,7 @@ class TrackingResult(NamedTuple):
     context: CaptureContext | None = None
     heading: float | None = None  # clockwise from map north; only for this capture
     arrival_epoch: int | None = None  # None for background or uncertain focus
+    diagnostic: TrackingDiagnostic | None = None
 
 
 def _tracking_worker(settings, shared, stop, results, map_size, *, terrain_mask_for=None):
@@ -703,15 +717,19 @@ def _tracking_worker(settings, shared, stop, results, map_size, *, terrain_mask_
     source = tracker = None
     fast = False
     sample_start = captured_at = None
+    capture_ms = update_ms = None
     sequence = 0
 
-    def publish(pos, status, votes, trusted=False, *, independent=True, context=None, heading=None, arrival_epoch=None):
+    def publish(pos, status, votes, trusted=False, *, independent=True, context=None,
+                heading=None, arrival_epoch=None, stage='unavailable'):
         nonlocal sequence
         if stop.is_set():
             return
         sequence += 1
         result = TrackingResult(pos, status, votes, sample_start, trusted, captured_at, sequence,
-                                independent, context, heading, arrival_epoch)
+                                independent, context, heading, arrival_epoch,
+                                TrackingDiagnostic(stage, capture_ms, update_ms))
+        shared['capture_idle'] = None
         try:
             results.get_nowait()
         except queue.Empty:
@@ -760,9 +778,12 @@ def _tracking_worker(settings, shared, stop, results, map_size, *, terrain_mask_
         previous_pixels = previous_context = None
         while not stop.is_set():
             sample_start = start = time.monotonic()
-            captured_at = None
+            captured_at = capture_ms = update_ms = None
             try:
-                rgb, captured_at = source.read(shared['excluded'])
+                try:
+                    rgb, captured_at = source.read(shared['excluded'])
+                finally:
+                    capture_ms = (time.monotonic() - start) * 1000
                 context = None if video else source.capture_context
                 if previous_context is not None and context != previous_context:
                     tracker.reset_tracking()
@@ -790,11 +811,14 @@ def _tracking_worker(settings, shared, stop, results, map_size, *, terrain_mask_
                         _validate_capture(context, shared['excluded'])
                         if context.backend == 'window' and not _window_frame_current(captured_at):
                             raise ValueError('窗口取景暂无新画面')
-                    pos, trusted, votes = tracker.update(rgb, captured_at, validate=validate, **mask_kwargs)
-                    if not trusted:
-                        validate()
-                else:
+                    mask_kwargs['validate'] = validate
+                update_start = time.monotonic()
+                try:
                     pos, trusted, votes = tracker.update(rgb, captured_at, **mask_kwargs)
+                finally:
+                    update_ms = (time.monotonic() - update_start) * 1000
+                if context is not None and not trusted:
+                    validate()
                 valid = trusted and pos is not None and 0 <= pos[0] < map_size[0] and 0 <= pos[1] < map_size[1]
                 if valid:
                     # Tracker verifies two consistent samples before restoring confidence.
@@ -804,13 +828,20 @@ def _tracking_worker(settings, shared, stop, results, map_size, *, terrain_mask_
                         heading = character_heading(rgb, symbols.heading, locked_direction=True)
                     publish((float(pos[0]), float(pos[1])), '已定位', votes, trusted=True,
                             independent=independent, context=context, heading=heading,
-                            arrival_epoch=source.arrival_epoch if context is not None else None)
+                            arrival_epoch=source.arrival_epoch if context is not None else None,
+                            stage='locked')
                 else:
                     lost = start if lost is None else lost
-                    publish(None, '定位中 · 请重新校准' if start-lost >= 3 else '定位中', votes)
+                    stage = getattr(tracker, 'last_stage', 'searching') if fast else 'searching'
+                    if not independent:
+                        stage = 'no_frame'
+                    elif stage == 'locked':  # Rejected by the worker's existing output bounds check.
+                        stage = 'rejected'
+                    publish(None, '定位中 · 请重新校准' if start-lost >= 3 else '定位中', votes, stage=stage)
             except NoNewWindowFrame:
-                # No publication or tracker reset: the HUD independently expires its last frame.
-                pass
+                # A short poll miss is telemetry, not a position sample or a tracker reset.
+                if not stop.is_set():
+                    shared['capture_idle'] = TrackingDiagnostic('no_frame', capture_ms, None)
             except EOFError:
                 publish(None, '回放结束', 0)
                 break
@@ -915,6 +946,7 @@ class Navigator:
         self.stop = threading.Event()
         self.closed = self.interactive = self.hidden = False
         self.status, self.warning, self.position, self.votes = '定位中', '', None, 0
+        self.diagnostic = self.capture_idle = None
         self.heading = self.heading_expires = None
         self.feedback, self.feedback_until = '', 0
         self.viewer = self.after_id = self.cached_map = None
@@ -1068,6 +1100,7 @@ class Navigator:
             result = None
         else:
             sample_start = result.sample_start
+            self.diagnostic = result.diagnostic
             if self.last_sequence is not None and result.sequence != self.last_sequence+1:
                 # The overwritten sample could have lost lock or left the radius.
                 self.session.reset_arrival()
@@ -1086,6 +1119,7 @@ class Navigator:
                         raise ValueError('窗口取景暂无新画面')
                 except (OSError, ValueError) as exc:
                     trusted, status, votes = False, str(exc), 0
+                    self.diagnostic = None  # the HUD's existing veto takes precedence
             if trusted and fresh:
                 self.position = result.position
                 self.last_window_stamp = result.captured_at if window else None
@@ -1140,6 +1174,11 @@ class Navigator:
             if expire_heading:
                 self.heading = self.heading_expires = None
                 dirty = True
+        capture_idle = self.shared.get('capture_idle')
+        if capture_idle != self.capture_idle:
+            # Repeated short poll misses don't force full map redraws.
+            dirty |= (capture_idle is None) != (self.capture_idle is None)
+            self.capture_idle = capture_idle
         if dirty and not self.hidden:
             self._draw()
             if sample_start is not None and self.status.startswith(('定位中', '已定位')):
@@ -1287,10 +1326,20 @@ class Navigator:
                                      replay=bool(self.settings.get('video')))
         if engine:
             mode = f'{engine} · {mode}'
-        stats = f'  {self.metrics["hz"]:.1f} Hz · P95 {self.metrics["p95_ms"]:.0f} ms' if trusted and self.metrics['hz'] else ''
+        diagnostic = self.capture_idle or self.diagnostic
+        status = self.status
+        if diagnostic is not None:
+            label = _TRACKING_LABELS.get(diagnostic.stage)
+            if label:
+                status = f'{status} · {label}' if trusted else f'{label} · {status}'
+            timings = ' · '.join(f'{name} {ms:.0f}ms' for name, ms in
+                                 (('取景', diagnostic.capture_ms), ('定位', diagnostic.update_ms)) if ms is not None)
+            if timings:
+                status = f'{status} · {timings}'
+        stats = f'  {self.metrics["hz"]:.1f} Hz · 端到端P95 {self.metrics["p95_ms"]:.0f} ms' if trusted and self.metrics['hz'] else ''
         close_width = min(52, w) if self.interactive else 0
         votes = f'  {self.votes} 票' if self.votes else ''
-        _hud_text(c, 12, 11, f'{self.status} · {mode}{votes}{stats}', w-20-close_width, fill=status_color)
+        _hud_text(c, 12, 11, f'{status} · {mode}{votes}{stats}', w-20-close_width, fill=status_color)
         if target:
             hint = symbols.get(target.get('id'), {}).get('level_hint', '')
             title = ' '.join(part for part in (hint, target['name']) if part)

@@ -27,6 +27,7 @@ class RouteHudTest(unittest.TestCase):
         nav.cached_map = None
         nav.settings, nav.keys, nav.metrics = {}, overlay.DEFAULT_KEYS, {'hz': 0}
         nav.warning, nav.votes = '', 0
+        nav.diagnostic = nav.capture_idle = None
         nav.feedback, nav.feedback_until = '', 0
         photo = patch.object(overlay.ImageTk, 'PhotoImage', side_effect=lambda image, master: image)
         self.photo_patch = photo
@@ -499,6 +500,76 @@ class RouteHudTest(unittest.TestCase):
         tracker.update.assert_called_once()
         source.close.assert_called_once_with()
         self.assertTrue(results.empty())
+
+    def test_hud_reports_idle_capture_without_removing_a_still_fresh_fix(self):
+        self.start_tick()
+        nav = self.nav
+        nav.shared['capture_idle'] = SimpleNamespace(stage='no_frame', capture_ms=12., update_ms=None)
+        nav._tick()
+        self.assertEqual(nav.status, '已定位')
+        self.assertEqual(nav.position, (200, 200))
+        self.assertTrue(any('无新帧' in call.kwargs.get('text', '')
+                            for call in nav.canvas.create_text.call_args_list))
+
+    def test_hud_distinguishes_search_outcomes_and_labels_both_timers(self):
+        self.start_tick()
+        nav = self.nav
+        for sequence, (stage, label) in enumerate((('indexing', '建索引'), ('searching', '搜索中'),
+                                                   ('no_candidate', '无候选'), ('rejected', '复核失败')), 1):
+            with self.subTest(stage=stage):
+                nav.canvas.reset_mock()
+                result = overlay.TrackingResult(None, '定位中', 0, None, False, sequence*.25, sequence)
+                diagnostic_type = getattr(overlay, 'TrackingDiagnostic', None)
+                self.assertIsNotNone(diagnostic_type)
+                nav.results.put(result._replace(diagnostic=diagnostic_type(stage, 3., 8.)))
+                nav._tick()
+                text = next(call.kwargs['text'] for call in nav.canvas.create_text.call_args_list
+                            if call.args == (12, 11))
+                self.assertTrue(text.startswith(label))
+                self.assertIn('取景 3ms · 定位 8ms', text)
+                self.assertEqual(nav.session.index, 1)
+
+    def test_worker_separates_capture_update_and_missing_window_frame(self):
+        source, stop, results = Mock(), Mock(), queue.Queue(maxsize=1)
+        shared, samples = {'excluded': ()}, []
+        context = overlay.CaptureContext(10, (800, 450), (0, 0, 40, 40), (0, 0), 'window')
+        source.capture_context = context
+        source.arrival_epoch = 17
+        tracker = Mock()
+        frame = overlay.np.ones((40, 40, 3), dtype='uint8')
+        clock = [10.]
+
+        def read(_):
+            clock[0] += .02
+            if samples:
+                raise overlay.NoNewWindowFrame('empty')
+            return frame, 10.
+
+        def update(*args, **kwargs):
+            clock[0] += .035
+            return (8, 9), True, 4
+
+        source.read.side_effect = read
+        tracker.update.side_effect = update
+        stop.is_set.side_effect = lambda: len(samples) >= 2
+        stop.wait.side_effect = lambda _: samples.append((
+            results.get_nowait() if not results.empty() else None, shared.get('capture_idle')))
+        with patch.dict(sys.modules, vision=SimpleNamespace(Tracker=lambda: tracker, ROI=(0, 0, 40, 40))), \
+             patch.object(overlay, 'LiveSource', return_value=source), patch.object(overlay, '_validate_capture'), \
+             patch.object(overlay.time, 'monotonic', side_effect=lambda: clock[0]):
+            overlay._tracking_worker({}, shared, stop, results, (100, 100))
+        (first, not_idle), (second, idle) = samples
+        self.assertIsNone(not_idle)
+        self.assertEqual((first.trusted, first.arrival_epoch, first.captured_at), (True, 17, 10.))
+        self.assertEqual(getattr(getattr(first, 'diagnostic', None), 'stage', None), 'locked')
+        self.assertAlmostEqual(first.diagnostic.capture_ms, 20.)
+        self.assertAlmostEqual(first.diagnostic.update_ms, 35.)
+        self.assertIsNone(second)  # a short capture poll must not replace a result or vote on arrival
+        self.assertEqual(idle.stage, 'no_frame')
+        self.assertAlmostEqual(idle.capture_ms, 20.)
+        self.assertIsNone(idle.update_ms)
+        tracker.reset_tracking.assert_not_called()
+        tracker.update.assert_called_once()
 
     def test_worker_resets_before_matching_on_new_backend_and_invalid_sample(self):
         rgb = overlay.np.full((40, 40, 3), 7, dtype='uint8')

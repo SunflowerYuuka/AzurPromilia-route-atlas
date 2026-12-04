@@ -1,5 +1,6 @@
 """Offline north-up minimap localization in the selected Susu image's pixels."""
 from concurrent.futures import ThreadPoolExecutor
+from enum import StrEnum
 import logging
 import math
 
@@ -219,6 +220,14 @@ class SusuTracker:
         return self.position, trusted, votes
 
 
+class TrackingStage(StrEnum):
+    INDEXING = 'indexing'
+    SEARCHING = 'searching'
+    NO_CANDIDATE = 'no_candidate'
+    REJECTED = 'rejected'
+    LOCKED = 'locked'
+
+
 class FastSusuTracker:
     """The capture loop owns trust; the single background job only proposes."""
     def __init__(self, local, search, pool=None, *, prepare=None):
@@ -239,6 +248,7 @@ class FastSusuTracker:
         self.last_time = self.last_good = self.scale = self.pending = self.previous_pixels = None
         self.next_search = -math.inf
         self.last_method = 'none'
+        self.last_stage = TrackingStage.INDEXING if self.warming is not None else TrackingStage.SEARCHING
 
     def close(self):
         self.pool.shutdown(wait=False, cancel_futures=True)
@@ -252,6 +262,7 @@ class FastSusuTracker:
             return self.position, False, 0
         self.position, self.scale, self.last_good = xy, scale, t
         self.last_method = method
+        self.last_stage = TrackingStage.LOCKED
         self.pending = None
         return xy, True, votes
 
@@ -289,9 +300,11 @@ class FastSusuTracker:
                         self.epoch += 1  # A new local lock supersedes the outstanding search.
                         self.job[0].cancel()
                     return result
+        outcome = None  # A completed attempt takes precedence over its newly queued retry.
         if self.pending is not None:
             anchor, scale, votes, seen = self.pending
             self.pending = None
+            outcome = TrackingStage.REJECTED
             if 0 < t - seen <= .8:
                 xy = self.local.match(canonical, anchor, scale, 16, mask)
                 if xy is not None:
@@ -307,13 +320,20 @@ class FastSusuTracker:
                 except Exception:
                     logging.getLogger(__name__).exception('Background map search failed')
                 else:
-                    if xy is not None:
+                    if xy is None:
+                        outcome = outcome or TrackingStage.NO_CANDIDATE
+                    else:
                         current = self.local.match(canonical, xy, scale, min(64., 12+40*(t-seen)), mask)
                         if current is not None:
                             self.pending = current, scale, votes, t
+                            self.last_stage = TrackingStage.SEARCHING
                             return self.position, False, votes
+                        outcome = TrackingStage.REJECTED
+            elif epoch == self.epoch:
+                outcome = TrackingStage.REJECTED
         if self.warming is not None:
             if not self.warming.done():
+                self.last_stage = TrackingStage.INDEXING
                 return self.position, False, 0
             try:
                 self.warming.result()
@@ -324,6 +344,8 @@ class FastSusuTracker:
                 and (mask is None or mask.all() or (allow_raw_fallback and enough_terrain(mask)))):
             self.job = self.pool.submit(self.search, frame.copy()), self.epoch, t
             self.next_search = t + .5
+        self.last_stage = outcome or (TrackingStage.SEARCHING if self.job is not None
+                                      else TrackingStage.NO_CANDIDATE)
         return self.position, False, 0
 
 

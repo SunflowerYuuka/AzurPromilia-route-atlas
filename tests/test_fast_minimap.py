@@ -6,6 +6,51 @@ import minimap_symbols as symbols
 
 
 class AsyncTrackingTests(unittest.TestCase):
+    def test_reports_no_candidate_separately_from_latest_frame_rejection(self):
+        from concurrent.futures import Future
+        from unittest.mock import Mock
+        import susu_tracker as st
+
+        ground = np.random.default_rng(28).integers(20, 235, (420, 420), np.uint8)
+        pool = Mock()
+        empty, bad, retry = Future(), Future(), Future()
+        pool.submit.side_effect = [empty, bad, retry]
+        tr = st.FastSusuTracker(st.LocalTerrain(ground), lambda _: None, pool)
+
+        def sample(x, t):
+            rgb = np.repeat(ground[120:300, x-90:x+90, None], 3, axis=2)
+            return tr.update(rgb, t)
+
+        self.assertEqual(sample(200, 0), (None, False, 0))
+        self.assertEqual(getattr(tr, 'last_stage', None), 'searching')
+        empty.set_result((None, 1., 0))
+        self.assertEqual(sample(201, .55), (None, False, 0))
+        self.assertEqual(tr.last_stage, 'no_candidate')  # even though a retry was queued
+        bad.set_result(((40, 40), 1., 8))
+        self.assertEqual(sample(202, .7), (None, False, 0))
+        self.assertEqual(tr.last_stage, 'rejected')
+
+    def test_reports_pending_candidate_rejected_on_second_distinct_frame(self):
+        from concurrent.futures import Future
+        from unittest.mock import Mock
+        import susu_tracker as st
+
+        ground = np.random.default_rng(28).integers(20, 235, (420, 420), np.uint8)
+        pool = Mock()
+        result = Future()
+        pool.submit.return_value = result
+        tr = st.FastSusuTracker(st.LocalTerrain(ground), lambda _: None, pool)
+
+        def frame(x):
+            return np.repeat(ground[120:300, x-90:x+90, None], 3, axis=2)
+
+        tr.update(frame(200), 0)
+        result.set_result(((200, 210), 1., 8))
+        self.assertEqual(tr.update(frame(201), .2), (None, False, 8))
+        self.assertEqual(getattr(tr, 'last_stage', None), 'searching')
+        self.assertEqual(tr.update(frame(310), .4), (None, False, 0))
+        self.assertEqual(tr.last_stage, 'rejected')
+
     def test_background_candidate_needs_two_distinct_current_frames_and_lock_skips_search(self):
         from concurrent.futures import Future
         from unittest.mock import Mock
@@ -24,6 +69,7 @@ class AsyncTrackingTests(unittest.TestCase):
         self.assertFalse(tr.update(frame(201), .2)[1])
         self.assertFalse(tr.update(frame(201), .4)[1])
         self.assertEqual(tr.update(frame(202), .6), ((202., 210.), True, 8))
+        self.assertEqual(getattr(tr, 'last_stage', None), 'locked')
         xy, trusted, _ = tr.update(frame(204), .8)
         self.assertTrue(trusted)
         self.assertEqual(xy, (204., 210.))
@@ -40,6 +86,7 @@ class AsyncTrackingTests(unittest.TestCase):
         for i in range(8):
             frame = np.full((180, 180, 3), i, np.uint8)
             self.assertFalse(tr.update(frame, i * .4)[1])
+            self.assertEqual(getattr(tr, 'last_stage', None), 'indexing')
         pool.submit.assert_called_once_with(prepare)
         warming.set_result(None)
         current = np.full((180, 180, 3), 12, np.uint8)
