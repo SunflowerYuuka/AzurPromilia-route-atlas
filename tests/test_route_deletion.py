@@ -258,6 +258,74 @@ class RouteDeletion(unittest.TestCase):
         self.assertEqual(planner.route['progress'], [])
         self.assertEqual(package.read_bytes(), zip_before)
 
+    def test_unreadable_successor_leaves_current_route_and_manifest_untouched(self):
+        image = self.lib.images / 'custom.png'
+        Image.new('RGB', (900, 400)).save(image)
+        self.lib.save(make_route('b'))
+        custom = make_route('a')
+        custom['map']['image'] = 'images/custom.png'
+        self.lib.save(custom)
+        for damage in ('absent', 'corrupt'):
+            with self.subTest(damage=damage):
+                if damage == 'absent':
+                    image.rename(self.root / 'original-custom.png')
+                else:
+                    image.write_bytes(b'invalid image fixture')
+                (self.data / 'settings.json').write_text('{"active":"b"}', encoding='utf-8')
+                self.lib.save(make_route('b'))
+                planner, buttons = self.planner()
+                current = planner.route
+                self.assertEqual(current['id'], 'b')
+                settings = planner.config_path.read_bytes()
+                active = self.manifest('b').read_bytes()
+                planner.planner_undo['b'] = [(0, (None, False))]
+                with (patch.object(app.messagebox, 'askyesno', return_value=True),
+                      patch.object(app.messagebox, 'showerror') as error):
+                    buttons['删除路线'].command()
+                error.assert_called_once()
+                self.assertIs(planner.route, current)
+                self.assertEqual([r['id'] for r in planner.items], ['b', 'a'])
+                self.assertIs(planner.img, planner.default_map)
+                self.assertEqual(planner.settings['active'], 'b')
+                self.assertIn('b', planner.planner_undo)
+                self.assertEqual(planner.config_path.read_bytes(), settings)
+                self.assertEqual(self.manifest('b').read_bytes(), active)
+                self.assertFalse((self.data / ARCHIVE).exists())
+
+    def test_settings_failure_after_archive_preserves_committed_view_and_warns(self):
+        for has_successor in (True, False):
+            with self.subTest(has_successor=has_successor):
+                self.lib.save(make_route('b'))
+                if has_successor:
+                    self.lib.save(make_route('a'))
+                (self.data / 'settings.json').write_text('{"active":"b"}', encoding='utf-8')
+                planner, buttons = self.planner()
+                planner.planner_undo['b'] = [(0, (None, False))]
+                expected = ['a'] if has_successor else []
+                with (patch.object(planner, 'save_settings', side_effect=OSError('fixture settings path denied')),
+                      patch.object(app.messagebox, 'askyesno', return_value=True),
+                      patch.object(app.messagebox, 'showwarning') as warning):
+                    buttons['删除路线'].command()
+                warning.assert_called_once()
+                self.assertIn('已归档', warning.call_args.args[1])
+                self.assertIn('设置', warning.call_args.args[1])
+                self.assertFalse(self.manifest('b').exists())
+                self.assertTrue(any((self.data / ARCHIVE).glob(f'{self.manifest("b").stem}-*.json')))
+                self.assertEqual([r['id'] for r in self.lib.all()], expected)
+                self.assertEqual([r['id'] for r in planner.items], expected)
+                self.assertEqual(planner.settings.get('active'), 'a' if has_successor else None)
+                self.assertNotIn('b', planner.planner_undo)
+                if has_successor:
+                    self.assertEqual(planner.route['id'], 'a')
+                    planner.combo.current.assert_called_with(0)
+                    # Leave only the last-route fixture for the next subtest.
+                    self.lib.archive_route('a')
+                else:
+                    self.assertIsNone(planner.route)
+                    buttons['删除路线'].state.assert_called_with(['disabled'])
+                    restarted, _ = self.planner()
+                    self.assertIsNone(restarted.route)
+
     def test_archive_presence_prevents_example_without_settings(self):
         (self.data / ARCHIVE).mkdir()
         planner, _ = self.planner()

@@ -168,7 +168,31 @@ class App:
     def select(self,i):
         if i is not None and not 0 <= i < len(self.items):
             return
+        route = self.items[i] if i is not None else None
+        view = self._prepare_route_view(route)
+        if self._apply_route_selection(i, view):
+            self.save_settings()
+
+    def _prepare_route_view(self, route):
+        if route is None:
+            return self.default_map, {}, '录屏试用区'
+        m = route['map']
+        area = self.area_by_id.get(m['id'])
+        from route_symbols import symbols_for
+        symbols = symbols_for(route, area)
+        if m.get('image'):
+            path, label = self.lib.image_path(m['image']), '随包自定义地图'
+        elif area:
+            path, label = area['image'], f"{area['name']} · 素素地图 · CC BY-NC 4.0"
+        else:
+            return self.default_map, symbols, '录屏试用区 · 示例点位'
+        with Image.open(path) as image:
+            return image.convert('RGB'), symbols, label
+
+    def _apply_route_selection(self, i, view):
         self.route = self.items[i] if i is not None else None
+        self.img, self.route_symbols, label = view
+        self.source_label.configure(text=label)
         self.combo.configure(values=[r['name'] for r in self.items])
         has_route = self.route is not None
         self.combo.configure(state='readonly' if has_route else 'disabled')
@@ -183,34 +207,17 @@ class App:
         if not has_route:
             self.combo.set('')
             self.route_mode.mode.set(ROUTE_FOLLOWING)
-            self.route_symbols = {}
-            self.img = self.default_map
-            self.source_label.configure(text='录屏试用区')
-            self.start_xy = None
-            self.mode = 'browse'
-            self.fit()
-            self.refresh()
-            self.list.configure(state='disabled')
-            self.set_mode('browse')
-            if 'active' in self.settings:
-                self.settings.pop('active')
-                self.save_settings()
-            return
-        self.route_mode.mode.set(self.route['mode'])
-        self.combo.current(i)
-        self.settings['active']=self.route['id']
-        m=self.route['map'];area=self.area_by_id.get(m['id'])
-        from route_symbols import symbols_for
-        self.route_symbols = symbols_for(self.route, area)
-        if m.get('image'):
-            self.img=Image.open(self.lib.image_path(m['image'])).convert('RGB');label='随包自定义地图'
-        elif area:
-            self.img=Image.open(area['image']).convert('RGB');label=f"{area['name']} · 素素地图 · CC BY-NC 4.0"
+            save_active = 'active' in self.settings
+            self.settings.pop('active', None)
         else:
-            self.img=self.default_map;label='录屏试用区 · 示例点位'
-        self.source_label.configure(text=label)
+            self.route_mode.mode.set(self.route['mode'])
+            self.combo.current(i)
+            self.settings['active'] = self.route['id']
+            save_active = True
         self.start_xy=None;self.mode='browse';self.fit();self.refresh();self.set_mode('browse')
-        self.save_settings()
+        if not has_route:
+            self.list.configure(state='disabled')
+        return save_active
 
     def delete_route(self):
         route = self.route
@@ -232,6 +239,13 @@ class App:
             return
         route_id = route['id']
         index = self.items.index(route)
+        adjacent = index + 1 if index + 1 < len(self.items) else index - 1
+        successor = self.items[adjacent] if adjacent >= 0 else None
+        try:
+            view = self._prepare_route_view(successor)
+        except (OSError, ValueError, RuntimeError, SyntaxError, Image.DecompressionBombError) as exc:
+            messagebox.showerror('路线归档失败', f'无法打开相邻路线；当前路线未归档。\n{exc}', parent=self.root)
+            return
         try:
             backup = self.lib.archive_route(route_id)
         except (OSError, ValueError, RuntimeError) as exc:
@@ -242,9 +256,16 @@ class App:
         self.progress_errors.pop(route_id, None)
         self.planner_undo.pop(route_id, None)
         self.ambiguous_progress.discard(route_id)
-        self.select(min(index, len(self.items)-1) if self.items else None)
+        save_active = self._apply_route_selection(min(index, len(self.items)-1) if self.items else None, view)
         if self.route is not None:
             self.status.set(f'已归档「{route["name"]}」 · {backup.parent.name}')
+        if save_active:
+            try:
+                self.save_settings()
+            except OSError as exc:
+                messagebox.showwarning('无法保存路线选择',
+                                       f'「{route["name"]}」已归档，但无法保存当前路线选择到设置。\n{exc}',
+                                       parent=self.root)
 
     def refresh(self,idx=None):
         if self.route is None:
