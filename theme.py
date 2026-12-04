@@ -132,10 +132,7 @@ class ThemeManager:
         style.configure('TCombobox', fieldbackground=t.surface, insertcolor=t.ink, padding=3, arrowsize=13)
         style.map('TCombobox', fieldbackground=[('readonly', t.surface)],
                   foreground=[('disabled', t.muted), ('readonly', t.ink)])
-        # The popdown is a native listbox created lazily by ttk, not a normal child widget.
-        for option, color in (('background', t.surface), ('foreground', t.ink),
-                              ('selectBackground', t.accent), ('selectForeground', t.accent_text)):
-            self._root.option_add(f'*TCombobox*Listbox.{option}', color)
+        self._style_combobox_popdowns()
         style.configure('TNotebook.Tab', padding=(10, 5), background=t.hover)
         style.map('TNotebook.Tab', background=[('selected', t.accent)], foreground=[('selected', t.accent_text)])
         self._style_checkbutton()
@@ -153,6 +150,26 @@ class ThemeManager:
             style.map(style_name, foreground=[('disabled', t.muted), ('!disabled', foreground)])
             border = self._button_border(primary)
             style.layout(style_name, [(border, self._button_layout[0][1])])
+
+    def _style_combobox_popdowns(self):
+        t, tk = self.current, self._root.tk
+        colors = (('background', t.surface), ('foreground', t.ink),
+                  ('selectBackground', t.accent), ('selectForeground', t.accent_text))
+        for option, color in colors:
+            self._root.option_add(f'*TCombobox*Listbox.{option}', color)
+        args = tuple(value for option, color in colors for value in ('-' + option.lower(), color))
+
+        # Tk 8.6 creates this Tcl-only path in ttk::combobox::PopdownWindow.
+        # Probe it without calling the constructor or changing its selection.
+        pending = list(tk.splitlist(tk.call('winfo', 'children', str(self._root))))
+        while pending:
+            widget = pending.pop()
+            if tk.call('winfo', 'class', widget) == 'TCombobox':
+                popdown = f'{widget}.popdown.f.l'
+                if tk.getboolean(tk.call('winfo', 'exists', popdown)):
+                    tk.call(popdown, 'configure', *args)
+            else:
+                pending.extend(tk.splitlist(tk.call('winfo', 'children', widget)))
 
     def _style_checkbutton(self):
         t = self.current

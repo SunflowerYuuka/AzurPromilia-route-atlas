@@ -4,13 +4,50 @@ import tkinter as tk
 import unittest
 from pathlib import Path
 from tkinter import ttk
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from PIL import Image
 
 import app
 import theme
 from susu_ui import choose_points
+
+
+class ComboboxPopdownThemes(unittest.TestCase):
+    def test_recolors_only_already_created_tcl_popdown(self):
+        # Tk's lazy listbox exists in Tcl only; avoid starting any Tk windows.
+        popdown = '.frame.area.popdown.f.l'
+        listbox = {'-background': 'old', '-foreground': 'old', '-selectbackground': 'old',
+                   '-selectforeground': 'old', 'curselection': (1,), 'active': 1}
+        children = {'.': ('.frame',), '.frame': ('.frame.area', '.frame.search', '.frame.new')}
+        classes = {'.frame': 'TFrame', '.frame.area': 'TCombobox',
+                   '.frame.search': 'TEntry', '.frame.new': 'TCombobox'}
+
+        def tcl(*args):
+            if args[:2] == ('winfo', 'children'):
+                return children.get(args[2], ())
+            if args[:2] == ('winfo', 'class'):
+                return classes[args[2]]
+            if args[:2] == ('winfo', 'exists'):
+                return int(args[2] == popdown)
+            if args[:2] == (popdown, 'configure'):
+                listbox.update(zip(args[2::2], args[3::2]))
+                return ''
+            self.fail(f'unexpected Tcl command: {args}')
+
+        root = Mock()
+        root.__str__ = Mock(return_value='.')
+        root.tk.call.side_effect = tcl
+        root.tk.splitlist.side_effect = tuple
+        root.tk.getboolean.side_effect = bool
+        with patch.object(theme.ttk, 'Style') as styles, patch.object(theme.ThemeManager, '_style_checkbutton'), \
+                patch.object(theme.ThemeManager, '_button_border'):
+            styles.return_value.layout.side_effect = lambda name, *args: [(name, {})]
+            manager = theme.ThemeManager(root)
+            manager.set_theme('b')
+        self.assertEqual(listbox, {'-background': '#222f4e', '-foreground': '#e6f0ff',
+                                   '-selectbackground': '#78e1ed', '-selectforeground': '#12263b',
+                                   'curselection': (1,), 'active': 1})
 
 
 class UIThemes(unittest.TestCase):
