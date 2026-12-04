@@ -1307,6 +1307,7 @@ class Navigator:
                 from tracking_diagnostics import DiagnosticEvent
                 self.diagnostic_session.emit(DiagnosticEvent(event=result.diagnostic.stage, elapsed_ms=float(result.diagnostic.capture_ms or 0),
                                                              sample_id=(result.diagnostic_crop.sample_id if result.diagnostic_crop else str(result.sequence)), stage=result.diagnostic.stage if result.diagnostic.stage in {'no_frame','search_failed','rejected','locked'} else 'search_failed',
+                                                             capture_ms=result.diagnostic.capture_ms,
                                                              backend=(result.context.backend if result.context else ''),
                                                              generation=(getattr(result.context.generation, 'generation', None) if result.context and result.context.generation else None),
                                                              source='candidate', candidate_count=result.votes,

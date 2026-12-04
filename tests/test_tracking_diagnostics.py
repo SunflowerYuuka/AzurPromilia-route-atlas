@@ -17,6 +17,17 @@ def _reserve_worker(root, start, results):
 
 
 class DiagnosticTests(unittest.TestCase):
+    def test_session_elapsed_and_capture_latency_are_serialized_separately(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp, patch('tracking_diagnostics.time.monotonic', side_effect=[10.0, 12.5, 12.5, 12.5]):
+            session = DiagnosticSession(Path(tmp), flags={'record_diagnostics': True})
+            event = DiagnosticEvent(event='locked', elapsed_ms=37.5, sample_id='1', capture_ms=37.5)
+            self.assertTrue(session.emit(event))
+            session.close()
+            row = json.loads(next(Path(tmp).rglob('*.jsonl')).read_text('utf-8'))
+            self.assertEqual(row['elapsed_ms'], 2.5)
+            self.assertEqual(row['capture_ms'], 37.5)
+
     def test_screenshots_false_does_not_drop_numeric_event(self):
         with tempfile.TemporaryDirectory() as tmp:
             session = DiagnosticSession(Path(tmp), flags={'record_diagnostics': True}, screenshots=False)

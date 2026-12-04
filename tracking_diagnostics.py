@@ -44,6 +44,7 @@ class DiagnosticEvent:
     candidate_xy: tuple | None = None
     trusted_xy: tuple | None = None
     captured_at: float | None = None
+    capture_ms: float | None = None
 
 
 @dataclass(frozen=True)
@@ -163,12 +164,13 @@ class DiagnosticSession:
         if len(event.reason) > MAX_REASON_CHARS:
             return False
         elapsed = _num(event.elapsed_ms, 0, 86_400_000)
+        capture_ms = _num(event.capture_ms, 0, 86_400_000) if event.capture_ms is not None else None
         generation = event.generation if isinstance(event.generation, int) and 0 <= event.generation <= 2**31 - 1 else None
         count = event.candidate_count if isinstance(event.candidate_count, int) and not isinstance(event.candidate_count, bool) and 0 <= event.candidate_count <= 1000 else None
-        if elapsed is None or (event.generation is not None and generation is None) or (event.candidate_count is not None and count is None):
+        if elapsed is None or (event.capture_ms is not None and capture_ms is None) or (event.generation is not None and generation is None) or (event.candidate_count is not None and count is None):
             return False
         row = {'event': event.event, 'elapsed_ms': round(time.monotonic() - self._started_at, 3),
-               'sample_id': event.sample_id, 'stage': event.stage,
+               'capture_ms': capture_ms, 'sample_id': event.sample_id, 'stage': event.stage,
                'reason': event.reason, 'backend': event.backend, 'generation': generation, 'source': event.source,
                'candidate_count': count}
         for field in ('scores', 'timings_ms'):
