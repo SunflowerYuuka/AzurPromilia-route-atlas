@@ -230,19 +230,26 @@ def minigame_mask(rgb, templates):
             score, _, (x, y), _ = cv2.minMaxLoc(scores)
             if score > count * template.max_error**2:
                 break
-            candidates.append((score/count, x-pad, y-pad, x+w+pad, y+h+pad))
-            scores[max(0, y-h//2):y+h//2+1, max(0, x-w//2):x+w//2+1] = np.inf
+            support = template.support != 0
+            delta = np.abs(rgb[y:y+h, x:x+w][support].astype(np.int16) - template.rgb[support])
+            if delta.max() <= 3 * template.max_error:
+                candidates.append((score/count, x, y, x+w, y+h, pad))
+                scores[max(0, y-h//2):y+h//2+1, max(0, x-w//2):x+w//2+1] = np.inf
+            else:
+                # A partial match may average well, but must not suppress
+                # a nearby placement that passes the opaque-pixel check.
+                scores[y, x] = np.inf
         else:
             return keep
     boxes = []
-    for _, x, y, x1, y1 in sorted(candidates):
-        if any(x < b and x1 > a and y < d and y1 > c for a, c, b, d in boxes):
+    for _, x, y, x1, y1, pad in sorted(candidates):
+        if any(x < b and x1 > a and y < d and y1 > c for a, c, b, d, _ in boxes):
             continue
-        boxes.append((x, y, x1, y1))
+        boxes.append((x, y, x1, y1, pad))
         if len(boxes) > 32:
             return keep
-    for x, y, x1, y1 in boxes:
-        keep[y:y1, x:x1] = 0
+    for x, y, x1, y1, pad in boxes:
+        keep[y-pad:y1+pad, x-pad:x1+pad] = 0
     return keep if not boxes or enough_terrain(canonical_mask(keep, rgb.shape)) else np.full_like(keep, 255)
 
 

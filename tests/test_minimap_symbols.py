@@ -66,6 +66,25 @@ class MinigameSymbolsTest(unittest.TestCase):
         self.assertTrue((self.symbols.minigame_mask(np.array(frame), self.templates) == 255).all())
         self.assertTrue((self.symbols.minigame_mask(np.array(frame)[:150], self.templates) == 255).all())
 
+    def test_shallow_cut_is_not_hidden_by_mean_template_error(self):
+        frame = Image.new('RGB', (180, 180), (63, 75, 69))
+        logo = self.icon(self.filenames[1], 24)
+        clipped = logo.crop((2, 0, logo.width, logo.height))
+        frame.paste(clipped, (44, 43), clipped)
+        self.assertTrue(self.symbols.minigame_mask(np.array(frame), self.templates).all())
+
+    def test_close_distinct_icons_are_not_suppressed_by_mask_padding(self):
+        for name in self.filenames:
+            with self.subTest(name=name):
+                frame = Image.new('RGB', (180, 180), (63, 75, 69))
+                logo = self.icon(name, 24)
+                xs = (42, 43+logo.width)
+                for x in xs:
+                    frame.paste(logo, (x, 43), logo)
+                keep = self.symbols.minigame_mask(np.array(frame), self.templates)
+                for x in xs:
+                    self.assertFalse(keep[43:67, x:x+logo.width].any())
+
     def test_missing_one_asset_does_not_disable_other_categories(self):
         opener = Image.open
         def open_available(path, *args, **kwargs):
