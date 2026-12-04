@@ -64,6 +64,9 @@ if WINDOWS:
     prior_window = native('GetWindow', hwnd_t, hwnd_t, uint)
     window_rect = native('GetWindowRect', wt.BOOL, hwnd_t, ptr(wt.RECT))
     window_visible = native('IsWindowVisible', wt.BOOL, hwnd_t)
+    get_dwm_attribute = ctypes.WinDLL('dwmapi').DwmGetWindowAttribute
+    get_dwm_attribute.argtypes = (hwnd_t, wt.DWORD, wt.LPVOID, wt.DWORD)
+    get_dwm_attribute.restype = wt.LONG  # HRESULT
     window_pid = native('GetWindowThreadProcessId', wt.DWORD, hwnd_t, ptr(wt.DWORD))
     KERNEL = ctypes.WinDLL('kernel32', use_last_error=True)
     open_process = KERNEL.OpenProcess
@@ -282,6 +285,36 @@ def _check_crop_visibility(context, excluded):
             raise ValueError('已暂停 · 小地图被遮挡')
 
 
+def _live_crop_clear(handle, box):
+    # Desktop BitBlt can capture layered/click-through windows missed by point
+    # probes. Walk only higher top-level siblings of the foreground HWND. Skip
+    # positively cloaked windows; unknown cloaking isn't proof of invisibility.
+    # GetWindowRect can include invisible borders or transparent/shaped pixels;
+    # reject bounding-box overlaps rather than guessing their composition.
+    # These are snapshots, not atomic with BitBlt or the compositor.
+    for _ in range(512):
+        ctypes.set_last_error(0)
+        handle = prior_window(handle, 3)  # GW_HWNDPREV
+        if not handle:
+            return ctypes.get_last_error() == 0
+        if not window_visible(handle):
+            continue
+        cloaked = wt.DWORD()
+        if get_dwm_attribute(handle, 14, ctypes.byref(cloaked), ctypes.sizeof(cloaked)) == 0 and cloaked.value:
+            continue
+        bounds = wt.RECT()
+        if not window_rect(handle, ctypes.byref(bounds)) or _intersection(
+                box, (bounds.left, bounds.top, bounds.right, bounds.bottom)):
+            return False
+    return False  # Incomplete Z-order walk, including cycles during races.
+
+
+def _check_live_crop_visibility(context, excluded):
+    _check_crop_visibility(context, excluded)
+    if not _live_crop_clear(context.handle, context.box):
+        raise ValueError('已暂停 · 小地图被遮挡')
+
+
 def _validate_capture(context, excluded):
     # Context is immutable and transferable; only the capture thread owns
     # LiveSource. Use the same physical-pixel DPI context on either thread.
@@ -292,7 +325,7 @@ def _validate_capture(context, excluded):
         size, origin = _client_geometry(context.handle)
         if size != context.size or origin != context.origin:
             raise ValueError('取景已更新 · 正在重新定位')
-        _check_crop_visibility(context, excluded)
+        _check_live_crop_visibility(context, excluded)
         if foreground() != context.handle:
             raise ValueError('已暂停 · 请切回游戏')
     finally:
@@ -325,7 +358,7 @@ class LiveSource:
             raise ValueError('取景已更新 · 正在重新定位')
         left, top = origin_x+x, origin_y+y
         context = CaptureContext(handle, size, (left, top, left+w, top+h), (origin_x, origin_y))
-        _check_crop_visibility(context, excluded)
+        _check_live_crop_visibility(context, excluded)
         rgb = _grab_roi(left, top, w, h)
         captured_at = time.monotonic()
         _validate_capture(context, excluded)

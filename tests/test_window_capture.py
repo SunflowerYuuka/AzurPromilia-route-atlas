@@ -1,3 +1,6 @@
+from contextlib import ExitStack
+import ctypes
+from ctypes import wintypes as wt
 import unittest
 from unittest.mock import patch
 import time
@@ -14,9 +17,107 @@ class WindowCapture(unittest.TestCase):
         self.assertEqual(overlay.client_roi(ROI,(1600,900),False),ROI)
         with self.assertRaises(ValueError):overlay.client_roi(ROI,(128,72))
 
+    def fake_live_desktop(self):
+        # The production crop, probes, Z-order overlap and revalidation all run;
+        # only OS geometry/state and pixel acquisition are replaced.
+        patches = ExitStack()
+        self.addCleanup(patches.close)
+        state = {'above': {}, 'rects': {}, 'hidden': set(), 'cloaked': set(), 'z_error': 0}
+        patches.enter_context(patch.object(ctypes, 'set_last_error', lambda _: None, create=True))
+        patches.enter_context(patch.object(ctypes, 'get_last_error', lambda: state['z_error'], create=True))
+        frame = np.zeros((80, 80, 3), dtype=np.uint8)
+
+        def title(_, name, __):
+            name.value = 'Test Game'
+            return len(name.value)
+
+        def rect(hwnd, result):
+            bounds = state['rects'].get(hwnd)
+            if bounds is None:
+                return False
+            r = result._obj
+            r.left, r.top, r.right, r.bottom = bounds
+            return True
+
+        def prior(hwnd, direction):
+            self.assertEqual(direction, 3)  # GW_HWNDPREV
+            return state['above'].get(hwnd)
+
+        def cloaked(hwnd, attribute, result, size):
+            self.assertEqual(attribute, 14)  # DWMWA_CLOAKED
+            if hwnd not in state['cloaked']:
+                return -1  # unknown, not permission to ignore possible overlap
+            result._obj.value = 1
+            return 0
+
+        for name, value in dict(WINDOWS=True, foreground=lambda: 10, title_of=title,
+                                set_capture_dpi=None, _client_geometry=lambda _: ((800, 450), (-100, 50)),
+                                window_at=lambda _: 10, ancestor=lambda hwnd, _: hwnd,
+                                prior_window=prior, window_rect=rect, get_dwm_attribute=cloaked,
+                                window_visible=lambda hwnd: hwnd not in state['hidden'],
+                                _grab_roi=lambda *_: frame).items():
+            patches.enter_context(patch.object(overlay, name, value, create=True))
+        return overlay.LiveSource((20, 10, 80, 80), 'Test Game', False), state, frame
+
+    def test_live_capture_rejects_small_overlap_between_all_five_probes(self):
+        src, state, frame = self.fake_live_desktop()
+        state['above'][10] = 20
+        state['rects'][20] = (-70, 70, -62, 78)
+        with patch.object(overlay, '_grab_roi', side_effect=AssertionError('covered desktop must not be grabbed')):
+            with self.assertRaisesRegex(ValueError, '小地图被遮挡'):
+                src.read(())
+        state['above'].clear()
+        self.assertIs(src.read(())[0], frame)
+
+    def test_live_capture_discards_crop_if_overlap_appears_during_grab(self):
+        src, state, frame = self.fake_live_desktop()
+        state['rects'][20] = (-70, 70, -62, 78)
+
+        def grab(*_):
+            state['above'][10] = 20
+            return frame
+
+        with patch.object(overlay, '_grab_roi', grab):
+            with self.assertRaisesRegex(ValueError, '小地图被遮挡'):
+                src.read(())
+        self.assertIsNone(src.capture_context)
+
+    def test_live_revalidation_rejects_new_overlap_and_keeps_hud_exclusion(self):
+        src, state, _ = self.fake_live_desktop()
+        src.read(())
+        with self.assertRaisesRegex(ValueError, '悬浮窗遮挡小地图'):
+            overlay._validate_capture(src.capture_context, ((-70, 70, -62, 78),))
+        state['above'][10] = 20
+        state['rects'][20] = (-70, 70, -62, 78)
+        with self.assertRaisesRegex(ValueError, '小地图被遮挡'):
+            overlay._validate_capture(src.capture_context, ())
+
+    def test_live_capture_ignores_below_hidden_cloaked_and_edge_touching_windows(self):
+        src, state, frame = self.fake_live_desktop()
+        state['above'].update({21: 10, 10: 22, 22: 23, 23: 24})
+        state['rects'].update({21: (-70, 70, -62, 78), 24: (0, 60, 25, 90)})
+        state['hidden'].add(22)
+        state['cloaked'].add(23)
+        self.assertIs(src.read(())[0], frame)
+
+    def test_live_capture_rejects_unknown_visible_bounds_and_unbounded_z_order(self):
+        src, state, _ = self.fake_live_desktop()
+        state['above'][10] = 20
+        with self.assertRaisesRegex(ValueError, '小地图被遮挡'):
+            src.read(())
+        state['above'][20] = 20
+        state['rects'][20] = (0, 60, 25, 90)
+        with self.assertRaisesRegex(ValueError, '小地图被遮挡'):
+            src.read(())
+
+    def test_live_capture_rejects_z_order_query_failure(self):
+        src, state, _ = self.fake_live_desktop()
+        state['z_error'] = 1400  # ERROR_INVALID_WINDOW_HANDLE
+        with self.assertRaisesRegex(ValueError, '小地图被遮挡'):
+            src.read(())
+
     @unittest.skipUnless(overlay.WINDOWS, 'Windows capture')
     def test_worker_revalidates_focus_and_size_changed_during_matching(self):
-        from contextlib import ExitStack
         import queue
         import sys
         from types import SimpleNamespace
@@ -34,7 +135,7 @@ class WindowCapture(unittest.TestCase):
                     return True
                 for name, value in {'title_of': title, 'client_rect': client_rect, 'screen_point': lambda *_: True,
                                     'window_at': lambda _: 10, 'ancestor': lambda hwnd, _: hwnd,
-                                    '_grab_roi': lambda *_: np.zeros((40, 40, 3), dtype=np.uint8)}.items():
+                                    'prior_window': lambda *_: None, '_grab_roi': lambda *_: np.zeros((40, 40, 3), dtype=np.uint8)}.items():
                     patches.enter_context(patch.object(overlay, name, value))
                 calls = []
                 def update(frame, timestamp, *, validate=None):
@@ -56,10 +157,77 @@ class WindowCapture(unittest.TestCase):
                 self.assertIsNone(result.position)
                 self.assertEqual(calls, [4800, 0])
 
+    @unittest.skipUnless(overlay.WINDOWS, 'Windows capture')
+    def test_native_live_crop_rejects_small_topmost_window_between_probes(self):
+        root = tk.Tk()
+        self.addCleanup(root.destroy)
+        root.title('Atlas Live Occlusion QA')
+        root.geometry('480x270+80+80')
+        root.update()
+        handle = overlay.ancestor(root.winfo_id(), 2)
+        set_foreground = overlay.native('SetForegroundWindow', wt.BOOL, wt.HWND)
+        set_foreground(handle)
+        root.update()
+        if overlay.foreground() != handle:
+            self.skipTest('Windows would not foreground the synthetic game; interactive desktop required')
+
+        src = overlay.LiveSource((20, 20, 110, 90), 'Atlas Live Occlusion QA', False)
+        self.assertEqual(src.read(())[0].shape, (90, 110, 3))
+        left, top, right, bottom = src.capture_context.box
+        probes = ((left, top), (right-1, top), (left, bottom-1), (right-1, bottom-1),
+                  ((left+right)//2, (top+bottom)//2))
+        create_window = overlay.native('CreateWindowExW', wt.HWND, wt.DWORD, wt.LPCWSTR,
+                                       wt.LPCWSTR, wt.DWORD, *([ctypes.c_int] * 4),
+                                       wt.HWND, wt.HMENU, wt.HINSTANCE, wt.LPVOID)
+        destroy_window = overlay.native('DestroyWindow', wt.BOOL, wt.HWND)
+        # WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST; WS_POPUP |
+        # SS_NOTIFY | SS_BLACKRECT (an opaque, hit-testable standard control).
+        blocker = create_window(0x08000088, 'STATIC', None, 0x80000104,
+                                left+15, top+15, 12, 12, None, None, None, None)
+        self.assertTrue(blocker, f'CreateWindowExW failed: {ctypes.get_last_error()}')
+        self.addCleanup(destroy_window, blocker)
+        show_window = overlay.native('ShowWindow', wt.BOOL, wt.HWND, ctypes.c_int)
+
+        def show_blocker():
+            # HWND_TOPMOST, SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE.
+            self.assertTrue(overlay.place(blocker, -1, 0, 0, 0, 0, 0x53))
+            root.update()
+            self.assertEqual(overlay.foreground(), handle)
+            self.assertEqual(overlay.ancestor(blocker, 2), blocker)
+            self.assertTrue(overlay.window_visible(blocker))
+            rect = wt.RECT()
+            self.assertTrue(overlay.window_rect(blocker, ctypes.byref(rect)))
+            self.assertEqual((rect.left, rect.top, rect.right, rect.bottom),
+                             (left+15, top+15, left+27, top+27))
+            self.assertEqual(overlay.window_at(wt.POINT(left+20, top+20)), blocker)
+            for x, y in probes:
+                self.assertEqual(overlay.ancestor(overlay.window_at(wt.POINT(x, y)), 2), handle)
+            above = handle
+            for _ in range(512):
+                above = overlay.prior_window(above, 3)
+                if above in (None, blocker):
+                    break
+            self.assertEqual(above, blocker, 'synthetic HWND must be higher in actual Z order')
+
+        show_blocker()
+        with self.assertRaisesRegex(ValueError, '小地图被遮挡'):
+            src.read(())
+        show_window(blocker, 0)  # SW_HIDE
+        root.update()
+        self.assertEqual(src.read(())[0].shape, (90, 110, 3))
+        desktop_grab = overlay._grab_roi
+
+        def grab_then_cover(*args):
+            frame = desktop_grab(*args)
+            show_blocker()
+            return frame
+
+        with patch.object(overlay, '_grab_roi', grab_then_cover):
+            with self.assertRaisesRegex(ValueError, '小地图被遮挡'):
+                src.read(())
+
     @unittest.skipUnless(overlay.WINDOWS,'Windows capture')
     def test_real_window_move_resize_and_resume(self):
-        import ctypes
-        from ctypes import wintypes as wt
         root=tk.Tk(); self.addCleanup(root.destroy);root.title('Atlas Window Capture QA');root.geometry('800x450+70+50');root.attributes('-topmost',True)
         canvas=tk.Canvas(root,highlightthickness=0,bg='#d321b8');canvas.pack(fill='both',expand=True)
         src=overlay.LiveSource(ROI,'Atlas Window Capture QA')
