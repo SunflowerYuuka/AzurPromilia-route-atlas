@@ -15,14 +15,14 @@ SITE = 'https://lsxy.susudesu.com/'
 
 
 def choose_points(parent, areas, on_create, *, on_navigate=None, on_legacy=None, on_exit=None,
-                  is_explored=None, on_explored=None, on_mark_route=None,
+                  is_explored=None, on_explored=None, on_mark_route=None, on_unmark_route=None,
                   on_import=None, on_export=None, on_settings=None, include_mode=False):
     """Pass area, name and ordered points to route actions, plus mode if requested."""
     if not areas:
         messagebox.showinfo('素素地图', '暂无可用区域。', parent=parent)
         return None
     return _Picker(parent, areas, on_create, on_navigate, on_legacy, on_exit, is_explored, on_explored, on_mark_route,
-                   on_import, on_export, on_settings, include_mode)
+                   on_unmark_route, on_import, on_export, on_settings, include_mode)
 
 
 class RouteModeControl(ttk.Frame):
@@ -87,7 +87,7 @@ def _draw_cover(c, t):
 
 class _Picker(tk.Toplevel):
     def __init__(self, parent, areas, on_create, on_navigate, on_legacy, on_exit, is_explored, on_explored, on_mark_route,
-                 on_import, on_export, on_settings, include_mode):
+                 on_unmark_route, on_import, on_export, on_settings, include_mode):
         super().__init__(parent)
         manager = theme_manager(self)
         manager.bind(self, lambda t: self.configure(background=t.paper))
@@ -95,6 +95,7 @@ class _Picker(tk.Toplevel):
         self.title('素素地图 · 路线首页')
         self.on_navigate = on_navigate
         self.on_mark_route = on_mark_route
+        self.on_unmark_route = on_unmark_route
         self.is_explored, self.on_explored = is_explored, on_explored
         self.explored_ids = set()
         self.hide_explored = tk.BooleanVar(self)
@@ -208,6 +209,8 @@ class _Picker(tk.Toplevel):
         self.remove_button.pack(side='left', expand=True, fill='x')
         self.mark_route_button = ttk.Button(bar, text='整条标已探索', command=self._mark_route)
         self.mark_route_button.pack(side='left', expand=True, fill='x', padx=(4, 0))
+        self.unmark_route_button = ttk.Button(bar, text='整条路线标记未探索', command=self._unmark_route)
+        self.unmark_route_button.pack(side='left', expand=True, fill='x', padx=(4, 0))
         label_bar = ttk.Frame(side, style='Card.TFrame')
         label_bar.grid(row=4, column=0, sticky='ew', pady=(8, 6))
         ttk.Label(label_bar, text='路线名称', style='Card.TLabel').pack(side='left', padx=(0, 6))
@@ -539,6 +542,7 @@ class _Picker(tk.Toplevel):
         self.navigate_button.state(['!disabled' if self.chosen and self.on_navigate else 'disabled'])
 
         self.mark_route_button.state(['!disabled' if self.chosen and self.on_mark_route else 'disabled'])
+        self.unmark_route_button.state(['!disabled' if self.chosen and self.on_unmark_route else 'disabled'])
 
         self.export_button.state(['!disabled' if self.chosen and self.on_export else 'disabled'])
 
@@ -556,6 +560,11 @@ class _Picker(tk.Toplevel):
         msg = self.on_mark_route(self.area, self.route_name.get().strip() or '当前路线', self.chosen, self)
         if msg:
             self.route_count.set(f'访问顺序 · {len(self.chosen)} 点　{msg}')
+
+    def _unmark_route(self):
+        if self.chosen and self.on_unmark_route:
+            self.on_unmark_route(self.area, self.route_name.get().strip() or '当前路线', list(self.chosen), self)
+            self.refresh_explored()
 
     def _navigate(self):
         try:

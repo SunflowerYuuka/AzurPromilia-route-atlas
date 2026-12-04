@@ -160,6 +160,8 @@ class App:
                 route_button(row,text=label,width=7,command=fn).pack(side='left',fill='x',expand=True,padx=1)
         self.mark_route_button = route_button(side, text='整条路线标记已探索', command=self.mark_saved_route)
         self.mark_route_button.pack(fill='x', pady=2)
+        self.unmark_route_button = route_button(side, text='整条路线标记未探索', command=self.mark_saved_route_unexplored)
+        self.unmark_route_button.pack(fill='x', pady=2)
         route_button(side,text='用录屏试走',command=lambda:self.navigate(True)).pack(fill='x',pady=(10,2))
         route_button(side,text='开始游戏导航',style='Accent.TButton',command=lambda:self.navigate(False)).pack(fill='x',pady=2)
         route_button(side,text='前台兼容导航（屏幕取景）',
@@ -456,6 +458,7 @@ class App:
                 self.root, self.catalog, self.save_home_route, on_navigate=self.navigate_home,
                 on_legacy=self.show_legacy, on_exit=self.close, is_explored=self.is_explored,
                 on_explored=self.mark_explored, on_mark_route=self.mark_route,
+                on_unmark_route=self.unmark_route,
                 on_import=self.import_home_route, on_export=self.export_home_route,
                 on_settings=lambda: self.configure(self.home), include_mode=True)
         self.root.withdraw();self.home.deiconify();self.home.lift()
@@ -474,6 +477,44 @@ class App:
         symbols = symbols_for(self.route, area)
         entries = [symbols.get(p['id']) for p in self.route['points']]
         self.mark_route(area, self.route['name'], entries, self.root)
+
+    def mark_saved_route_unexplored(self):
+        if self.route is None:
+            return
+        from route_symbols import symbols_for
+        area = self.area_by_id.get(self.route['map']['id'])
+        symbols = getattr(self, 'route_symbols', None) or symbols_for(self.route, area)
+        entries = [symbols.get(p['id']) for p in self.route['points']]
+        self.unmark_route(area['id'], self.route['name'], entries, self.root)
+
+    def unmark_route(self, area_id, name, entries, parent):
+        import sqlite3
+        ids = [str(p['id']) for p in entries if p and p.get('type') != 'waypoint' and p.get('id') is not None]
+        unique = set(ids)
+        existing = sum(self.exploration.contains_source(area_id, key, 'manual') for key in unique)
+        other_sources = sum(self.exploration.contains(area_id, key) and
+                            not self.exploration.contains_source(area_id, key, 'manual') for key in unique)
+        summary = (f'将移除 {existing} 个手动标记，保留 {other_sources} 个其他来源标记，'
+                   f'跳过 {len(entries)-len(ids)} 个自由或未匹配点，重复 {len(ids)-len(unique)} 个。')
+        if not existing:
+            messagebox.showinfo('整条路线标记未探索', summary, parent=parent)
+            return 0
+        if not messagebox.askyesno('整条路线标记未探索',
+                                   f'将「{name}」中的资源标记为未探索？\n{summary}\n'
+                                   '这是同一区域共享的手动探索状态，其他路线也会更新；路线进度和其他来源标记保留。',
+                                   parent=parent):
+            return 0
+        try:
+            removed = self.exploration.clear_manual_many(area_id, unique)
+        except (OSError, sqlite3.Error) as exc:
+            messagebox.showerror('探索标记保存失败', str(exc), parent=parent)
+            return 0
+        if getattr(self, 'home', None) and self.home.winfo_exists():
+            self.home.refresh_explored()
+        self.draw()
+        msg = f'已移除 {removed} 个手动探索标记'
+        self.status.set(msg)
+        return removed
 
     def mark_route(self, area, name, entries, parent):
         import sqlite3

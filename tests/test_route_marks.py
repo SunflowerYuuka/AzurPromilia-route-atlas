@@ -34,6 +34,19 @@ class RouteMarks(unittest.TestCase):
         for p in (self.a, self.a, self.b, self.free):
             self.home._append(p)
 
+    def test_saved_route_unexplore_uses_catalog_symbols_and_preserves_progress(self):
+        self.planner.create_catalog_route(self.area, '清除路线', [self.a, self.free, self.b])
+        self.planner.exploration.mark_many(self.area['id'], [self.a['id'], self.b['id']])
+        self.planner.route['progress'] = ['done']
+        with patch('tkinter.messagebox.askyesno', return_value=True) as confirm:
+            self.planner.mark_saved_route_unexplored()
+        self.assertIn('共享', confirm.call_args.args[1])
+        self.assertFalse(self.planner.is_explored(self.area, self.a))
+        self.assertFalse(self.planner.is_explored(self.area, self.b))
+        self.assertEqual(self.planner.route['progress'], ['done'])
+        self.assertEqual(len(self.planner.route['points']), 3)
+        self.assertEqual(self.planner.route['points'][1]['type'], 'waypoint')
+
     def test_draft_then_saved_route_preserves_progress(self):
         self.planner.mark_explored(self.area, self.a, True)
         self.home.refresh_explored()

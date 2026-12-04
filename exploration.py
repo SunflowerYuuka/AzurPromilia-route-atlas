@@ -28,6 +28,25 @@ class Exploration:
         self.marked.update(keys)
         return result.rowcount
 
+    def clear_manual_many(self, area, points):
+        """Remove manual marks for distinct point keys in one transaction."""
+        keys = [(str(area), point) for point in dict.fromkeys(map(str, points))]
+        if not keys:
+            return 0
+        with closing(sqlite3.connect(self.path)) as db, db:
+            result = db.executemany(
+                "DELETE FROM marks WHERE area=? AND point=? AND source='manual'", keys)
+            remaining = {tuple(row) for row in db.execute(
+                'SELECT DISTINCT area, point FROM marks WHERE ' +
+                ' OR '.join('(area=? AND point=?)' for _ in keys),
+                [part for key in keys for part in key])}
+        for key in keys:
+            if key in remaining:
+                self.marked.add(key)
+            else:
+                self.marked.discard(key)
+        return result.rowcount
+
     def change(self, area, point, value, source='manual'):
         with self.changing(area, point, value, source):
             pass
