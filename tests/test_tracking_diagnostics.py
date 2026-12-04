@@ -122,6 +122,7 @@ class DiagnosticTests(unittest.TestCase):
             self.assertEqual(sum(accepted),1)
             self.assertEqual(sum(p.name.startswith('session-') for p in root.iterdir()), diagnostics.MAX_SESSIONS)
             self.assertEqual(sum(p.name.startswith('session-old-') for p in root.iterdir()), diagnostics.MAX_SESSIONS-1)
+            self.assertEqual((root / '.session-cap.lock').read_bytes(), b'0')
 
     def test_disk_failure_is_nonblocking(self):
         with tempfile.TemporaryDirectory() as tmp:

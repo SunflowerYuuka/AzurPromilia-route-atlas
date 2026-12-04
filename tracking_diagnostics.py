@@ -75,9 +75,13 @@ def _reserve(root, session_id):
     lock_path = root / '.session-cap.lock'
     try:
         import msvcrt
-        lock = lock_path.open('a+b')
-        lock.seek(0, os.SEEK_END)
-        if lock.tell() < 1:
+        try:
+            lock = lock_path.open('xb')
+        except FileExistsError:
+            while lock_path.stat().st_size < 1:
+                time.sleep(.001)
+            lock = lock_path.open('r+b')
+        else:
             lock.write(b'0')
             lock.flush()
         lock.seek(0)
