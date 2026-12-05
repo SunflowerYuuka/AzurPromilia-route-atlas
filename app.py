@@ -2,6 +2,7 @@
 import json
 import math
 import os
+from collections import ChainMap
 from pathlib import Path
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog, simpledialog
@@ -68,6 +69,9 @@ class App:
             self.settings={}
         if not isinstance(self.settings, dict):
             self.settings={}
+        else:
+            self.settings = {key: value for key, value in self.settings.items()
+                             if not key.startswith('_diagnostics_')}
         theme_manager(root).set_theme(self.settings.get('theme'))
         self.nav=None
         self.progress_errors = {}
@@ -803,16 +807,18 @@ class App:
 
     def configure(self, parent=None):
         from settings_ui import configure
-        # Private UI-only presentation values are never persisted.
         win = getattr(self, '_settings_window', None)
         if win is not None and win.winfo_exists():
             win.lift()
         else:
-            settings_for_ui = dict(self.settings)
-            settings_for_ui['_diagnostics_directory'] = str(DIAGNOSTICS_DIR)
             nav = getattr(self, 'nav', None)
-            diagnostic_session = getattr(nav, 'diagnostic_session', None) if nav is not None else None
-            settings_for_ui['_diagnostics_errors'] = diagnostic_session.errors if diagnostic_session else None
+            diagnostic_session = getattr(nav, 'diagnostic_session', None)
+            # The dialog stages and rolls back its fields in the first map;
+            # runtime diagnostics are read from the separate fallback map.
+            settings_for_ui = ChainMap(self.settings, {
+                '_diagnostics_directory': str(DIAGNOSTICS_DIR),
+                '_diagnostics_errors': diagnostic_session.errors if diagnostic_session else None,
+            })
             win = self._settings_window = configure(
                 self.root if parent is None else parent, settings_for_ui, self.save_settings)
         return win
