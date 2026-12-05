@@ -53,9 +53,8 @@ class SymbolsTest(unittest.TestCase):
         frame = self.frame.copy()
         frame[12:19, 86:93] = self.north
         frame[86:95, 86:95] = np.rot90(self.head, -1)
-        result = self.run_heading_worker({'show_character_heading': True}, [(frame, 9.9)], [True])[0]
-        self.assertTrue(result.trusted)
-        self.assertEqual(result.heading, math.pi / 2)
+        from minimap_symbols import character_heading, load_calibration
+        self.assertEqual(character_heading(frame, load_calibration(self.path).heading, locked_direction=True), math.pi / 2)
 
     def test_unverified_heading_is_none(self):
         from minimap_symbols import character_heading
@@ -161,8 +160,7 @@ class SymbolsTest(unittest.TestCase):
         self.assertTrue(result.trusted)
         self.assertIsNone(result.heading)
         self.path.write_text('not JSON', encoding='utf-8')
-        with self.assertLogs('overlay', 'WARNING'):
-            result = self.run_heading_worker(settings, [(frame, 9.9)], [True])[0]
+        result = self.run_heading_worker(settings, [(frame, 9.9)], [True])[0]
         self.assertTrue(result.trusted)
         self.assertIsNone(result.heading)
 
@@ -196,7 +194,7 @@ class SymbolsTest(unittest.TestCase):
             overlay._tracking_worker(settings, {'excluded': ()}, stop, results, (20, 20))
         return published
 
-    def test_worker_builtin_requires_opt_in_native_context_and_fresh_independent_trust(self):
+    def test_worker_does_not_read_character_angle_for_fixed_marker(self):
         self.load()
         frame = self.gold_mark([(0, -8), (5, 4), (0, 6), (-5, 4)])
         frames = []
@@ -208,12 +206,12 @@ class SymbolsTest(unittest.TestCase):
         results = self.run_heading_worker(settings, list(zip(frames, (9.9, 9.95, 9.96, 8., 9.97))),
                                           [False, True, True, True, True])
         self.assertEqual([r.trusted for r in results], [False, True, True, True, True])
-        self.assertEqual([r.heading is not None for r in results], [False, True, False, False, True])
+        self.assertEqual([r.heading for r in results], [None]*5)
         for opts, context in (({}, True), (settings, False), ({'show_character_heading': 1}, True)):
             with self.subTest(opts=opts, context=context):
                 self.assertIsNone(self.run_heading_worker(opts, [(frame, 9.9)], [True], context=context)[0].heading)
 
-    def test_worker_uses_local_profile_only_on_current_trusted_capture(self):
+    def test_worker_does_not_read_configured_heading_for_fixed_marker(self):
         self.load(self.heading_entry)
         frame = self.frame
         frame[12:19, 86:93] = self.north
@@ -223,7 +221,7 @@ class SymbolsTest(unittest.TestCase):
         newer = frame.copy()
         newer[0, 0] ^= 2
         frames = list(zip((frame, changed, changed, newer), (9.6, 9.7, 9.8, 9.9)))
-        for settings, expected in (({}, [None]*4), ({'show_character_heading': True}, [None, 0., None, 0.])):
+        for settings, expected in (({}, [None]*4), ({'show_character_heading': True}, [None]*4)):
             with self.subTest(settings=settings):
                 published = self.run_heading_worker(settings, frames, [False, True, True, True])
                 self.assertEqual([r.trusted for r in published], [False, True, True, True])
@@ -239,7 +237,7 @@ class SymbolsTest(unittest.TestCase):
         modules = {'vision': SimpleNamespace(Tracker=lambda: SimpleNamespace(update=lambda *_: ((8, 9), True, 4)),
                                              ROI=(0, 0, 180, 180))}
         with patch.dict(sys.modules, modules), patch.object(overlay, 'ReplaySource', return_value=source), \
-             patch.dict(overlay.os.environ, AZUR_MINIMAP_SYMBOLS=str(self.path)), self.assertLogs('overlay', 'WARNING'):
+             patch.dict(overlay.os.environ, AZUR_MINIMAP_SYMBOLS=str(self.path)):
             overlay._tracking_worker({'video': 'fixture'}, {'excluded': ()}, stop, results, (20, 20))
         result = results.get_nowait()
         self.assertTrue(result.trusted)

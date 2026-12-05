@@ -123,6 +123,47 @@ class LocalTerrain:
         norm = np.linalg.norm(terrain) * np.linalg.norm(values)
         return bool(norm > 0 and np.dot(terrain, values) / norm >= .68)
 
+    def build_mosaic(self, observations, anchor, scale):
+        """Align recent independently anchored observations to one 180px tile.
+
+        A pixel needs two matching, unoccluded observations. Only the
+        measured pixels are copied; this map is relative evidence, not an
+        absolute fix or a source of synthetic current pixels.
+        """
+        if len(observations) < 3 or not .3 <= scale <= 1.3:
+            return None
+        aligned = []
+        for xy, rgb, keep in observations[-3:]:
+            dx, dy = (np.asarray(xy) - anchor) / scale
+            if math.hypot(dx, dy) > 36:
+                continue
+            transform = np.float32([[1, 0, dx], [0, 1, dy]])
+            clean = cv2.warpAffine(np.float32(keep > 0), transform, (180,180)) >= .999
+            pixels = cv2.warpAffine(rgb, transform, (180,180))
+            aligned.append((pixels.astype(np.int16), clean))
+        tile = np.zeros((180,180,3), np.uint8)
+        usable = np.zeros((180,180), dtype=bool)
+        # Prefer the more recent pair if all three observations agree.
+        for i, (a, ma) in enumerate(aligned):
+            for b, mb in aligned[i+1:]:
+                agree = ma & mb & (self.support > 0) & (np.max(np.abs(a-b), axis=2) <= 18)
+                tile[agree] = ((a[agree]+b[agree])//2).astype(np.uint8)
+                usable |= agree
+        if np.count_nonzero(usable) < .65*np.count_nonzero(self.support):
+            return None
+        return tile, np.uint8(usable)
+
+    def independent_anchor(self, canonical, xy, scale, keep):
+        """Strict atlas verification without requiring a motion vector."""
+        # Full-size search retains a real competing-peak test; the winning
+        # position must subsequently be close to the last trusted anchor.
+        result = self._normalized_match(canonical, xy, scale, 16, keep, require_occlusion=False)
+        if result is None and keep[self.support != 0].all():
+            candidate = self.match(canonical, xy, scale, 16, keep)
+        else:
+            candidate = result[0] if result is not None else None
+        return candidate if candidate is not None and math.dist(candidate, xy) <= 6. else None
+
     def continuous_anchor(self, canonical, predicted, scale, motion, mask, *, reveal_motion=None, relaxed=False):
         """Confirm a motion prediction, never publish the prediction alone."""
         keep = self.clean_mask(canonical, mask)
@@ -408,11 +449,15 @@ class FastSusuTracker:
         self.continuous_reference = None
         self.continuous_reveal = None
         self.continuous_steps = []
+        self.mosaic_pending = None
+        self.mosaic_history = []
+        self.estimated_position = None
         self.previous_generation = None
         self.last_stage = TrackingStage.INDEXING if self.warming is not None else TrackingStage.SEARCHING
 
     recovery_enabled = False
     continuous_enabled = False
+    mosaic_enabled = False
     recovery_pending = None
     recovery_motion = staticmethod(estimate_translation)
 
@@ -446,12 +491,17 @@ class FastSusuTracker:
         self.position, self.scale, self.last_good = xy, scale, t
         self.last_method = method
         self.last_stage = TrackingStage.LOCKED
-        self.pending = self.recovery_pending = self.recovery_followup = None
+        self.pending = self.recovery_pending = self.recovery_followup = self.mosaic_pending = None
         return xy, True, votes
 
     def _set_continuous_reference(self, canonical, clean, generation):
         if self.continuous_enabled and generation is not None:
             self.continuous_reference = canonical, np.uint8(clean & self.local.support), generation
+            if self.mosaic_enabled and self.last_method != 'continuous_relaxed':
+                frame, valid, _ = self.continuous_reference
+                self.mosaic_history = [(xy, image, mask, when) for xy,image,mask,when in self.mosaic_history
+                                       if self.last_good-when <= .8][-2:]
+                self.mosaic_history.append((self.position, frame, valid, self.last_good))
             if self.continuous_reveal is None:
                 self.continuous_reveal = self.position, self.last_good
 
@@ -460,12 +510,21 @@ class FastSusuTracker:
             return None
         previous, clean_before, old_generation = self.continuous_reference
         if generation != old_generation or self.last_good is None or t-self.last_good > .8:
-            self.continuous_reference = self.continuous_reveal = None
+            self.continuous_reference = self.continuous_reveal = self.mosaic_pending = None
+            self.mosaic_history.clear()
             self.continuous_steps.clear()
             return None
         keep = self.local.clean_mask(canonical, mask)
-        motion = (None if np.array_equal(previous, canonical) else
-                  self.local.continuous_motion(previous, canonical, clean_before, keep & self.local.support))
+        current_clean = keep & self.local.support
+        different = (np.any((previous != canonical) & (clean_before & current_clean)[:,:,None].astype(bool))
+                     if self.mosaic_enabled else not np.array_equal(previous, canonical))
+        motion = self.local.continuous_motion(previous, canonical, clean_before, current_clean) if different else None
+        if self.mosaic_enabled and different and motion is None:
+            recent = [(xy, frame, valid) for xy,frame,valid,when in self.mosaic_history if t-when <= .8]
+            mosaic = self.local.build_mosaic(recent, self.position, self.scale)
+            if mosaic is not None:
+                tile, tile_mask = mosaic
+                motion = self.local.continuous_motion(tile, canonical, tile_mask, current_clean)
         reason = 'insufficient_evidence'
         if motion is not None and math.hypot(motion.dx, motion.dy) > 40:
             pixels = self.previous_pixels
@@ -510,7 +569,31 @@ class FastSusuTracker:
                 else:
                     self.continuous_steps.clear()
                 return result
+        if self.mosaic_enabled and motion is not None and relaxed:
+            if validate is not None:
+                validate()
+            self.estimated_position = predicted
         self.continuous_steps.clear()
+        if self.mosaic_enabled and motion is None:
+            xy = self.local.independent_anchor(canonical, self.position, self.scale, keep)
+            pending, self.mosaic_pending = self.mosaic_pending, None
+            if xy is not None:
+                clean = keep & self.local.support
+                changed = (pending is None or np.any((canonical != pending[2]) &
+                                                     (clean & pending[3])[:,:,None].astype(bool)))
+                if (pending is not None and 0 < t-pending[1] <= .5
+                        and changed and math.dist(xy, pending[0]) <= 2.):
+                    result = self._accept(xy, t, self.scale, 0, validate, 'mosaic_atlas')
+                    if result[1]:
+                        self.continuous_reveal = None
+                        self._set_continuous_reference(canonical, keep, generation)
+                    return result
+                if pending is not None and not changed and t-pending[1] <= .5:
+                    self.mosaic_pending = pending
+                else:
+                    self.mosaic_pending = xy, t, canonical, clean
+        else:
+            self.mosaic_pending = None
         self._diagnose('continuous_verify', reason, 'continuous', sample=self.current_sample,
                        generation=generation, captured_at=t)
         self.last_stage = TrackingStage.REJECTED
@@ -527,6 +610,7 @@ class FastSusuTracker:
     def update(self, rgb, captured_at, *, validate=None, terrain_mask=None, allow_raw_fallback=False, diagnostic_sample='', generation=None):
         frame, t = np.asarray(rgb), float(captured_at)
         self.notes.clear()
+        self.estimated_position = None
         self.current_sample, self.current_generation = str(diagnostic_sample), generation
         self.last_method = 'none'
         if (not math.isfinite(t) or frame.dtype != np.uint8 or frame.ndim != 3

@@ -230,9 +230,9 @@ def configure(parent, settings, save) -> tk.Toplevel:
     auto.trace_add('write', update_scale_hint)
     update_scale_hint()
     show_heading = flag('show_character_heading', settings.get('show_character_heading') is True)
-    ttk.Checkbutton(positioning, text='显示角色朝向（仅限游戏小地图设为『锁定方向』）',
+    ttk.Checkbutton(positioning, text='使用固定角色位置图标',
                     variable=show_heading).grid(row=3, columnspan=2, sticky='w', pady=(8, 0))
-    ttk.Label(positioning, text='开启即确认游戏已锁定方向；切换到镜头朝向时请关闭。程序不会自动检测此设置。',
+    ttk.Label(positioning, text='位置可信时显示固定图标，不识别或显示角色朝向。',
               style='Muted.TLabel', wraplength=430).grid(row=4, columnspan=2, sticky='w')
 
     mode = settings.get('capture_mode', FIXED)

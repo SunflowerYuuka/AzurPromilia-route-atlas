@@ -136,7 +136,26 @@ class RouteHudTest(unittest.TestCase):
         self.assertNotEqual(nav.status, '已定位')
         self.assertEqual(nav.session.index, 1)
 
-    def test_heading_triangle_is_independent_of_goal_and_cleared_on_untrusted_or_stale_capture(self):
+    def test_estimate_draws_without_advancing_arrival_or_replacing_trusted_anchor(self):
+        nav = self.nav
+        self.start_tick()
+        nav.position = (5, 5)
+        old_index = nav.session.index
+        context = overlay.CaptureContext(10, (800,450), (20,20,60,60), (0,0))
+        with patch.object(overlay.time, 'monotonic', return_value=10.), patch.object(overlay, '_validate_capture'):
+            nav.results.put(overlay.TrackingResult(None, '定位中', 0, 9.8, False, 9.9, 1,
+                                                    context=context, estimated_position=(250.,250.)))
+            nav._tick()
+        self.assertEqual(nav.position, (5,5))
+        self.assertEqual(nav.session.index, old_index)
+        self.assertEqual(nav.cached_map[:2], (200,210))
+        self.assertIn('估计位置', nav.status)
+        with patch.object(overlay.time, 'monotonic', return_value=10.5):
+            nav._tick()
+        self.assertIsNone(nav.estimated_display)
+        self.assertEqual(nav.cached_map[:2], (-45,-35))
+
+    def test_fixed_marker_is_independent_of_goal_or_reported_angle(self):
         nav = self.nav
         nav.route['mode'] = 'target_navigation'
         nav.settings['show_character_heading'] = True
@@ -144,16 +163,16 @@ class RouteHudTest(unittest.TestCase):
         self.start_tick()
         context = overlay.CaptureContext(10, (800, 450), (20, 20, 60, 60), (0, 0))
         for stamp, trusted, context_arg, rejected, want in (
-                (1, True, context, False, True), (1, True, context, False, False),
+                (1, True, context, False, True), (1, True, context, False, True),
                 (2, True, context, False, True), (3, True, context, True, False),
-                (4, False, None, False, False), (5, True, None, False, False),
+                (4, False, None, False, False), (5, True, None, False, True),
                 (6, True, context, False, False)):
             if stamp == 6:
                 nav.settings['show_character_heading'] = 'true'
             nav.canvas.reset_mock()
             result = overlay.TrackingResult((200, 200), '已定位' if trusted else '定位中', 4,
                                             9.8, trusted, 9.9 + stamp * .001,
-                                            (nav.last_sequence or 0)+1, True, context_arg, 0.)
+                                            (nav.last_sequence or 0)+1, True, context_arg, stamp*.4)
             with patch.object(overlay.time, 'monotonic', return_value=10.), \
                  patch.object(overlay, '_validate_capture', side_effect=ValueError('focus') if rejected else None):
                 nav.results.put(result)
@@ -166,7 +185,7 @@ class RouteHudTest(unittest.TestCase):
                 self.assertEqual(triangles, [])
                 self.assertEqual(nav.canvas.create_oval.call_args.args, (44, 34, 56, 46))
 
-    def test_heading_expires_while_waiting_for_next_capture(self):
+    def test_fixed_marker_does_not_depend_on_angle_expiry(self):
         nav = self.nav
         self.start_tick()
         nav.settings['show_character_heading'] = True
@@ -181,10 +200,9 @@ class RouteHudTest(unittest.TestCase):
         nav.canvas.reset_mock()
         with patch.object(overlay.time, 'monotonic', return_value=12.):
             nav._tick()
-        self.assertFalse(any(len(p.args) == 6 for p in nav.canvas.create_polygon.call_args_list))
-        self.assertEqual(nav.canvas.create_oval.call_args.args, (44, 34, 56, 46))
+        self.assertTrue(any(len(p.args) == 6 for p in nav.canvas.create_polygon.call_args_list))
 
-    def test_heading_clears_if_live_context_is_lost_before_next_result(self):
+    def test_fixed_marker_does_not_use_stale_angle_when_context_changes(self):
         nav = self.nav
         self.start_tick()
         context = overlay.CaptureContext(10, (800, 450), (20, 20, 60, 60), (0, 0))
@@ -199,8 +217,8 @@ class RouteHudTest(unittest.TestCase):
         with patch.object(overlay, '_validate_capture', side_effect=ValueError('focus')):
             nav._tick()
         self.assertIsNone(nav.heading)
-        self.assertFalse(any(len(p.args) == 6 for p in nav.canvas.create_polygon.call_args_list))
-        self.assertEqual(nav.canvas.create_oval.call_args.args, (44, 34, 56, 46))
+        self.assertEqual([p.args for p in nav.canvas.create_polygon.call_args_list if len(p.args) == 6],
+                         [(50, 30, 44, 46, 56, 46)])
 
     def reset_session(self):
         from navigation_session import NavigationSession

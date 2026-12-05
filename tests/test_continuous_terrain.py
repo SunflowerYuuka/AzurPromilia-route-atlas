@@ -170,6 +170,72 @@ class LocalAtlasEvidence(unittest.TestCase):
         self.assertFalse(tracker.update(self.frame(202), 1.55, generation=2)[1])
         self.assertEqual(pool.submit.call_count, 2)
 
+    def test_relative_only_estimate_never_advances_the_trusted_anchor(self):
+        tracker, pool = self.tracker()
+        tracker.mosaic_enabled = True
+        self.assertTrue(tracker.update(self.frame(202), 1.45, generation=1)[1])
+        self.assertTrue(tracker.update(self.frame(204), 1.60, generation=1)[1])
+        self.local.continuous_anchor = lambda *args, **kwargs: None
+        validate = Mock()
+        lost = self.frame(206)
+        self.assertEqual(tracker.update(lost, 1.75, generation=1, validate=validate), ((204.,210.), False, 0))
+        self.assertEqual(tracker.estimated_position, (206.,210.))
+        validate.assert_called_once()
+        self.assertEqual(tracker.last_good, 1.60)
+        self.assertEqual(pool.submit.call_count, 1)
+        self.assertFalse(tracker.update(lost, 1.76, generation=1)[1])
+        self.assertIsNone(tracker.estimated_position)
+        self.assertFalse(tracker.update(self.frame(208), 2.10, generation=1)[1])
+        self.assertIsNone(tracker.estimated_position)
+
+    def test_tracker_uses_mosaic_when_last_frame_cannot_supply_motion(self):
+        tracker, pool = self.tracker()
+        tracker.mosaic_enabled = True
+        for i,x in enumerate((202,204,206)):
+            self.assertTrue(tracker.update(self.frame(x), 1.45+i*.15, generation=1)[1])
+        old_reference = tracker.continuous_reference[0]
+        real = self.local.continuous_motion
+        self.local.continuous_motion = lambda previous, *args: (
+            None if previous is old_reference else real(previous, *args))
+        # The actual atlas verifier still validates the current image, not the mosaic.
+        result = tracker.update(self.frame(208), 1.9, generation=1)
+        self.assertEqual(result[:2], ((208.,210.), True))
+        self.assertEqual(pool.submit.call_count, 1)
+
+    def test_mosaic_keeps_repeated_terrain_across_separate_occlusions_and_map_offsets(self):
+        samples = []
+        for i, x in enumerate((198, 200, 202)):
+            frame = self.frame(x).copy()
+            mask = self.local.support.copy()
+            left = 36 + 29*i
+            mask[70:113,left:left+18] = 0
+            frame[70:113,left:left+18] = 243
+            samples.append(((x,210.),frame,mask))
+        rgb, mask = self.local.build_mosaic(samples, (200,210), 1.)
+        # A point hidden in one frame is still backed by the other two.
+        self.assertTrue(mask[89, 42])
+        np.testing.assert_array_equal(rgb[89,42], self.frame(200)[89,42])
+        self.assertFalse(mask[90,90])  # Never fill in the centre arrow.
+        missing = [(xy, img, np.zeros_like(keep)) for xy,img,keep in samples]
+        self.assertIsNone(self.local.build_mosaic(missing, (200,210), 1.))
+
+    def test_independent_atlas_can_confirm_changed_stationary_capture_without_motion(self):
+        tracker, pool = self.tracker()
+        tracker.mosaic_enabled = True
+        self.local.continuous_motion = lambda *args: None
+        first = self.frame(200).copy()
+        first[0,0] ^= 13
+        self.assertFalse(tracker.update(first, 1.45, generation=1)[1])
+        self.assertFalse(tracker.update(first, 1.47, generation=1)[1])
+        peripheral = first.copy()
+        peripheral[0,0] ^= 7
+        self.assertFalse(tracker.update(peripheral, 1.52, generation=1)[1])
+        second = first.copy()
+        second[30:34, 87:92] ^= 2
+        self.assertEqual(tracker.update(second, 1.6, generation=1)[:2], ((200.,210.), True))
+        self.assertEqual(tracker.last_method, 'mosaic_atlas')
+        self.assertEqual(pool.submit.call_count, 1)
+
     def test_missing_motion_does_not_promote_an_atlas_hit_or_search_immediately(self):
         tracker, pool = self.tracker()
         # Accurate atlas texture near the old position is not sufficient when

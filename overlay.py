@@ -765,6 +765,7 @@ class TrackingResult(NamedTuple):
     capture_sample_id: str = ''
     diagnostic_generation: int | None = None
     diagnostic_source: str = ''
+    estimated_position: tuple | None = None  # presentation only, never an arrival vote
 
 
 def _open_tracking_diagnostics(settings):
@@ -855,7 +856,8 @@ def _tracking_worker(settings, shared, stop, results, map_size, *, target=None, 
     tracking_report = shared.get('tracking_report')
 
     def publish(pos, status, votes, trusted=False, *, independent=True, context=None,
-                heading=None, arrival_epoch=None, stage='unavailable', diagnostic_context=None, diagnostic_source=''):
+                heading=None, arrival_epoch=None, stage='unavailable', diagnostic_context=None, diagnostic_source='',
+                estimated_position=None):
         nonlocal sequence
         if stop.is_set():
             return
@@ -873,7 +875,7 @@ def _tracking_worker(settings, shared, stop, results, map_size, *, target=None, 
         result = TrackingResult(pos, status, votes, sample_start, trusted, captured_at, sequence,
                                 independent, context, heading, arrival_epoch,
                                 TrackingDiagnostic(stage, capture_ms, update_ms), diagnostic_crop, capture_sample_id,
-                                sample_generation, diagnostic_source)
+                                sample_generation, diagnostic_source, estimated_position)
         shared['capture_idle'] = None
         try:
             results.get_nowait()
@@ -883,22 +885,13 @@ def _tracking_worker(settings, shared, stop, results, map_size, *, target=None, 
     try:
         from vision import Tracker, ROI
         from minimap_evidence import canonical_mask, enough_terrain
-        from minimap_symbols import MinimapCalibration, character_heading, color_terrain_mask, load_calibration
+        from minimap_symbols import color_terrain_mask
         from experimental_minimap import ExperimentalMasker, ExperimentDiagnostic, runtime_experiment_flags
         experiment_flags = runtime_experiment_flags(settings, fast=_fast_tracking(settings.get('susu_area'), os.environ,
                                                                                  bool(settings.get('video'))))
         masker = ExperimentalMasker(experiment_flags)
         diagnostic_sample = 0
 
-        try:
-            symbols = load_calibration(settings.get('minimap_symbols') or os.environ.get('AZUR_MINIMAP_SYMBOLS'))
-        except (OSError, ValueError, RuntimeError, Image.DecompressionBombError) as exc:
-            error_log.record_error('navigation.calibration', exc)
-            logging.getLogger(__name__).warning('Local minimap calibration disabled; see local error details')
-            # The unreadable profile might have specified an independent witness.
-            symbols = MinimapCalibration(heading_configured=True)
-        heading_available = (settings.get('show_character_heading') is True
-                             and (symbols.heading is not None or not symbols.heading_configured))
         roi = tuple(map(int, settings.get('roi') or ROI))
         if len(roi) != 4 or min(roi[:2]) < 0 or min(roi[2:]) <= 0:
             raise ValueError('无效的小地图取景范围')
@@ -934,6 +927,7 @@ def _tracking_worker(settings, shared, stop, results, map_size, *, target=None, 
                     if isinstance(tracker, FastSusuTracker):
                         tracker.recovery_enabled = experiment_flags.recovery
                         tracker.continuous_enabled = experiment_flags.continuous
+                        tracker.mosaic_enabled = experiment_flags.continuous
         else:
             tracker = Tracker()
         if tracking_report is not None:
@@ -1043,13 +1037,10 @@ def _tracking_worker(settings, shared, stop, results, map_size, *, target=None, 
                 if valid:
                     # Tracker verifies two consistent samples before restoring confidence.
                     lost = None
-                    heading = None
-                    if heading_available and independent and context is not None and _heading_is_current(captured_at):
-                        heading = character_heading(rgb, symbols.heading, locked_direction=True)
                     method = getattr(tracker, 'last_method', '')
                     source_name = tracker.last_proposal_source if fast and method == 'relock' else method
                     publish((float(pos[0]), float(pos[1])), '已定位', votes, trusted=True,
-                            independent=independent, context=context, heading=heading,
+                            independent=independent, context=context,
                             arrival_epoch=source.arrival_epoch if context is not None else None,
                             stage='locked' if independent else 'duplicate',
                             diagnostic_source=source_name)
@@ -1062,8 +1053,13 @@ def _tracking_worker(settings, shared, stop, results, map_size, *, target=None, 
                         stage = 'rejected'
                         experiment_notes += (ExperimentDiagnostic('rejected', 'invalid', 'candidate',
                             capture_sample_id, sample_generation, float(captured_at), candidate_count=votes),)
+                    estimate = getattr(tracker, 'estimated_position', None) if fast and experiment_flags.continuous else None
+                    if (not independent or context is None or not isinstance(estimate, tuple) or len(estimate) != 2
+                            or not (0 <= estimate[0] < map_size[0] and 0 <= estimate[1] < map_size[1])):
+                        estimate = None
                     publish(None, '定位中 · 请重新校准' if start-lost >= 3 else '定位中', votes,
-                            independent=independent, diagnostic_context=context, stage=stage)
+                            independent=independent, context=context if estimate is not None else None,
+                            diagnostic_context=context, stage=stage, estimated_position=estimate)
                 if tracking_report is not None and not stop.is_set():
                     if (report_capture_veto or context is not None and context.backend == 'window'
                             and not _window_frame_current(captured_at)):
@@ -1550,6 +1546,13 @@ class Navigator:
             fresh = self.session.is_fresh(result.captured_at)
             trusted = result.trusted and result.position is not None
             status, votes = result.status, result.votes
+            estimate = result.estimated_position if not trusted and result.independent else None
+            now = time.monotonic()
+            if (estimate is not None and (result.context is None or result.captured_at is None
+                    or not 0 <= now-result.captured_at < .35
+                    or not (0 <= estimate[0] < self.map.width and 0 <= estimate[1] < self.map.height))):
+                estimate = None
+            self.estimated_display = None
             window = result.context is not None and result.context.backend == 'window'
             expected_target = self.shared.get('capture_target')
             if result.context is not None and result.context.target is not None:
@@ -1561,18 +1564,20 @@ class Navigator:
                             result.context.target.witness.foreground_epoch() != result.context.foreground_epoch):
                         raise ValueError('已暂停 · 前台窗口已切换，请重新取景')
                 except (OSError, ValueError) as exc:
-                    trusted, status, votes = False, str(exc), 0
-            if (trusted and expected_target is not None and
+                    trusted, status, votes, estimate = False, str(exc), 0, None
+            if ((trusted or estimate is not None) and expected_target is not None and
                     (result.context is None or result.context.target is not expected_target)):
-                trusted, status, votes = False, '无法确认结果属于指定窗口', 0
-            if trusted and result.context is not None:
+                trusted, status, votes, estimate = False, '无法确认结果属于指定窗口', 0, None
+            if (trusted or estimate is not None) and result.context is not None:
                 try:
                     _validate_capture(result.context, self.shared['excluded'])
                     if window and not _window_frame_current(result.captured_at):
                         raise ValueError('窗口取景暂无新画面')
                 except (OSError, ValueError) as exc:
-                    trusted, status, votes = False, str(exc), 0
+                    trusted, status, votes, estimate = False, str(exc), 0, None
                     self.diagnostic = None  # the HUD's existing veto takes precedence
+            if estimate is not None:
+                self.estimated_display = estimate, result.captured_at+.35
             if trusted and fresh:
                 self.position = result.position
                 self.last_window_stamp = result.captured_at if window else None
@@ -1585,7 +1590,7 @@ class Navigator:
                 self.heading = result.heading
             self.heading_expires = result.captured_at + HEADING_MAX_AGE if self.heading is not None else None
             if fresh or not trusted:
-                self.status, self.votes = status, votes
+                self.status, self.votes = ('估计位置 · 未确认' if estimate is not None else status), votes
             sample_boundary = result.captured_at if window else sample_start
             in_flight = (sample_boundary is not None and self.target_changed_at is not None and
                          sample_boundary <= self.target_changed_at)
@@ -1630,6 +1635,16 @@ class Navigator:
                     expire_heading = True
             if expire_heading:
                 self.heading = self.heading_expires = None
+                dirty = True
+        shown = getattr(self, 'estimated_display', None)
+        if shown is not None and result is None:
+            try:
+                if time.monotonic() >= shown[1] or self.last_context is None:
+                    raise ValueError('估计位置已过期')
+                _validate_capture(self.last_context, self.shared['excluded'])
+            except (OSError, ValueError):
+                self.estimated_display = None
+                self.status = '定位中'
                 dirty = True
         capture_idle = self.shared.get('capture_idle')
         if capture_idle != self.capture_idle:
@@ -1730,7 +1745,9 @@ class Navigator:
         c = self.canvas
         w, h = max(1,c.winfo_width()), max(1,c.winfo_height())
         i, target = self._target()
-        center = self.position or ((target['x'], target['y']) if target else (self.map.width/2, self.map.height/2))
+        estimate = getattr(self, 'estimated_display', None)
+        center = (estimate[0] if estimate is not None else self.position) or (
+            (target['x'], target['y']) if target else (self.map.width/2, self.map.height/2))
         cx, cy = w/2, h/2
         left, top = round(center[0]-cx), round(center[1]-cy)
         cache = left, top, w, h
@@ -1750,9 +1767,8 @@ class Navigator:
             c.create_line(*path, fill='#533e30', width=4)
             c.create_line(*path, fill=HUD_GOLD, width=2)
         now = time.monotonic()
-        lamp, status, arrow = hud_tracking_display(
-            self.status, self.settings.get('show_character_heading') is True,
-            self.heading if self.position else None, self.heading_expires, now)
+        static_marker = self.settings.get('show_character_heading') is True
+        lamp, status, _ = hud_tracking_display(self.status, False, None, None, now)
         trusted = self.status == '已定位'
         symbols = self.settings.get('route_symbols', {})
         if target and trusted and self.position:
@@ -1775,11 +1791,13 @@ class Navigator:
                 c.create_polygon(x, y-10, x+10, y, x, y+10, x-10, y, fill='#593f29', outline=HUD_GOLD)
                 c.create_oval(x-4, y-4, x+4, y+4, fill=HUD_GOLD, outline='')
             _hud_text(c, x+15, y, p['name'], w-x-21, fill='#fff2c7', backing='#342e23')
-        if self.position:
-            if arrow:
-                fx, fy = math.sin(self.heading), -math.cos(self.heading)
-                c.create_polygon(cx+10*fx, cy+10*fy, cx-6*fx+6*fy, cy-6*fy-6*fx,
-                                 cx-6*fx-6*fy, cy-6*fy+6*fx, fill=HUD_ICE, outline='#16324c', width=2)
+        if estimate is not None:
+            c.create_oval(cx-7, cy-7, cx+7, cy+7, outline='#ffe29a', width=2, dash=(3, 2))
+        elif self.position:
+            if static_marker and trusted:
+                # A fixed upright pointer marks position, never character angle.
+                c.create_polygon(cx, cy-10, cx-6, cy+6, cx+6, cy+6,
+                                 fill=HUD_ICE, outline='#16324c', width=2)
             else:
                 c.create_oval(cx-6, cy-6, cx+6, cy+6, fill=HUD_ICE if trusted else '#a8b1c4', outline='#16324c', width=2)
         palette = theme_manager(self.root).current

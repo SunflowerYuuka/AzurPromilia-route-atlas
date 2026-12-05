@@ -9,7 +9,7 @@ import threading
 import time
 import uuid
 
-DIAGNOSTIC_VERSION = '0.2.5-local9'
+DIAGNOSTIC_VERSION = '0.2.5-local10'
 CAPTURE_MODES = frozenset({'fixed', 'foreground_compat', 'replay'})
 EXPERIMENT_KEYS = ('experimental_boss', 'experimental_egg', 'experimental_coarse', 'experimental_recovery', 'experimental_continuous')
 
@@ -28,7 +28,7 @@ KEY_EVENTS = EVENTS - {'no_frame'}
 REASONS = frozenset({'', 'timeout', 'stale', 'invalid', 'insufficient_evidence', 'motion_conflict', 'no_candidate', 'candidate', 'proposal', 'rejected', 'budget', 'duplicate', 'pending_recheck', 'mask_rejected', 'correlation_failed', 'correlation_succeeded'})
 BACKENDS = frozenset({'', 'window', 'screen', 'replay'})
 SOURCES = frozenset({'', 'candidate', 'sift', 'loftr', 'dense', 'coarse', 'standard',
-                     'none', 'local', 'relock', 'recovery', 'recovery_local', 'continuous', 'continuous_new_terrain', 'continuous_overlap', 'continuous_relaxed', 'recording', 'boss', 'egg', 'mask'})
+                     'none', 'local', 'relock', 'recovery', 'recovery_local', 'continuous', 'continuous_new_terrain', 'continuous_overlap', 'continuous_relaxed', 'mosaic_atlas', 'recording', 'boss', 'egg', 'mask'})
 
 
 @dataclass(frozen=True)
