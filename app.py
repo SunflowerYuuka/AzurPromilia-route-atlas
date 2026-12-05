@@ -127,7 +127,7 @@ class App:
 
         backdrop = planner_surface(glass, self.root, 'backdrop', padding=10)
         backdrop.pack(fill='both', expand=True)
-        header = planner_surface(glass, backdrop, 'card', padding=10)
+        header = planner_surface(glass, backdrop, padding=10)
         header.pack(fill='x', pady=(0, 8))
         label(header, text='星原  /  探索导航', font=('Microsoft YaHei UI', 16, 'bold')).pack(side='left', padx=5)
         for title, action in [('设置', self.configure), ('导出 ZIP', self.export), ('导入 ZIP', self.import_route),
@@ -135,24 +135,25 @@ class App:
             button(header, kind='toolbar_button', needs_route=action == self.export,
                    text=title, command=action).pack(side='right', padx=3)
 
-        status = planner_surface(glass, backdrop, 'panel', padding=(10, 5))
+        status = planner_surface(glass, backdrop, padding=(10, 5))
         status.pack(side='bottom', fill='x', pady=(6, 0))
-        label(status, textvariable=self.status).pack(fill='x')
-        # Keep the native sash; its background is the theme paper, not a glass image.
+        label(status, textvariable=self.status, wraplength=790).pack(anchor='w')
+        # The native sash remains solid; start artwork afresh inside each pane
+        # so its parent cannot leak paper into gaps between the pane's controls.
         main = ttk.Panedwindow(backdrop, orient='horizontal')
         main.pack(fill='both', expand=True)
-        left = planner_surface(glass, main)
-        side = planner_surface(glass, main, 'card', padding=10, width=315)
+        left = planner_surface(glass, main, 'backdrop')
+        side = planner_surface(glass, main, 'backdrop', padding=10, width=315)
         main.add(left, weight=3)
         main.add(side, weight=1)
-        tools = planner_surface(glass, left, 'card', padding=8)
+        tools = planner_surface(glass, left, padding=8)
         tools.pack(fill='x', pady=(0, 6))
         for title, mode in [('浏览 / 拖动', 'browse'), ('添加资源', 'resource'), ('段上插点', 'waypoint'), ('设起点', 'start')]:
             button(tools, kind='toolbar_button', needs_route=mode != 'browse', text=title,
                    command=lambda m=mode: self.set_mode(m)).pack(side='left', padx=1)
         button(tools, kind='toolbar_button', text='全图', width=5, command=self.fit).pack(side='right')
 
-        foot = planner_surface(glass, left, 'panel', padding=8)
+        foot = planner_surface(glass, left, padding=8)
         foot.pack(side='bottom', fill='x', pady=(6, 0))
         self.source_label = label(foot)
         self.source_label.pack(side='left')
@@ -163,7 +164,7 @@ class App:
         filt.pack(fill='x')
         filt.bind('<<ComboboxSelected>>', lambda _: self.draw())
 
-        map_frame = planner_surface(glass, left, 'card', padding=8)
+        map_frame = planner_surface(glass, left, padding=8)
         map_frame.pack(fill='both', expand=True)
         self.canvas = tk.Canvas(map_frame, highlightthickness=0, width=540, height=420)
         self.canvas.pack(fill='both', expand=True)
@@ -190,7 +191,7 @@ class App:
         self.list = tk.Listbox(route_list, exportselection=False, activestyle='none', width=31, height=8,
                                bd=0, highlightthickness=1, font=('Microsoft YaHei UI', 10))
         self.list.pack(fill='both', expand=True)
-        manager.bind(self.list, lambda t: self.list.configure(**(t.list_options | {'highlightbackground': t.surface})))
+        manager.bind(self.list, lambda t: self.list.configure(**t.planner_list_options))
         self.list.bind('<<ListboxSelect>>',lambda _:self.draw())
         self.list.bind('<Double-Button-1>',lambda _:self.edit())
         self.list.bind('<ButtonPress-1>',lambda e:setattr(self,'list_drag',self.list.nearest(e.y)))

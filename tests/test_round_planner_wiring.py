@@ -67,8 +67,11 @@ class RoundPlannerWiring(TestCase):
             selected = theme_for(theme_id)
             renders[box](selected)
             renders[canvas](selected)
-            self.assertEqual(box.configure.call_args.kwargs['background'], selected.surface)
-            self.assertEqual(box.configure.call_args.kwargs['highlightbackground'], selected.surface)
+            options = box.configure.call_args.kwargs
+            self.assertNotEqual(options['background'], selected.surface)
+            self.assertEqual(options['highlightbackground'], options['background'])
+            self.assertEqual(options['foreground'], selected.ink)
+            self.assertEqual(options['selectbackground'], selected.accent)
             canvas.configure.assert_called_with(background=selected.map_blank)
 
     def test_original_planner_has_art_and_round_primary_action_without_replacing_controls(self):
@@ -91,10 +94,14 @@ class RoundPlannerWiring(TestCase):
         self.assertIn(start, planner.route_buttons)
         start.options['command']()
         planner.navigate.assert_called_once_with(False)
-        self.assert_native_inset(planner.canvas, 'card', 8)
+        self.assert_native_inset(planner.canvas, 'match', 8)
+        paned, = (widget for widget in self.widgets if widget.kind == 'Panedwindow')
+        self.assertEqual([self.paints[pane] for pane in self.widgets if pane.master is paned],
+                         ['backdrop', 'backdrop'])
+        self.assertEqual(self.paints[self.button('设置').master], 'match')
         self.assert_native_inset(planner.list, 'field', 4)
         self.assert_native_inset(planner.combo, 'field', 4)
-        self.assertEqual(self.paints.get(self.button('全图').master), 'card')
+        self.assertEqual(self.paints.get(self.button('全图').master), 'match')
         self.assertEqual(planner.combo.options['style'], 'Home.TCombobox')
         for title in ('最近邻排序', '完成', '跳过', '撤销', '重置', '新建'):
             self.assertEqual(self.button(title).options.get('width'), 0)
@@ -104,7 +111,7 @@ class RoundPlannerWiring(TestCase):
         self.assertIn(('<MouseWheel>', planner.wheel), [call.args for call in planner.canvas.bind.call_args_list])
         self.assertIn(('<ButtonRelease-1>', planner.list_drop), [call.args for call in planner.list.bind.call_args_list])
 
-    def test_susu_home_styles_tabs_card_surrounds_and_native_list_and_entry(self):
+    def test_susu_home_keeps_art_behind_tabs_and_places_actions_right_of_heading(self):
         self.factories(susu_ui.tk, 'Canvas Listbox StringVar BooleanVar')
         self.factories(susu_ui.ttk, 'Frame Label Combobox Button Notebook Entry Scrollbar Checkbutton')
         for name in ('__init__', 'configure', 'title', 'protocol', 'bind', 'geometry', 'minsize',
@@ -114,17 +121,35 @@ class RoundPlannerWiring(TestCase):
         self.theme.enter_context(patch.object(susu_ui, 'MarkerRenderer'))
         self.theme.enter_context(patch.object(susu_ui._Picker, '_switch'))
         renderer = self.chrome(susu_ui)
-        picker = susu_ui.choose_points(Mock(), [{'name': 'test area'}], Mock(), on_navigate=Mock())
+        legacy, import_zip, export_zip, settings = Mock(), Mock(), Mock(), Mock()
+        picker = susu_ui.choose_points(Mock(), [{'name': 'test area'}], Mock(), on_navigate=Mock(),
+                                       on_legacy=legacy, on_import=import_zip, on_export=export_zip,
+                                       on_settings=settings)
 
         renderer.assert_called_once_with(picker, app.ASSETS)
         self.assertEqual(picker.modes.options.get('style'), 'Home.TNotebook')
-        self.assertEqual(self.paints.get(self.button('原规划器').master), 'card')
+        self.assertEqual(self.paints[picker.modes], 'notebook')
+        self.assertTrue(all(self.paints.get(page) == 'match'
+                            for page in self.widgets if page.master is picker.modes))
+        heading, = (widget for widget in self.widgets if widget.kind == 'Label'
+                    and widget.options.get('text') == '素素地图')
+        self.assertEqual(self.paints[heading.master], 'match')
+        actions = [self.button(title) for title in ('原规划器', '导入ZIP', '导出ZIP', '设置')]
+        cells = [(control.grid.call_args.kwargs['row'], control.grid.call_args.kwargs['column'])
+                 for control in (heading, *actions) if control.grid.called]
+        self.assertEqual(cells, [(0, col) for col in range(5)])
+        self.assertTrue(all(button.master is heading.master for button in actions))
+        heading.master.columnconfigure.assert_any_call(0, weight=1)
+        self.assertEqual([control.options['command'] for control in actions],
+                         [legacy, import_zip, picker._export, settings])
         self.assertEqual(self.paints.get(picker.navigate_button), 'button')
         route_actions = (picker.undo_button, picker.remove_button, picker.mark_route_button, picker.unmark_route_button)
         self.assertTrue(all(control.grid.called for control in route_actions))
         self.assertEqual({(control.grid.call_args.kwargs['row'], control.grid.call_args.kwargs['column'])
                           for control in route_actions}, {(0, 0), (0, 1), (1, 0), (1, 1)})
-        self.assert_native_inset(picker.canvas, 'card', 8)
+        self.assert_native_inset(picker.canvas, 'match', 8)
+        self.assertEqual(self.paints[picker.route.master.master.master], 'match')
+        self.assertEqual(self.paints[self.button('访问原站 ↗').master], 'match')
         for control in (picker.results, picker.route, picker.search, picker.name, picker.area_menu):
             self.assert_native_inset(control, 'field', 4)
         for entry in (picker.search, picker.name):

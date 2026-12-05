@@ -9,7 +9,7 @@ import threading
 import time
 import uuid
 
-DIAGNOSTIC_VERSION = '0.2.5-local4'
+DIAGNOSTIC_VERSION = '0.2.5-local5'
 CAPTURE_MODES = frozenset({'fixed', 'foreground_compat', 'replay'})
 EXPERIMENT_KEYS = ('experimental_boss', 'experimental_egg', 'experimental_coarse')
 

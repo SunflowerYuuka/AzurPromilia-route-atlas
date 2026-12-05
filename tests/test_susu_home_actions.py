@@ -63,14 +63,16 @@ class HomeActions(unittest.TestCase):
         return {p.relative_to(self.data): p.read_bytes() for p in self.data.rglob('*') if p.is_file()}
 
     def test_toolbar_exports_current_area_mixed_order_without_selecting_or_saving(self):
-        for name in ('导入 ZIP', '导出 ZIP', '设置'):
-            button = self.button(name)
+        actions = [self.button(name) for name in ('原规划器', '导入ZIP', '导出ZIP', '设置')]
+        for button in actions:
             self.assertTrue(button.winfo_viewable())
             self.assertLess(button.winfo_rooty(), self.w.canvas.winfo_rooty())
+        self.assertEqual(len({button.winfo_rooty() for button in actions}), 1)
+        self.assertEqual([button.winfo_rootx() for button in actions], sorted(button.winfo_rootx() for button in actions))
         before = self.files(), self.draft(), self.a.route['id']
         target = self.tmp / 'export.zip'
         with patch('app.messagebox.askokcancel', return_value=True) as confirm, patch('app.filedialog.asksaveasfilename', return_value=target) as save:
-            self.button('导出 ZIP').invoke()
+            self.button('导出ZIP').invoke()
         self.assertIs(confirm.call_args.kwargs['parent'], self.w)
         self.assertIs(save.call_args.kwargs['parent'], self.w)
         with zipfile.ZipFile(target) as package:
@@ -81,7 +83,7 @@ class HomeActions(unittest.TestCase):
         self.assertEqual((self.files(), self.draft(), self.a.route['id']), before)
         self.w.area_menu.current(0)
         self.w._switch()
-        self.assertTrue(self.button('导出 ZIP').instate(['disabled']))
+        self.assertTrue(self.button('导出ZIP').instate(['disabled']))
 
     def mode_control(self, parent, label):
         widgets = [w for w in children(parent) if w.winfo_toplevel() == parent]
@@ -117,7 +119,7 @@ class HomeActions(unittest.TestCase):
                 self.assertEqual(bool(self.w.canvas.find_withtag('route_line')), checked)
                 target = self.tmp / 'export.zip'
                 with patch('app.messagebox.askokcancel', return_value=True), patch('app.filedialog.asksaveasfilename', return_value=target):
-                    self.button('导出 ZIP').invoke()
+                    self.button('导出ZIP').invoke()
                 with zipfile.ZipFile(target) as package:
                     route = json.loads(package.read('manifest.json'))['route']
                 self.assertEqual(route['mode'], mode)
@@ -179,7 +181,7 @@ class HomeActions(unittest.TestCase):
         self.a.lib.export_zip(dict(self.a.route, name='来自 ZIP', mode='target_navigation'), package)
         before = self.draft()
         with patch('app.filedialog.askopenfilename', return_value=package) as choose, patch('app.messagebox.askokcancel', return_value=True) as confirm:
-            self.button('导入 ZIP').invoke()
+            self.button('导入ZIP').invoke()
         self.root.update()
         self.assertIs(choose.call_args.kwargs['parent'], self.w)
         self.assertIs(confirm.call_args.kwargs['parent'], self.w)
@@ -207,7 +209,7 @@ class HomeActions(unittest.TestCase):
         invalid = self.tmp / 'invalid.zip'
         invalid.write_bytes(b'not zip')
         before = self.files(), self.draft(), self.a.route['id']
-        for name, accepted, path in [('导入 ZIP', False, ''), ('导入 ZIP', False, pkg), ('导入 ZIP', True, invalid), ('导出 ZIP', False, ''), ('导出 ZIP', True, '')]:
+        for name, accepted, path in [('导入ZIP', False, ''), ('导入ZIP', False, pkg), ('导入ZIP', True, invalid), ('导出ZIP', False, ''), ('导出ZIP', True, '')]:
             with self.subTest(name=name, accepted=accepted, path=path), patch('app.filedialog.askopenfilename', return_value=path), patch('app.filedialog.asksaveasfilename', return_value=''), patch('app.messagebox.askokcancel', return_value=accepted), patch('app.messagebox.showerror') as error:
                 self.button(name).invoke()
                 if path == invalid:

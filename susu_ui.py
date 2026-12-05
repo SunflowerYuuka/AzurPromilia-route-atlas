@@ -65,16 +65,12 @@ def _listbox(glass, parent, height):
     frame.pack(fill='both', expand=True, pady=3)
     box = tk.Listbox(frame, height=height, width=32, exportselection=False,
                      relief='flat', highlightthickness=1, activestyle='dotbox', borderwidth=0)
-    theme_manager(box).bind(box, lambda t: box.configure(**(t.list_options | {'highlightbackground': t.surface})))
+    theme_manager(box).bind(box, lambda t: box.configure(**t.planner_list_options))
     scroll = ttk.Scrollbar(frame, orient='vertical', command=box.yview)
     box.configure(yscrollcommand=scroll.set)
     scroll.pack(side='right', fill='y')
     box.pack(side='left', fill='both', expand=True)
     return box
-
-
-def _toolbar_cells(count):
-    return (divmod(index, 2) for index in range(count))
 
 
 class _Picker(tk.Toplevel):
@@ -127,24 +123,23 @@ class _Picker(tk.Toplevel):
         panel.pack(fill='both', expand=True)
         panel.columnconfigure(0, weight=1)
         panel.rowconfigure(1, weight=1)
-        toolbar = planner_surface(glass, panel, 'card', padding=8)
+        toolbar = planner_surface(glass, panel, padding=8)
         toolbar.grid(row=0, column=0, columnspan=2, sticky='ew', pady=(0, 10))
-        for column in range(2):
-            toolbar.columnconfigure(column, weight=1)
+        toolbar.columnconfigure(0, weight=1)
+        label(toolbar, text='素素地图', font=('Microsoft YaHei UI', 16, 'bold')).grid(row=0, column=0, sticky='w')
         self.on_export = on_export
-        actions = [('导入 ZIP', on_import), ('导出 ZIP', self._export),
-                   ('设置', on_settings), ('原规划器', on_legacy or self.destroy)]
-        for (row, column), (title, callback) in zip(_toolbar_cells(len(actions)), actions):
+        actions = [('原规划器', on_legacy or self.destroy, 'legacy_button'),
+                   ('导入ZIP', on_import, None), ('导出ZIP', self._export, 'export_button'),
+                   ('设置', on_settings, None)]
+        for column, (title, callback, attr) in enumerate(actions, 1):
             control = button(toolbar, kind='toolbar_button', text=title, command=callback)
-            control.grid(row=row, column=column, sticky='ew', padx=2, pady=1)
-            if title == '导出 ZIP':
-                self.export_button = control
-            if title == '原规划器':
-                self.legacy_button = control
+            control.grid(row=0, column=column, sticky='e', padx=3, pady=1)
+            if attr:
+                setattr(self, attr, control)
             if callback is None:
                 control.state(['disabled'])
 
-        map_panel = planner_surface(glass, panel, 'card', padding=10)
+        map_panel = planner_surface(glass, panel, padding=10)
         map_panel.grid(row=1, column=0, sticky='nsew', padx=(0, 10))
         top = planner_surface(glass, map_panel)
         top.pack(fill='x', pady=(0, 8))
@@ -170,17 +165,16 @@ class _Picker(tk.Toplevel):
         self.markers = MarkerRenderer(self.canvas)
         self.pan_redraw = None
 
-        side = planner_surface(glass, panel, 'card', padding=(10, 8))
+        side = planner_surface(glass, panel, padding=(10, 8))
         side.grid(row=1, column=1, sticky='nsew')
         side.columnconfigure(0, weight=1)
         side.rowconfigure(0, weight=1)
         side.rowconfigure(2, weight=1)
-        resources_panel = planner_surface(glass, side, 'field', padding=8)
-        resources_panel.grid(row=0, column=0, sticky='nsew')
-        self.modes = ttk.Notebook(resources_panel, style=manager.home_notebook_style())
-        self.modes.pack(fill='both', expand=True)
-        resources = ttk.Frame(self.modes, style='Card.TFrame', padding=6)
-        free = ttk.Frame(self.modes, style='Card.TFrame', padding=8)
+        self.modes = ttk.Notebook(side, style=manager.home_notebook_style())
+        glass.add(self.modes, 'notebook')
+        self.modes.grid(row=0, column=0, sticky='nsew')
+        resources = planner_surface(glass, self.modes, padding=6)
+        free = planner_surface(glass, self.modes, padding=8)
         self.modes.add(resources, text='资源点连线')
         self.modes.add(free, text='自由点连线')
         label(free, text='依次点击地图，添加自由点。').pack(anchor='w')
@@ -226,7 +220,8 @@ class _Picker(tk.Toplevel):
         self.mark_route_button = button(bar, text='整条标已探索', command=self._mark_route)
         self.unmark_route_button = button(bar, text='整条路线标记未探索', command=self._unmark_route)
         route_buttons = (self.undo_button, self.remove_button, self.mark_route_button, self.unmark_route_button)
-        for (row, column), control in zip(_toolbar_cells(len(route_buttons)), route_buttons):
+        for index, control in enumerate(route_buttons):
+            row, column = divmod(index, 2)
             control.grid(row=row, column=column, sticky='ew', padx=(0, 4) if column == 0 else 0, pady=1)
         label_bar = planner_surface(glass, side)
         label_bar.grid(row=4, column=0, sticky='ew', pady=(6, 4))
@@ -247,7 +242,7 @@ class _Picker(tk.Toplevel):
         self.navigate_button = button(actions, text='开始导航', style='Accent.TButton', command=self._navigate)
         self.navigate_button.pack(side='left', expand=True, fill='x')
 
-        footer = planner_surface(glass, panel, 'panel', padding=8)
+        footer = planner_surface(glass, panel, padding=8)
         footer.grid(row=2, column=0, columnspan=2, sticky='ew', pady=(6, 0))
         label(footer, text='素素地图 · 站点原创内容 CC BY-NC 4.0 · 游戏素材归原权利人',
               style='Muted.TLabel').pack(side='left')

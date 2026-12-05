@@ -5,7 +5,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from PIL import Image
+from PIL import Image, ImageColor
 
 import theme
 
@@ -21,6 +21,16 @@ def widget(parent, cls, x, y, w, h, *, style='', background=None):
     return Mock(master=parent, cget=cget, winfo_class=lambda: cls,
                 winfo_width=lambda: w, winfo_height=lambda: h, winfo_rootx=lambda: x,
                 winfo_rooty=lambda: y, winfo_exists=lambda: True, winfo_ismapped=lambda: True)
+
+
+def contrast(pixel, text):
+    def luminance(rgb):
+        srgb = [v / 255 for v in rgb]
+        linear = [v / 12.92 if v <= .04045 else ((v + .055) / 1.055) ** 2.4 for v in srgb]
+        return sum(a * b for a, b in zip(linear, (.2126, .7152, .0722)))
+
+    low, high = sorted((luminance(pixel), luminance(ImageColor.getrgb(text))))
+    return (high + .05) / (low + .05)
 
 
 def root_manager(root):
@@ -58,7 +68,7 @@ class RoundSurfaceTests(unittest.TestCase):
                 assert face.getpixel((2, 2)) != source.getpixel((2, 2))
 
 
-    def test_nested_panel_button_and_label_transfer_exact_parent_pixels(self):
+    def test_nested_panel_button_and_label_preserve_parent_pixels_at_corners(self):
         glass, root = self.owner(Path('missing-art-directory'))
         card = widget(root, 'TFrame', 110, 211, 95, 70)
         row = widget(card, 'TFrame', 110, 211, 92, 67)
@@ -77,10 +87,11 @@ class RoundSurfaceTests(unittest.TestCase):
         assert card_image.getpixel((45, 30)) != (223, 239, 249)
         assert panel_image.getpixel((0, 5)) == card_image.getpixel((0, 5))
         assert panel_image.getpixel((32, 20)) != card_image.getpixel((32, 20))
-        assert label_image.tobytes() == panel_image.crop((0, 0, 20, 20)).tobytes()
+        assert label_image.getpixel((0, 0)) == panel_image.getpixel((0, 0))
+        assert label_image.getpixel((10, 10)) != panel_image.getpixel((10, 10))
         assert field_image.getpixel((0, 0)) == panel_image.getpixel((12, 20))
         assert field_image.getpixel((1, 6)) != panel_image.getpixel((13, 26))
-        assert field_image.getpixel((30, 12)) == (255, 255, 255), 'native inner face matches the surround'
+        assert field_image.getpixel((30, 12)) == ImageColor.getrgb(glass.palette.control_fabric)
         assert button_image.getpixel((0, 0)) == field_image.getpixel((4, 2))
 
 
@@ -142,6 +153,54 @@ class RoundSurfaceTests(unittest.TestCase):
         assert slot[('disabled',)].configure.call_args.kwargs['data'] != slot[('normal',)].configure.call_args.kwargs['data']
 
 
+    def test_window_aligned_art_reaches_native_pane_and_notebook_interstices(self):
+        glass, root = self.owner(Path('missing-art-directory'))
+        art = Image.new('RGB', (150, 100), '#435a8c')
+        art.paste('#b37b11', (60, 35, 150, 100))
+        glass.art, glass.art_id = art, 'a'
+        backdrop = widget(root, 'TFrame', 100, 200, 150, 100)
+        paned = widget(backdrop, 'TPanedwindow', 110, 210, 140, 90)
+        pane = widget(paned, 'TFrame', 110, 210, 110, 70)
+        notebook = widget(pane, 'TNotebook', 120, 220, 95, 55, style='Home.TNotebook')
+        tab = widget(notebook, 'TFrame', 123, 244, 90, 29)
+        for w, kind in ((backdrop, 'backdrop'), (pane, 'backdrop'), (notebook, 'notebook'), (tab, 'match')):
+            glass.add(w, kind)
+        glass.paint()
+        for slot, bounds in enumerate(((0, 0, 150, 100), (10, 10, 120, 80),
+                                       (20, 20, 115, 75), (23, 44, 113, 73))):
+            assert pixels(glass, slot).tobytes() == art.crop(bounds).tobytes()
+        notebook_layout, = (call.args[1] for call in glass.style.layout.call_args_list
+                            if len(call.args) > 1 and call.args[0].endswith('.TNotebook'))
+        # Tk places the client below the tabs. Its geometry placeholder must
+        # not be the artwork element, which covers the entire notebook.
+        background, client = theme._layout_elements(notebook_layout)
+        assert background.rpartition('.')[-1] != 'client'
+        assert client.endswith('.client') and client != 'Notebook.client'
+
+    def test_art_chrome_uses_small_rounded_text_badges_with_local_contrast(self):
+        glass, root = self.owner(Path('missing-art-directory'))
+        art = Image.new('RGB', (150, 100), '#000000')
+        art.paste('#ffffff', (75, 0, 150, 100))
+        glass.style.layout.return_value = [('Checkbutton.padding', {})]
+        chrome = widget(root, 'TFrame', 100, 200, 150, 100)
+        label = widget(chrome, 'TLabel', 149, 220, 60, 24, style='Muted.TLabel')
+        check = widget(chrome, 'TCheckbutton', 149, 250, 60, 24)
+        for w, kind in ((chrome, 'match'), (label, 'label'), (check, 'checkbutton')):
+            glass.add(w, kind)
+        for key in 'abcd':
+            palette = theme.theme_for(key)
+            glass.art, glass.art_id = art, key
+            glass._theme(palette)
+            glass.paint()
+            assert pixels(glass, 0).tobytes() == art.tobytes()
+            for slot, text in ((1, palette.muted), (2, palette.ink), (2, palette.muted)):
+                badge = pixels(glass, slot)
+                assert badge.getpixel((0, 0)) == (0, 0, 0)
+                assert badge.getpixel((59, 23)) == (255, 255, 255)
+                assert badge.getpixel((15, 12)) != badge.getpixel((44, 12))
+                for pixel in (badge.getpixel((15, 12)), badge.getpixel((44, 12))):
+                    assert contrast(pixel, text) >= 4.5
+
     def test_glass_card_corners_over_native_pane_show_paper(self):
         glass, root = self.owner(Path('missing-art-directory'))
         backdrop = widget(root, 'TFrame', 100, 200, 150, 100)
@@ -170,6 +229,16 @@ class RoundSurfaceTests(unittest.TestCase):
                     assert normal.getpixel((12, 2)) != focus.getpixel((12, 2))
 
 
+    def test_native_planner_fabric_is_tinted_and_text_and_selection_remain_legible(self):
+        for theme_id in 'abcd':
+            palette = theme.theme_for(theme_id)
+            with self.subTest(theme=theme_id):
+                options = palette.planner_list_options
+                assert options['background'] not in ('#ffffff', palette.surface)
+                assert options['background'] == palette.control_fabric
+                assert contrast(ImageColor.getrgb(options['background']), options['foreground']) >= 4.5
+                assert contrast(ImageColor.getrgb(options['selectbackground']), options['selectforeground']) >= 4.5
+
     def test_opt_in_native_styles_neutralize_idle_borders_without_discarding_focus(self):
         style = Mock()
         palette = theme.theme_for('c')
@@ -187,14 +256,14 @@ class RoundSurfaceTests(unittest.TestCase):
             style.element_create.assert_called_once()
         configs = {call.args[0]: call.kwargs for call in style.configure.call_args_list}
         maps = {call.args[0]: call.kwargs for call in style.map.call_args_list}
+        fabric = configs['Home.TEntry']['fieldbackground']
+        assert fabric != palette.surface
+        assert fabric != '#ffffff'
         for name in ('Home.TEntry', 'Home.TCombobox'):
             for option in ('bordercolor', 'lightcolor', 'darkcolor'):
-                assert configs[name][option] == palette.surface
-                assert maps[name][option] == [('focus', palette.focus), ('!focus', palette.surface)]
-        for color in ('background', 'bordercolor', 'lightcolor', 'darkcolor'):
-            # Clam's Notebook.client draws a hard-coded two-pixel bevel.
-            assert configs['Home.TNotebook'][color] == palette.surface
-            assert maps['Home.TNotebook'][color] == [('disabled', palette.surface), ('!disabled', palette.surface)]
+                assert configs[name][option] == fabric
+                assert maps[name][option] == [('focus', palette.focus), ('!focus', fabric)]
+            assert maps[name]['fieldbackground'][0] == ('!disabled', fabric)
         element, kind, normal, *variants = style.element_create.call_args.args
         assert kind == 'image'
         images = {spec[0]: spec[-1] for spec in variants if len(spec) == 2}
@@ -213,7 +282,7 @@ class RoundSurfaceTests(unittest.TestCase):
         assert style_name == 'Home.TNotebook.Tab'
         assert theme._layout_elements(layout) == [element, 'Notebook.padding', 'Notebook.label']
 
-    def test_checkbutton_preserves_native_indicator_focus_and_exact_parent_pixels(self):
+    def test_checkbutton_preserves_native_indicator_focus_and_corner_art(self):
         glass, root = self.owner(Path('missing-art-directory'))
         card = widget(root, 'TFrame', 110, 211, 95, 60)
         check = widget(card, 'TCheckbutton', 118, 219, 45, 24, style='Card.TCheckbutton')
@@ -222,13 +291,13 @@ class RoundSurfaceTests(unittest.TestCase):
         glass.add(card, 'card')
         glass.add(check, 'checkbutton')
         glass.paint()
-        assert pixels(glass, 1).tobytes() == pixels(glass, 0).crop((8, 8, 53, 32)).tobytes()
+        assert pixels(glass, 1).getpixel((0, 0)) == pixels(glass, 0).getpixel((8, 8))
         _, layout = glass.style.layout.call_args.args
         assert theme._layout_elements(layout)[1:] == ['Checkbutton.padding', 'Checkbutton.indicator',
                                                       'Checkbutton.focus', 'Checkbutton.label']
         names[0] = ('Azur.b.checkmark', {})
         glass._theme(theme.theme_for('b'))
         glass.paint()
-        assert pixels(glass, 1).tobytes() == pixels(glass, 0).crop((8, 8, 53, 32)).tobytes()
+        assert pixels(glass, 1).getpixel((0, 0)) == pixels(glass, 0).getpixel((8, 8))
         _, layout = glass.style.layout.call_args.args
         assert 'Azur.b.checkmark' in theme._layout_elements(layout)

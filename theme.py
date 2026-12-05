@@ -47,6 +47,17 @@ class Theme:
                     selectbackground=self.accent, selectforeground=self.accent_text,
                     highlightcolor=self.focus, highlightbackground=self.line)
 
+    @property
+    def control_fabric(self):
+        """An opaque tint for native planner fields that cannot show artwork."""
+        rgb = _blend_colors(self.surface, self.line, .36)
+        return '#%02x%02x%02x' % rgb
+
+    @property
+    def planner_list_options(self):
+        fabric = self.control_fabric
+        return self.list_options | dict(background=fabric, highlightbackground=fabric)
+
 
 _THEMES = {t.id: t for t in (
     Theme('a', '星海冒险手册', 'atlas', paper=PAPER, surface='#ffffff', ink=INK, muted=MUTED,
@@ -202,13 +213,13 @@ class ThemeManager:
         style.map('Home.TNotebook', **dict.fromkeys(bevel, [('disabled', t.surface), ('!disabled', t.surface)]))
         if self._home_tabs_enabled:
             self._style_home_tabs(t, style)
+        fabric = t.control_fabric
         for name in ('Home.TEntry', 'Home.TCombobox'):
-            style.configure(name, background=t.surface, fieldbackground=t.surface,
-                            **dict.fromkeys(edges, t.surface))
-            style.map(name, **dict.fromkeys(edges, [('focus', t.focus), ('!focus', t.surface)]),
+            style.configure(name, background=fabric, fieldbackground=fabric, **dict.fromkeys(edges, fabric))
+            style.map(name, **dict.fromkeys(edges, [('focus', t.focus), ('!focus', fabric)]),
                       foreground=[('disabled', t.muted), ('!disabled', t.ink)],
-                      background=[('!disabled', t.surface), ('disabled', t.disabled)],
-                      fieldbackground=[('!disabled', t.surface), ('disabled', t.disabled)])
+                      background=[('!disabled', fabric), ('disabled', t.disabled)],
+                      fieldbackground=[('!disabled', fabric), ('disabled', t.disabled)])
 
     def home_notebook_style(self):
         """Opt in to rounded planner tabs and return the notebook style name."""
@@ -402,6 +413,10 @@ def home_backdrop(source, size):
     return result
 
 
+def _blend_colors(base, tint, amount):
+    return tuple(int(a + (b - a) * amount) for a, b in zip(ImageColor.getrgb(base), ImageColor.getrgb(tint)))
+
+
 def _luminance(rgb):
     def linear(v):
         v /= 255
@@ -418,7 +433,7 @@ def _button_colors(t, primary, state, *, glass):
         fill = {'active': t.primary_hover, 'pressed': t.primary_pressed}.get(state, t.accent)
     else:
         text = t.ink
-        fill = {'active': t.hover, 'pressed': t.pressed}.get(state, t.surface)
+        fill = {'active': t.hover, 'pressed': t.pressed}.get(state, t.control_fabric if glass else t.surface)
     # Black and white bound all possible art pixels, not just their average.
     fg = _luminance(ImageColor.getrgb(text))
     rgb = ImageColor.getrgb(fill)
@@ -529,6 +544,17 @@ class HomeGlass:
                 self._apply_ink(surface)
         self.schedule()
 
+    def _notebook_layout(self, slot):
+        # Tk moves its `client` element below the tab strip. Keep its geometry
+        # but make it transparent; the separate artwork element spans both areas.
+        registry = self.root._root().__dict__
+        if '_azur_notebook_client' not in registry:
+            empty = PhotoImage(master=self.root._root(), width=1, height=1)
+            self.style.element_create('AzurNotebookGeometry.client', 'image', empty, sticky='')
+            registry['_azur_notebook_client'] = empty
+        client = 'AzurNotebookGeometry.client'
+        return [(slot, {'sticky': 'nswe', 'children': [(client, {'sticky': 'nswe'})]})]
+
     def _apply_ink(self, surface):
         if surface.kind in ('button', 'toolbar_button'):
             _style_button(self.style, surface.style, self.palette, surface.primary, glass=self.translucent)
@@ -538,7 +564,8 @@ class HomeGlass:
             self.style.map(surface.style, foreground=[('disabled', t.muted), ('!disabled', t.ink)])
         elif surface.kind == 'label':
             t = self.palette
-            self.style.configure(surface.style, foreground=t.muted if surface.muted else t.ink)
+            self.style.configure(surface.style, foreground=t.muted if surface.muted else t.ink,
+                                 padding=(7, 3) if self.translucent else 0)
 
     def schedule(self, *_):
         if not self.closed and self.pending is None:
@@ -561,14 +588,17 @@ class HomeGlass:
             self.style.element_create(slot, 'image', images[('normal',)],
                                       *((*state, images[state]) for state in states[1:]), width=1, height=1)
             registry[slot] = images
-        target = f'{slot}.{base}'
+        target = f'{slot}.{original or base}' if kind == 'notebook' else f'{slot}.{base}'
         if is_button:
             layout = button_layout(theme_manager(self.root).native_button_layout, slot)
         elif kind == 'checkbutton':
             layout = self._checkbutton_layout(slot)
+        elif kind == 'notebook':
+            layout = self._notebook_layout(slot)
         elif base == 'TLabel':
-            # Paint the photo first, then let ttk lay out and draw the label.
-            layout = [(slot, {'sticky': 'nswe'}), ('Label.label', {'sticky': 'nswe'})]
+            # Paint the photo first, then inset native text from the local badge's edges.
+            layout = [(slot, {'sticky': 'nswe', 'children': [
+                ('Label.padding', {'sticky': 'nswe', 'children': [('Label.label', {'sticky': 'nswe'})]})]})]
         else:
             layout = [(slot, {'sticky': 'nswe'})]
         self.style.layout(target, layout)
@@ -672,13 +702,19 @@ class HomeGlass:
                                                     focused='focus' in spec, glass=self.translucent, clip=clip)
                         self._replace(photo, face)
                 else:
-                    radius = {'card': 16, 'panel': 9, 'field': 7}.get(kind)
+                    badge = self.translucent and kind in ('label', 'checkbutton')
+                    radius = 6 if badge else {'card': 16, 'panel': 9, 'field': 7}.get(kind)
                     if radius:
-                        if kind == 'card':
+                        if badge:
+                            # Only the text/control rectangle is tinted. The lightest and
+                            # darkest art pixels still contrast with both ink and muted ink.
+                            tint = _blend_colors(t.surface, t.line, .16)
+                            fill = Image.blend(tile, Image.new('RGB', tile.size, tint), .97)
+                        elif kind == 'card':
                             fill = self.frost.crop(box)
                         elif kind == 'field':
                             # Native inset controls share this exact surface color.
-                            fill = t.surface
+                            fill = t.control_fabric if self.translucent else t.surface
                         else:
                             fill = (Image.blend(tile, Image.new('RGB', (w, h), t.surface), .65)
                                     if self.translucent else t.paper)

@@ -7,7 +7,6 @@ from unittest.mock import Mock, patch, sentinel
 
 from PIL import Image, ImageColor
 
-import susu_ui
 import theme
 
 
@@ -48,9 +47,6 @@ class ThemeCoverLayoutTests(unittest.TestCase):
                                    if call.args == (name,))
                     self.assertEqual(mapping['background'], [('disabled', paper), ('!disabled', paper)])
 
-    def test_home_toolbar_reserves_separate_cells_for_all_four_actions(self):
-        self.assertEqual(tuple(susu_ui._toolbar_cells(4)), ((0, 0), (0, 1), (1, 0), (1, 1)))
-
     def test_glass_and_opaque_button_text_remains_readable_in_each_state(self):
         source = Image.new('RGB', (80, 30), '#000000')
         source.paste('#ffffff', (40, 0, 80, 30))
@@ -73,6 +69,14 @@ class ThemeCoverLayoutTests(unittest.TestCase):
                             for pixel in patches:
                                 dark, bright = sorted((luminance(pixel), luminance(ImageColor.getrgb(text))))
                                 self.assertGreaterEqual((bright + .05) / (dark + .05), 4.5)
+
+    def test_glass_secondary_controls_keep_a_tinted_face_even_on_white_art(self):
+        source = Image.new('RGB', (150, 28), 'white')
+        face, _ = theme.glass_button_face(source, theme.theme_for('a'), False, 'normal')
+        self.assertEqual(face.getpixel((0, 0)), (255, 255, 255))
+        red, green, blue = face.getpixel((75, 14))
+        self.assertLess(red, green)
+        self.assertLess(green, blue)
 
     def test_glass_focus_ring_does_not_repaint_the_text_area(self):
         source = Image.new('RGB', (80, 30), '#908070')
