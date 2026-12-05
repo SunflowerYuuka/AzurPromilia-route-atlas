@@ -257,11 +257,15 @@ def configure(parent, settings, save) -> tk.Toplevel:
 
     notebook.bind('<<NotebookTabChanged>>', on_diagnostics_tab_changed)
     status_after_id[0] = win.after(0, poll_diagnostics_status)
-    for row, key, label in ((6, 'experimental_boss', '实验：Boss 红/金边框遮罩（默认关闭）'),
-                            (7, 'experimental_egg', '实验：结构化闪烁蛋遮罩（默认关闭）'),
-                            (8, 'experimental_coarse', '实验：失锁后粗搜候选（默认关闭）')):
-        var = flag(key, settings.get(key, False) is True)
-        ttk.Checkbutton(diagnostics, text=label, variable=var).grid(row=row, column=0, columnspan=2, sticky='w', pady=2)
+    for row, key, label, available in (
+            (6, 'experimental_boss', '实验：Boss 遮罩（缺少参考模板，当前不可用）', False),
+            (7, 'experimental_egg', '实验：闪烁蛋遮罩（缺少参考模板和配对动量证据，当前不可用）', False),
+            (8, 'experimental_coarse', '实验：失锁后粗搜候选（仅快速定位，默认关闭）', True)):
+        var = flag(key, available and settings.get(key, False) is True)
+        checkbox = ttk.Checkbutton(diagnostics, text=label, variable=var)
+        if not available:
+            checkbox.state(['disabled'])
+        checkbox.grid(row=row, column=0, columnspan=2, sticky='w', pady=2)
     ttk.Button(diagnostics, text='打开日志目录', command=open_log_directory).grid(row=4, column=0, sticky='w')
 
     def cancel():

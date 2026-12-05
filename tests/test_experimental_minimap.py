@@ -59,6 +59,9 @@ class Masks(unittest.TestCase):
             obs=m.update(texture(9),sample_id=sample,captured_at=t,generation=gen,terrain_shift=shift)
             self.assertEqual(obs.outcomes[-1],('egg',want))
             self.assertEqual(obs.mask is not None,want=='held')
+            if want == 'held':
+                self.assertFalse(obs.mask[62, 46])
+                self.assertTrue(obs.mask[62, 37])
 
     def test_combined_mask_budget_fails_closed(self):
         from experimental_minimap import ExperimentalMasker, ExperimentFlags

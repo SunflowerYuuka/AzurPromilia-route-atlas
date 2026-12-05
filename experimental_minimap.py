@@ -14,6 +14,11 @@ class ExperimentFlags:
     def from_settings(cls, settings):
         return cls(settings.get('experimental_boss') is True, settings.get('experimental_egg') is True, settings.get('experimental_coarse') is True)
 
+def runtime_experiment_flags(settings, *, fast):
+    """Neither mask has a production reference; coarse search uses the fast tracker only."""
+    return ExperimentFlags(coarse=fast and settings.get('experimental_coarse') is True)
+
+
 @dataclass(frozen=True)
 class MaskObservation:
     mask: object | None
@@ -33,7 +38,6 @@ class ExperimentDiagnostic:
     generation: int | None = None
     captured_at: float | None = None
     candidate: tuple | None = None
-    trusted: tuple | None = None
     candidate_count: int = 0
 
 def _find_ring(rgb, reference=None):
@@ -104,7 +108,7 @@ class ExperimentalMasker:
                     valid=(support >= 8 and math.isfinite(residual) and residual <= 2.25
                            and math.isfinite(dx) and math.isfinite(dy) and math.hypot(dx,dy)<=24)
                 if independent and old[2]==generation and old[3]==f.shape and 0<dt<=.55 and valid:
-                    x,y,bw,bh=box;x,y=round(x-dx),round(y-dy);holes.append((max(0,x),max(0,y),min(w,x+bw),min(h,y+bh)));outcomes.append(('egg','held'))
+                    x,y,bw,bh=box;x,y=round(x+dx),round(y+dy);holes.append((max(0,x),max(0,y),min(w,x+bw),min(h,y+bh)));outcomes.append(('egg','held'))
                 else:outcomes.append(('egg','invalidated'));invalid_egg=True
                 self._bright=None
             else:outcomes.append(('egg','no_evidence'))

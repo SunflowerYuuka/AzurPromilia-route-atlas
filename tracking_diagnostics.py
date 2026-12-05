@@ -1,16 +1,17 @@
 """Bounded, local-only diagnostic sessions. Only explicit tracking fields are serialized."""
 from dataclasses import dataclass
-from datetime import datetime, timezone
 import io
 import json
 import math
-import multiprocessing
-import os
 from pathlib import Path
 import queue
 import threading
 import time
 import uuid
+
+DIAGNOSTIC_VERSION = '0.2.5-local1'
+CAPTURE_MODES = frozenset({'fixed', 'foreground_compat', 'replay'})
+EXPERIMENT_KEYS = ('experimental_boss', 'experimental_egg', 'experimental_coarse')
 
 MAX_SESSIONS = 16
 MAX_JSONL = 4 * 1024 * 1024
@@ -24,9 +25,10 @@ LOCK_INIT_TIMEOUT = 2.0
 EVENTS = frozenset({'no_frame', 'search_failed', 'rejected', 'locked', 'lost', 'mask_hit', 'coarse_candidate', 'verification', 'motion_veto', 'timeout', 'no_candidate', 'proposal'})
 STAGES = EVENTS | {'mask', 'mask_hit', 'mask_ignored', 'verify_current', 'verify_second', 'motion_veto', 'timeout', 'no_candidate', 'duplicate', 'proposal', 'search_started', 'rejected', ''}
 KEY_EVENTS = EVENTS - {'no_frame'}
-REASONS = frozenset({'', 'timeout', 'stale', 'invalid', 'insufficient_evidence', 'motion_conflict', 'no_candidate', 'candidate', 'proposal', 'rejected', 'budget', 'duplicate', 'pending_recheck', 'mask_rejected'})
+REASONS = frozenset({'', 'timeout', 'stale', 'invalid', 'insufficient_evidence', 'motion_conflict', 'no_candidate', 'candidate', 'proposal', 'rejected', 'budget', 'duplicate', 'pending_recheck', 'mask_rejected', 'correlation_failed'})
 BACKENDS = frozenset({'', 'window', 'screen', 'replay'})
-SOURCES = frozenset({'', 'candidate', 'sift', 'loftr', 'dense', 'coarse'})
+SOURCES = frozenset({'', 'candidate', 'sift', 'loftr', 'dense', 'coarse', 'standard',
+                     'none', 'local', 'relock', 'boss', 'egg', 'mask'})
 
 
 @dataclass(frozen=True)
@@ -115,17 +117,24 @@ def _reserve(root, session_id):
 
 
 class DiagnosticSession:
-    def __init__(self, root, *, flags, screenshots=True, coordinates=True, writer_hook=None):
+    def __init__(self, root, *, flags, screenshots=True, coordinates=True, writer_hook=None, capture_mode=None):
         self.root = Path(root)
-        self.flags = {k: bool(flags.get(k)) for k in ('experimental_boss', 'experimental_egg', 'experimental_coarse')}
+        self.flags = {key: flags.get(key) is True for key in EXPERIMENT_KEYS}
         self.enabled = any(self.flags.values()) or bool(flags.get('record_diagnostics'))
         self.screenshots = bool(screenshots and flags.get('diagnostic_screenshots', True))
         self.coordinates = bool(coordinates and flags.get('diagnostic_coordinates', True))
+        self.metadata = {
+            'record_type': 'session',
+            'version': DIAGNOSTIC_VERSION,
+            'capture_mode': capture_mode if isinstance(capture_mode, str) and capture_mode in CAPTURE_MODES else 'unknown',
+            'flags': self.flags.copy(),
+        }
         self.errors = queue.Queue(maxsize=1)
         self.q = queue.Queue(maxsize=QUEUE_SIZE)
         self.stop = threading.Event()
         self.writer_hook = writer_hook
         self._writer_failed = False
+        self._emit_lock = threading.Lock()
         self._drops = 0
         self._started_at = time.monotonic()
         self._last = {}
@@ -178,8 +187,8 @@ class DiagnosticSession:
         count = event.candidate_count if isinstance(event.candidate_count, int) and not isinstance(event.candidate_count, bool) and 0 <= event.candidate_count <= 1000 else None
         if elapsed is None or (event.capture_ms is not None and capture_ms is None) or (event.generation is not None and generation is None) or (event.candidate_count is not None and count is None):
             return False
-        row = {'event': event.event, 'elapsed_ms': round(time.monotonic() - self._started_at, 3),
-               'capture_ms': capture_ms, 'sample_id': event.sample_id, 'stage': event.stage,
+        row = {'event': event.event, 'elapsed_ms': round((time.monotonic() - self._started_at) * 1000, 3),
+               'captured_at': event.captured_at, 'capture_ms': capture_ms, 'sample_id': event.sample_id, 'stage': event.stage,
                'reason': event.reason, 'backend': event.backend, 'generation': generation, 'source': event.source,
                'candidate_count': count}
         for field in ('scores', 'timings_ms'):
@@ -204,22 +213,25 @@ class DiagnosticSession:
         encoded = (json.dumps(row, ensure_ascii=True, allow_nan=False, separators=(',', ':')) + '\n').encode('ascii')
         if len(encoded) > MAX_EVENT_BYTES:
             return False
-        now = time.monotonic()
-        key = (event.event, event.stage)
-        if key in self._last and now - self._last[key] < 1 and event.event not in KEY_EVENTS:
-            self._drops += 1
-            return False
-        self._last[key] = now
-        if crop is not None and now - self._last.get('_image', 0) < 1:
-            crop = None
-        try:
-            self.q.put_nowait((row, crop if self.screenshots else None))
+        with self._emit_lock:
+            if self.stop.is_set():
+                return False
+            now = time.monotonic()
+            key = (event.event, event.stage)
+            if key in self._last and now - self._last[key] < 1 and event.event not in KEY_EVENTS:
+                self._drops += 1
+                return False
+            if crop is not None and now - self._last.get('_image', -math.inf) < 1:
+                crop = None
+            try:
+                self.q.put_nowait((row, crop))
+            except queue.Full:
+                self._drops += 1
+                return False
+            self._last[key] = now
             if crop is not None:
                 self._last['_image'] = now
             return True
-        except queue.Full:
-            self._drops += 1
-            return False
 
     def _run(self):
         try:
@@ -239,15 +251,17 @@ class DiagnosticSession:
             self._reserved = True
             self._started.set()
             log = self.path / 'events.jsonl'
+            header = (json.dumps(self.metadata, ensure_ascii=True, allow_nan=False, separators=(',', ':')) + '\n').encode('ascii')
             used = image_bytes = image_count = 0
             while not self.stop.is_set() or not self.q.empty():
                 try:
                     row, crop = self.q.get(timeout=.05)
                 except queue.Empty:
                     continue
-                if self._drops:
-                    row['dropped_events'] = self._drops
-                    self._drops = 0
+                with self._emit_lock:
+                    if self._drops:
+                        row['dropped_events'] = self._drops
+                        self._drops = 0
                 if crop is not None:
                     from PIL import Image
                     out = io.BytesIO()
@@ -262,12 +276,13 @@ class DiagnosticSession:
                     image_count += 1
                     image_bytes += len(image)
                 encoded = (json.dumps(row, ensure_ascii=True, allow_nan=False, separators=(',', ':')) + '\n').encode('ascii')
-                if len(encoded) > MAX_EVENT_BYTES or used + len(encoded) > MAX_JSONL:
+                payload = encoded if used else header + encoded
+                if len(encoded) > MAX_EVENT_BYTES or used + len(payload) > MAX_JSONL:
                     self._fail(OSError('JSONL limit reached; collection stopped'))
                     break
                 with log.open('ab') as stream:
-                    stream.write(encoded)
-                used += len(encoded)
+                    stream.write(payload)
+                used += len(payload)
                 if used >= MAX_JSONL or image_count >= MAX_IMAGE_COUNT or image_bytes >= MAX_IMAGES:
                     self._fail(OSError('session limit reached; collection stopped'))
         except Exception as exc:
@@ -276,5 +291,6 @@ class DiagnosticSession:
 
     def close(self, timeout=.25):
         if self.enabled:
-            self.stop.set()
+            with self._emit_lock:
+                self.stop.set()
             self.worker.join(max(0, timeout))

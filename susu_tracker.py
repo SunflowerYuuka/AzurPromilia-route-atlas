@@ -236,23 +236,18 @@ class TrackingStage(StrEnum):
 
 class FastSusuTracker:
     """The capture loop owns trust; the single background job only proposes."""
-    def __init__(self, local, search, pool=None, *, prepare=None, diagnostic_observer=None, coarse_search=None):
+    def __init__(self, local, search, pool=None, *, prepare=None, coarse_search=None):
         self.local, self.search = local, search
-        self.diagnostic_observer = diagnostic_observer
         self.coarse_search = coarse_search
         self.coarse_enabled = False
         self.coarse_next_search = -math.inf
-        self.coarse_phase = False
         self.coarse_sample = ''
         self.coarse_generation = None
-        self.coarse_captured_at = None
         self.coarse_origin_sample = ''
         self.coarse_query_time = None
         self.origin_sample = ''
         self.origin_generation = None
-        self.origin_captured_at = None
-        self.notes = []
-        self.diagnostic_history = []
+        self.notes = []  # Only the current update, drained by the capture worker.
         self.last_proposal_source = 'standard'
         self.current_sample = ''
         self.current_generation = None
@@ -278,16 +273,17 @@ class FastSusuTracker:
         self.coarse_enabled = coarse_enabled is True
         if coarse_search is not None:
             self.coarse_search = coarse_search
+        elif self.coarse_enabled and self.coarse_search is None:
+            self.coarse_search = CoarseTerrain(self.local)
 
-    def _diagnose(self, phase, reason='', source='none', votes=0, candidate=None, trusted=None, sample='', generation=None, captured_at=None):
-        note = ExperimentDiagnostic(phase, reason, source, str(sample), generation, captured_at, candidate, trusted, votes)
-        self.notes.append(note)
-        self.diagnostic_history.append(note)
-        self.last_stage = phase
-        if self.diagnostic_observer is not None:
-            self.diagnostic_observer({'stage': phase, 'reason': reason, 'source': source, 'candidate_count': votes,
-                'candidate_xy': candidate, 'trusted_xy': trusted, 'sample': str(sample), 'generation': generation,
-                'captured_at': captured_at, 'motion_veto': phase == 'motion_veto', 'timeout': phase == 'timeout'})
+    def _diagnose(self, phase, reason='', source='none', votes=0, candidate=None, sample='', generation=None, captured_at=None):
+        self.notes.append(ExperimentDiagnostic(phase, reason, source, str(sample), generation,
+                                               captured_at, candidate, candidate_count=votes))
+
+    def pop_diagnostics(self):
+        pending = tuple(self.notes)
+        self.notes.clear()
+        return pending
 
     def close(self):
         self.pool.shutdown(wait=False, cancel_futures=True)
@@ -303,12 +299,12 @@ class FastSusuTracker:
         self.position, self.scale, self.last_good = xy, scale, t
         self.last_method = method
         self.last_stage = TrackingStage.LOCKED
-        self._diagnose('locked', '', method, votes, trusted=xy, sample=self.current_sample, generation=self.current_generation, captured_at=t)
         self.pending = None
         return xy, True, votes
 
     def update(self, rgb, captured_at, *, validate=None, terrain_mask=None, allow_raw_fallback=False, diagnostic_sample='', generation=None):
         frame, t = np.asarray(rgb), float(captured_at)
+        self.notes.clear()
         self.current_sample, self.current_generation = str(diagnostic_sample), generation
         self.last_method = 'none'
         if (not math.isfinite(t) or frame.dtype != np.uint8 or frame.ndim != 3
@@ -346,7 +342,7 @@ class FastSusuTracker:
                     return result
         outcome = None  # A completed attempt takes precedence over its newly queued retry.
         if self.pending is not None:
-            anchor, scale, votes, seen = self.pending
+            anchor, scale, votes, seen, sample, sample_generation = self.pending
             self.pending = None
             if 0 < t - seen <= .8:
                 outcome = TrackingStage.REJECTED
@@ -359,45 +355,43 @@ class FastSusuTracker:
                         return result
             else:
                 outcome = TrackingStage.EXPIRED
-                self._diagnose('timeout', 'timeout', self.last_proposal_source, sample=self.current_sample,
-                               generation=generation, captured_at=t)
+                self._diagnose('timeout', 'timeout', self.last_proposal_source, sample=sample,
+                               generation=sample_generation, captured_at=seen)
         if self.job is not None and self.job[0].done():
-            future, epoch, seen = self.job
+            future, epoch, seen, source = self.job
             self.job = None
+            origin = (self.coarse_sample, self.coarse_generation) if source == 'coarse' else (self.origin_sample, self.origin_generation)
             if epoch == self.epoch and 0 < t - seen <= 2:
                 try:
                     xy, scale, votes = future.result()
                 except Exception:
                     logging.getLogger(__name__).exception('Background map search failed')
                     outcome = outcome or TrackingStage.SEARCH_FAILED
+                    self._diagnose('search_failed', source=source, sample=origin[0], generation=origin[1], captured_at=seen)
                 else:
                     if xy is None:
                         outcome = outcome or TrackingStage.NO_CANDIDATE
-                        self._diagnose('no_candidate', 'no_candidate', self.last_proposal_source, sample=self.current_sample,
-                                       generation=generation, captured_at=t)
-                        self.coarse_sample, self.coarse_generation, self.coarse_captured_at = self.origin_sample, self.origin_generation, self.origin_captured_at
-                        if self.coarse_enabled and self.coarse_search is not None and t >= self.coarse_next_search and (mask is None or mask.all()):
+                        self._diagnose('no_candidate', 'no_candidate', source, sample=origin[0],
+                                       generation=origin[1], captured_at=seen)
+                        if (source == 'standard' and self.coarse_enabled and self.coarse_search is not None
+                                and t >= self.coarse_next_search and (mask is None or mask.all())):
                             self.coarse_next_search = t + 1.0
-                            self.coarse_phase = True
-                            self.coarse_origin_sample = self.origin_sample
-                            self.coarse_sample, self.coarse_generation, self.coarse_captured_at = str(diagnostic_sample), generation, t
+                            self.coarse_origin_sample = origin[0]
+                            self.coarse_sample, self.coarse_generation = str(diagnostic_sample), generation
                             self.coarse_query_time = t
-                            self.job = self.pool.submit(self.coarse_search, frame.copy()), epoch, t
+                            self._diagnose('search_started', source='coarse', sample=self.coarse_sample,
+                                           generation=generation, captured_at=t)
+                            self.job = self.pool.submit(self.coarse_search, frame.copy()), epoch, t, 'coarse'
                     else:
-                        source = 'coarse' if self.coarse_phase else 'standard'
-                        self.coarse_phase = False
                         self.last_proposal_source = source
                         if source == 'coarse':
-                            self.current_sample, self.current_generation = self.coarse_sample, self.coarse_generation
                             self._diagnose('coarse_candidate', 'proposal', source, votes, xy,
-                                           sample=self.coarse_sample, generation=self.coarse_generation,
-                                           captured_at=self.coarse_captured_at)
-                            self.current_sample, self.current_generation = str(diagnostic_sample), generation
+                                           sample=origin[0], generation=origin[1], captured_at=seen)
                         self._diagnose('verify_current', 'candidate', source, votes, xy,
                                        sample=self.current_sample, generation=generation, captured_at=t)
                         current = self.local.match(canonical, xy, scale, min(64., 12+40*(t-seen)), mask)
                         if current is not None:
-                            self.pending = current, scale, votes, t
+                            self.pending = current, scale, votes, t, self.current_sample, generation
                             self.last_stage = TrackingStage.SEARCHING
                             return self.position, False, votes
                         outcome = TrackingStage.REJECTED
@@ -405,8 +399,8 @@ class FastSusuTracker:
                                        sample=self.current_sample, generation=generation, captured_at=t)
             elif epoch == self.epoch:
                 outcome = outcome or TrackingStage.EXPIRED
-                self._diagnose('timeout', 'timeout', self.last_proposal_source, sample=self.current_sample,
-                               generation=generation, captured_at=t)
+                self._diagnose('timeout', 'timeout', source, sample=origin[0],
+                               generation=origin[1], captured_at=seen)
         if self.warming is not None:
             if not self.warming.done():
                 self.last_stage = TrackingStage.INDEXING
@@ -420,10 +414,10 @@ class FastSusuTracker:
             self.warming = None
         if (self.job is None and t >= self.next_search
                 and (mask is None or mask.all() or (allow_raw_fallback and enough_terrain(mask)))):
-            self.origin_sample, self.origin_generation, self.origin_captured_at = str(diagnostic_sample), generation, t
-            self.diagnostic_history.append(ExperimentDiagnostic('search_started', 'standard_search', 'standard',
-                self.origin_sample, generation, t))
-            self.job = self.pool.submit(self.search, frame.copy()), self.epoch, t
+            self.origin_sample, self.origin_generation = str(diagnostic_sample), generation
+            self._diagnose('search_started', source='standard', sample=self.origin_sample,
+                           generation=generation, captured_at=t)
+            self.job = self.pool.submit(self.search, frame.copy()), self.epoch, t, 'standard'
             self.next_search = t + .5
         searching = self.job is not None and self.job[1] == self.epoch
         self.last_stage = outcome or (TrackingStage.SEARCHING if searching else TrackingStage.WAITING)

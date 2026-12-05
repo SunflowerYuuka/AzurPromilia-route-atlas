@@ -165,6 +165,24 @@ class ThemedSettingsTests(unittest.TestCase):
                   if 'textvariable' in w.options]
         return fields[position]
 
+    def test_unavailable_masks_cannot_be_enabled_even_with_legacy_preferences(self):
+        self.settings.update(experimental_boss=True, experimental_egg=True)
+        win = self.open()
+        page = self.notebook(win).pages['定位诊断']
+        masks = [widget for widget in self.descendants(page) if '当前不可用' in widget.options.get('text', '')]
+        self.assertEqual(len(masks), 2)
+        for widget in masks:
+            self.assertFalse(widget.options['variable'].get())
+            widget.invoke()
+            self.assertFalse(widget.options['variable'].get())
+        coarse = next(widget for widget in self.descendants(page) if '粗搜候选' in widget.options.get('text', ''))
+        self.assertFalse(coarse.options['variable'].get())
+        coarse.invoke()
+        self.control(win, '保存').invoke()
+        self.assertFalse(self.settings['experimental_boss'])
+        self.assertFalse(self.settings['experimental_egg'])
+        self.assertTrue(self.settings['experimental_coarse'])
+
     def test_preview_cancel_and_window_close_do_not_persist(self):
         for theme_id, title in [('b', '星空观测终端'), ('c', '奇波贴纸旅记')]:
             with self.subTest(theme=theme_id):

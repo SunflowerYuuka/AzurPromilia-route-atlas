@@ -24,8 +24,8 @@ class DiagnosticTests(unittest.TestCase):
             event = DiagnosticEvent(event='locked', elapsed_ms=37.5, sample_id='1', capture_ms=37.5)
             self.assertTrue(session.emit(event))
             session.close()
-            row = json.loads(next(Path(tmp).rglob('*.jsonl')).read_text('utf-8'))
-            self.assertEqual(row['elapsed_ms'], 2.5)
+            row = [json.loads(line) for line in next(Path(tmp).rglob('*.jsonl')).read_text('utf-8').splitlines()][-1]
+            self.assertEqual(row['elapsed_ms'], 2500.0)
             self.assertEqual(row['capture_ms'], 37.5)
 
     def test_screenshots_false_does_not_drop_numeric_event(self):
@@ -34,7 +34,7 @@ class DiagnosticTests(unittest.TestCase):
             accepted = session.emit(DiagnosticEvent(event='lost', elapsed_ms=3, sample_id='1', candidate_count=2))
             session.close()
             self.assertTrue(accepted)
-            row = json.loads(next(Path(tmp).rglob('*.jsonl')).read_text('utf-8'))
+            row = [json.loads(line) for line in next(Path(tmp).rglob('*.jsonl')).read_text('utf-8').splitlines()][-1]
             self.assertEqual(row['candidate_count'], 2)
             self.assertNotIn('image_file', row)
 
@@ -51,7 +51,7 @@ class DiagnosticTests(unittest.TestCase):
             session = DiagnosticSession(Path(tmp), flags={'record_diagnostics': True})
             self.assertTrue(session.emit(DiagnosticEvent(event='locked', elapsed_ms=5, sample_id='1', candidate_xy=(1.5, 2))))
             session.close()
-            row = json.loads(next(Path(tmp).rglob('*.jsonl')).read_text('utf-8'))
+            row = [json.loads(line) for line in next(Path(tmp).rglob('*.jsonl')).read_text('utf-8').splitlines()][-1]
             self.assertEqual(row['candidate_xy'], [1.5, 2])
             self.assertNotIn('trusted_xy', row)
 
@@ -64,7 +64,7 @@ class DiagnosticTests(unittest.TestCase):
                                     captured_at=10)
             self.assertTrue(session.emit(event, crop=crop))
             session.close()
-            row = json.loads(next(Path(tmp).rglob('*.jsonl')).read_text('utf-8'))
+            row = [json.loads(line) for line in next(Path(tmp).rglob('*.jsonl')).read_text('utf-8').splitlines()][-1]
             self.assertNotIn('image_file', row)
             self.assertFalse(list(Path(tmp).rglob('*.jpg')))
 
@@ -75,7 +75,7 @@ class DiagnosticTests(unittest.TestCase):
             event=DiagnosticEvent(event='lost',elapsed_ms=2.0,sample_id='4',backend='screen',captured_at=None)
             self.assertTrue(session.emit(event,crop=crop))
             session.close()
-            row=json.loads(next(Path(tmp).rglob('*.jsonl')).read_text('utf-8'))
+            row=[json.loads(line) for line in next(Path(tmp).rglob('*.jsonl')).read_text('utf-8').splitlines()][-1]
             self.assertNotIn('image_file',row)
 
     def test_matching_crop_becomes_jpeg_with_same_sample_id(self):
@@ -87,7 +87,7 @@ class DiagnosticTests(unittest.TestCase):
                                     captured_at=75.5)
             self.assertTrue(session.emit(event, crop=crop))
             session.close()
-            row = json.loads(next(Path(tmp).rglob('*.jsonl')).read_text('utf-8'))
+            row = [json.loads(line) for line in next(Path(tmp).rglob('*.jsonl')).read_text('utf-8').splitlines()][-1]
             from PIL import Image
             with Image.open(next(Path(tmp).rglob('*.jpg'))) as image:
                 self.assertEqual(image.format, 'JPEG')
