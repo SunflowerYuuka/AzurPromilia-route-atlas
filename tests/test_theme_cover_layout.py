@@ -100,6 +100,140 @@ class ThemeCoverLayoutTests(unittest.TestCase):
                 self.assertEqual(painted.size, size)
                 self.assertEqual(tuple(painted.getpixel(p) for p in ((0, 0), (w-1, 0), (0, h-1), (w-1, h-1))), colors)
 
+    def _planner_glass(self, palette, background, *, planner):
+        # Only the Tk boundary is replaced; HomeGlass emits real style inputs and PPM pixels.
+        root = Mock(winfo_ismapped=lambda: True, winfo_width=lambda: 80, winfo_height=lambda: 32,
+                    winfo_rootx=lambda: 100, winfo_rooty=lambda: 150)
+        root._root.return_value = SimpleNamespace(_azur_open_homes={0} if planner == 'susu' else set())
+        style = Mock(spec=theme.ttk.Style)
+        padding = ('Button.padding', {'sticky': 'nswe', 'children': [('Button.label', {'sticky': 'nswe'})]})
+        native = [('Button.border', {'border': 1, 'sticky': 'nswe', 'children': [
+            ('Button.focus', {'sticky': 'nswe', 'children': [padding]})]})]
+        manager = SimpleNamespace(current=palette, native_button_layout=native,
+                                  bind=lambda widget, apply: apply(palette))
+        with (patch.object(theme, 'theme_manager', return_value=manager),
+              patch.object(theme.ttk, 'Style', return_value=style),
+              patch.object(theme, 'PhotoImage', side_effect=lambda **_: Mock()),
+              patch.object(theme.Image, 'open', return_value=Image.new('RGB', (80, 32), background))):
+            glass = theme.HomeGlass(root, Path(__file__).with_name('synthetic-art-only'))
+            cases = [('label', 'TLabel', ''), ('label', 'TLabel', 'Muted.TLabel'),
+                     ('button', 'TButton', ''), ('toolbar_button', 'TButton', ''),
+                     ('button', 'TButton', 'Accent.TButton')]
+            for kind, base, original in cases:
+                widget = Mock(master=root, winfo_class=lambda base=base: base,
+                              cget=lambda *_, original=original: original, winfo_exists=lambda: True,
+                              winfo_ismapped=lambda: True, winfo_width=lambda: 50, winfo_height=lambda: 24,
+                              winfo_rootx=lambda: 110, winfo_rooty=lambda: 154)
+                glass.add(widget, kind)
+            glass.paint()
+        return glass.surfaces, style, padding
+
+    @staticmethod
+    def _pixels(photo):
+        with Image.open(BytesIO(photo.configure.call_args.kwargs['data'])) as image:
+            return image.copy()
+
+    def test_planner_labels_status_and_normal_buttons_share_tint_and_primary_opacity(self):
+        def luminance(rgb):
+            channels = [v / 255 for v in rgb]
+            return sum(w * (v / 12.92 if v <= .04045 else ((v + .055) / 1.055) ** 2.4)
+                       for w, v in zip((.2126, .7152, .0722), channels))
+
+        for theme_id in 'abcd':
+            for planner in ('legacy', 'susu'):
+                interiors = []
+                for ground in ('black', 'white'):
+                    with self.subTest(theme=theme_id, planner=planner, art=ground):
+                        surfaces, style, _ = self._planner_glass(theme.theme_for(theme_id), ground, planner=planner)
+                        tints = []
+                        faces = [self._pixels(surface.images[('normal',)]) for surface in surfaces]
+                        for surface, face in zip(surfaces, faces):
+                            pixel = face.getpixel((25, 12))
+                            tints.append(pixel)
+                            ink = next(call.kwargs['foreground'] for call in style.configure.call_args_list
+                                       if call.args == (surface.style,))
+                            self.assertRegex(ink, r'^#[0-9a-fA-F]{6}$')
+                            dark, bright = sorted((luminance(pixel), luminance(ImageColor.getrgb(ink))))
+                            self.assertGreaterEqual((bright + .05) / (dark + .05), 4.5)
+                        interiors.append(tints)
+                        self.assertTrue(all(face.tobytes() == faces[0].tobytes() for face in faces[1:4]))
+                        self.assertNotEqual(tints[0], tints[4], 'primary emphasis must come from color')
+                if len(interiors) == 2:
+                    black, white = interiors
+                    art_spans = [tuple(hi - lo for lo, hi in zip(a, b)) for a, b in zip(black, white)]
+                    span = art_spans[0]
+                    self.assertGreater(min(span), 0, 'art must remain visible')
+                    self.assertTrue(all(abs(component - span[0]) <= 1
+                                        for spans in art_spans for component in spans))
+
+    def test_planner_press_keeps_rim_and_content_geometry_fixed(self):
+        for theme_id in 'abcd':
+            with self.subTest(theme=theme_id):
+                surfaces, style, padding = self._planner_glass(theme.theme_for(theme_id), '#908070', planner='legacy')
+                for surface in surfaces[2:]:
+                    layout = next(call.args[1] for call in style.layout.call_args_list if call.args[0] == surface.style)
+                    self.assertEqual(layout[0][1], {'sticky': 'nswe', 'children': [padding]})
+                    options = next(call.kwargs for call in style.configure.call_args_list if call.args == (surface.style,))
+                    self.assertEqual({k: options.get(k) for k in ('borderwidth', 'relief', 'shiftrelief')},
+                                     {'borderwidth': 0, 'relief': 'flat', 'shiftrelief': 0})
+                    element = next(call.kwargs for call in style.element_create.call_args_list
+                                   if call.args[0] == layout[0][0])
+                    self.assertEqual({k: element.get(k) for k in ('width', 'height', 'sticky', 'padding')},
+                                     {'width': 1, 'height': 1, 'sticky': 'nswe', 'padding': 0})
+                    faces = [self._pixels(surface.images[(state,)]) for state in ('normal', 'active', 'pressed')]
+                    self.assertEqual([face.size for face in faces], [(50, 24)] * 3)
+                    for point in ((25, 0), (25, 23), (0, 12), (49, 12), (0, 0), (49, 23)):
+                        self.assertEqual([face.getpixel(point) for face in faces], [faces[0].getpixel(point)] * 3)
+                    self.assertNotEqual(faces[1].getpixel((25, 12)), faces[2].getpixel((25, 12)))
+
+    def test_planner_mouse_focus_does_not_select_the_keyboard_ring(self):
+        surfaces, style, _ = self._planner_glass(theme.theme_for('a'), '#908070', planner='susu')
+        surface = surfaces[2]
+        bindings = {call.args[0]: call.args[1] for call in surface.widget.bind.call_args_list}
+        layout = next(call.args[1] for call in style.layout.call_args_list if call.args[0] == surface.style)
+        face_args = next(call.args for call in style.element_create.call_args_list if call.args[0] == layout[0][0])
+        states = set()
+
+        # Tk applies the first matching image map entry. Native TButton changes
+        # focus/pressed itself; only the new visibility marker comes from our code.
+        def select(*native):
+            flags = states | set(native)
+            for *spec, image in face_args[3:]:
+                if all((flag[1:] not in flags) if flag.startswith('!') else (flag in flags) for flag in spec):
+                    return self._pixels(image)
+            return self._pixels(face_args[2])
+
+        def change(requested):
+            for flag in requested:
+                states.discard(flag[1:]) if flag.startswith('!') else states.add(flag)
+
+        surface.widget.instate.side_effect = lambda flags: all(flag[1:] not in states for flag in flags)
+        surface.widget.state.side_effect = change
+        event = SimpleNamespace(widget=surface.widget)
+        self.assertIn('<Button-1>', bindings)
+        unfocused = select('active')
+        self.assertNotEqual(select('active', 'focus').tobytes(), unfocused.tobytes())
+        self.assertIsNone(bindings['<Button-1>'](event), 'native class binding must still run')
+        self.assertEqual(select('active', 'focus', 'pressed').tobytes(), select('active', 'pressed').tobytes())
+        self.assertEqual(select('active', 'focus').tobytes(), unfocused.tobytes())
+        self.assertIsNone(bindings['<<TraverseIn>>'](event))
+        keyed = select('active', 'focus')
+        self.assertNotEqual(keyed.getpixel((25, 0)), unfocused.getpixel((25, 0)))
+        self.assertEqual(keyed.getpixel((25, 1)), unfocused.getpixel((25, 1)))
+        self.assertEqual(keyed.getpixel((25, 12)), unfocused.getpixel((25, 12)))
+        bindings['<Button-1>'](event)
+        self.assertIsNone(bindings['<KeyPress>'](event), 'Space still reaches TButton')
+        self.assertEqual(select('active', 'focus').tobytes(), keyed.tobytes())
+        bindings['<Button-1>'](event)
+        # A dialog or window switch can temporarily remove actual focus. Its
+        # restoration is not fresh keyboard traversal and must not show a ring.
+        for sequence in ('<FocusOut>', '<FocusIn>'):
+            if sequence in bindings:
+                bindings[sequence](event)
+        self.assertEqual(select('active', 'focus').tobytes(), unfocused.tobytes())
+        bindings['<<TraverseIn>>'](event)
+        self.assertEqual(select('active', 'focus').tobytes(), keyed.tobytes())
+
     def test_home_glass_recycles_tcl_images_and_does_not_remap_text_on_resize(self):
         root = Mock(winfo_ismapped=lambda: True, winfo_width=lambda: 80, winfo_height=lambda: 32,
                     winfo_rootx=lambda: 100, winfo_rooty=lambda: 150)

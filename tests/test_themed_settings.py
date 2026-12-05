@@ -1,5 +1,6 @@
 """Exercise real settings commands with Tcl variables and no graphical Tk widgets."""
 import json
+import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import tkinter as tk
@@ -136,6 +137,7 @@ class ThemedSettingsTests(unittest.TestCase):
         self.enterContext(patch.object(settings_ui, 'ttk', SimpleNamespace(**widget_types)))
         self.enterContext(patch.object(settings_ui, 'tk', SimpleNamespace(
             Toplevel=Widget,
+            TclError=tk.TclError,
             StringVar=lambda **kw: tk.StringVar(self.interpreter, value=kw['value']),
             BooleanVar=lambda **kw: tk.BooleanVar(self.interpreter, value=kw['value']),
         )))
@@ -168,7 +170,7 @@ class ThemedSettingsTests(unittest.TestCase):
     def test_unavailable_masks_cannot_be_enabled_even_with_legacy_preferences(self):
         self.settings.update(experimental_boss=True, experimental_egg=True)
         win = self.open()
-        page = self.notebook(win).pages['定位诊断']
+        page = self.notebook(win).pages['开发者模式']
         masks = [widget for widget in self.descendants(page) if '当前不可用' in widget.options.get('text', '')]
         self.assertEqual(len(masks), 2)
         for widget in masks:
@@ -206,7 +208,7 @@ class ThemedSettingsTests(unittest.TestCase):
         win = App.configure(app, home)
         self.assertIsNotNone(win, 'App.configure must retain and return the dialog')
         notebook = self.notebook(win)
-        self.assertEqual(list(notebook.pages), ['外观', '取景与定位', '快捷键', '提示音', '定位诊断'])
+        self.assertEqual(list(notebook.pages), ['外观', '取景与定位', '快捷键', '提示音', '开发者模式'])
         footer = self.control(win, '保存').parent
         # The packer must reserve footer space before laying out shrinkable content.
         self.assertLess(win.pack_order.index(footer), win.pack_order.index(notebook))
@@ -323,6 +325,151 @@ class ThemedSettingsTests(unittest.TestCase):
         self.assertEqual(self.settings['capture_mode'], 'foreground_compat')
         self.assertIs(self.settings['experimental_reacquire'], True)
 
+    def test_developer_page_owns_diagnostics_experiments_and_both_log_entries(self):
+        win = self.open()
+        notebook = self.notebook(win)
+        developer = notebook.pages.get('开发者模式')
+        self.assertIsNotNone(developer, 'Developer Mode must replace the diagnostics-only category')
+        for text in ('记录定位诊断', '保存关键事件小地图裁图', '保存候选与可信坐标',
+                     'Boss 遮罩', '闪烁蛋遮罩', '粗搜候选', '打开日志目录', '打开错误日志目录',
+                     '导出定位问题报告'):
+            matches = [widget for widget in self.descendants(win) if text in widget.options.get('text', '')]
+            self.assertEqual(len(matches), 1, text)
+            self.assertIs(matches[0].parent, developer, text)
+        self.assertIs(self.control(win, '窗口标题筛选（不绑定）').parent, notebook.pages['取景与定位'])
+        self.assertIs(self.control(win, '完成').parent, notebook.pages['快捷键'])
+        self.assertIs(self.control(win, '固定窗口取景（默认）').parent, notebook.pages['取景与定位'])
+        self.assertTrue(any('实机导航' in w.options.get('text', '') for w in self.descendants(developer)))
+
+    def test_raw_log_access_never_launches_a_non_directory(self):
+        self.settings['_diagnostics_directory'] = 'not-a-directory'
+        with (patch.object(settings_ui.os, 'name', 'nt'),
+              patch.object(settings_ui.os, 'startfile', create=True) as launch,
+              patch.object(Path, 'is_dir', return_value=False),
+              patch.object(settings_ui.messagebox, 'showinfo') as info):
+            win = self.open()
+            self.control(win, '打开日志目录').invoke()
+            launch.assert_not_called()
+            info.assert_called_once()
+
+    def test_raw_log_directory_is_opened_in_explorer_only_on_click(self):
+        self.settings['_diagnostics_directory'] = 'logs'
+        with (patch.object(settings_ui.os, 'name', 'nt'),
+              patch.object(settings_ui.os, 'startfile', create=True) as launch,
+              patch.object(Path, 'is_dir', return_value=True)):
+            win = self.open()
+            launch.assert_not_called()
+            self.control(win, '打开日志目录').invoke()
+            launch.assert_called_once_with('logs', 'explore')
+
+    def test_open_error_logs_is_explicit_and_independent_of_diagnostics(self):
+        with (patch('error_log.open_log_directory', side_effect=[False, True]) as open_logs,
+              patch.object(settings_ui.messagebox, 'showinfo') as info):
+            win = self.open()
+            open_logs.assert_not_called()
+            self.control(win, '打开错误日志目录').invoke()
+            self.assertIn('暂', info.call_args.args[1])
+            self.control(win, '打开错误日志目录').invoke()
+            self.assertEqual(open_logs.call_count, 2)
+            info.assert_called_once()
+            self.save.assert_not_called()
+
+    def run_report_export(self, *, report=None, get_error=None, destination='', chooser_error=None, write_error=None):
+        # The only substitutes are the ring boundary, native chooser and widget shells.
+        # No user files, real windows, capture, network or error-log sinks are used.
+        self.settings['record_diagnostics'] = False
+        fetch = Mock(return_value=report, side_effect=get_error)
+        writer = Mock(side_effect=write_error)
+        ring = SimpleNamespace(latest_ended_report=fetch, export_report=writer)
+        win = self.open()
+        page = self.notebook(win).pages.get('开发者模式')
+        self.assertIsNotNone(page, 'the export command needs a Developer Mode category')
+        self.field(win, '取景与定位', 0).set('unsaved game title')
+        draft_diagnostics = next(w.options['variable'] for w in self.descendants(page)
+                                 if w.options.get('text', '').startswith('记录定位诊断'))
+        draft_diagnostics.set(True)
+        before = self.settings.copy()
+
+        def chooser(**options):
+            fetch.assert_called_once_with()  # Pin the recent ended session before opening the modal.
+            self.assertIs(options['parent'], win)
+            self.assertEqual(options['defaultextension'], '.json')
+            self.assertFalse(options['confirmoverwrite'])
+            if chooser_error is not None:
+                raise chooser_error
+            return destination
+
+        with (patch.dict(sys.modules, {'tracking_report': ring}),
+              patch.object(settings_ui.filedialog, 'asksaveasfilename', side_effect=chooser) as dialog,
+              patch.object(settings_ui.messagebox, 'showinfo') as info):
+            self.control(page, '导出定位问题报告').invoke()
+        self.assertEqual(self.settings, before)
+        self.assertTrue(draft_diagnostics.get())
+        self.assertEqual(self.field(win, '取景与定位', 0).get(), 'unsaved game title')
+        self.assertFalse(win.destroyed)
+        self.save.assert_not_called()
+        messages = [call.args[1] for messenger in (info, self.errors) for call in messenger.call_args_list]
+        self.assertEqual(len(messages), 1)
+        return dialog, writer, messages[0]
+
+    def test_report_empty_does_not_request_destination_or_write(self):
+        dialog, writer, message = self.run_report_export()
+        dialog.assert_not_called()
+        writer.assert_not_called()
+        self.assertIn('已结束', message)
+        self.assertIn('实机导航', message)
+        self.assertIn('暂无', message)
+
+    def test_report_cancel_does_not_write(self):
+        dialog, writer, message = self.run_report_export(report=b'safe snapshot')
+        dialog.assert_called_once()
+        writer.assert_not_called()
+        self.assertIn('取消', message)
+
+    def test_report_export_saves_pinned_snapshot_even_when_diagnostics_off(self):
+        snapshot = b'safe snapshot'
+        dialog, writer, message = self.run_report_export(report=snapshot, destination='chosen.json')
+        dialog.assert_called_once()
+        writer.assert_called_once_with(snapshot, 'chosen.json')
+        self.assertIn('已导出', message)
+        self.assertIn('不会自动上传', message)
+
+    def test_report_chooser_failure_does_not_write(self):
+        dialog, writer, message = self.run_report_export(
+            report=b'safe snapshot', chooser_error=tk.TclError('private filename'))
+        dialog.assert_called_once()
+        writer.assert_not_called()
+        self.assertIn('保存对话框', message)
+        self.assertNotIn('private filename', message)
+
+    def test_report_existing_file_is_not_retried_or_replaced(self):
+        snapshot = b'safe snapshot'
+        dialog, writer, message = self.run_report_export(
+            report=snapshot, destination='existing.json', write_error=FileExistsError('private filename'))
+        dialog.assert_called_once()
+        writer.assert_called_once_with(snapshot, 'existing.json')
+        self.assertIn('已存在', message)
+        self.assertIn('未覆盖', message)
+        self.assertNotIn('private filename', message)
+
+    def test_report_write_failure_has_safe_feedback_and_keeps_dialog_open(self):
+        snapshot = b'safe snapshot'
+        dialog, writer, message = self.run_report_export(
+            report=snapshot, destination='unwritable.json', write_error=OSError('private filename'))
+        dialog.assert_called_once()
+        writer.assert_called_once_with(snapshot, 'unwritable.json')
+        self.assertIn('不能写入', message)
+        self.assertIn('不完整文件', message)
+        self.assertIn('请勿分享', message)
+        self.assertNotIn('private filename', message)
+
+    def test_report_snapshot_failure_does_not_request_destination_or_write(self):
+        dialog, writer, message = self.run_report_export(get_error=OSError('private filename'))
+        dialog.assert_not_called()
+        writer.assert_not_called()
+        self.assertIn('读取', message)
+        self.assertNotIn('private filename', message)
+
     def test_diagnostics_error_refresh_is_scheduled_on_ui_loop_and_updated_on_tab_open(self):
         from queue import Queue
         errors = Queue(maxsize=1)
@@ -333,7 +480,7 @@ class ThemedSettingsTests(unittest.TestCase):
         self.assertTrue(win.after_calls)
         self.assertEqual(label.options['text'], '当前会话尚无日志')
         errors.put('session limit reached; collection stopped')
-        notebook.select(notebook.pages['定位诊断'])
+        notebook.select(notebook.pages['开发者模式'])
         notebook.bindings['<<NotebookTabChanged>>'][0]()
         self.assertEqual(label.options['text'], '诊断停止：session limit reached; collection stopped')
         win.after_calls[0][1]()
@@ -354,7 +501,7 @@ class ThemedSettingsTests(unittest.TestCase):
         label = self.control(win, '当前会话尚无日志')
         long_error = 'failure\n' + 'x' * 500
         errors.put(long_error)
-        self.notebook(win).select(self.notebook(win).pages['定位诊断'])
+        self.notebook(win).select(self.notebook(win).pages['开发者模式'])
         self.notebook(win).bindings['<<NotebookTabChanged>>'][0]()
         shown = label.options['text']
         self.assertLessEqual(len(shown), 180)

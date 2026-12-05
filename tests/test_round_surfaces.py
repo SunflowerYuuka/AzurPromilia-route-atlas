@@ -153,6 +153,30 @@ class RoundSurfaceTests(unittest.TestCase):
         assert slot[('disabled',)].configure.call_args.kwargs['data'] != slot[('normal',)].configure.call_args.kwargs['data']
 
 
+    def test_native_sash_track_shows_the_same_art_as_both_panes_after_drag(self):
+        glass, root = self.owner(Path('missing-art-directory'))
+        art = Image.new('RGB', (150, 100))
+        art.putdata([(x, y, (7*x + 11*y) % 256) for y in range(100) for x in range(150)])
+        glass.art, glass.art_id = art, 'a'
+        whole = widget(root, 'TPanedwindow', 110, 210, 130, 80)
+        left = widget(whole, 'TFrame', 110, 210, 90, 80)
+        right = widget(whole, 'TFrame', 206, 210, 34, 80)
+        for w in (whole, left, right):
+            glass.add(w, 'backdrop')
+
+        for left_width in (90, 62):
+            left.winfo_width = lambda: left_width
+            right.winfo_rootx = lambda: 110 + left_width + 6
+            right.winfo_width = lambda: 130 - left_width - 6
+            glass.paint()
+            track = pixels(glass, 0).crop((left_width, 0, left_width + 6, 80))
+            actual = Image.new('RGB', (130, 80))
+            actual.paste(pixels(glass, 1), (0, 0))
+            actual.paste(track, (left_width, 0))
+            actual.paste(pixels(glass, 2), (left_width + 6, 0))
+            self.assertEqual(actual.tobytes(), art.crop((10, 10, 140, 90)).tobytes())
+
+
     def test_window_aligned_art_reaches_native_pane_and_notebook_interstices(self):
         glass, root = self.owner(Path('missing-art-directory'))
         art = Image.new('RGB', (150, 100), '#435a8c')
@@ -193,7 +217,10 @@ class RoundSurfaceTests(unittest.TestCase):
             glass._theme(palette)
             glass.paint()
             assert pixels(glass, 0).tobytes() == art.tobytes()
-            for slot, text in ((1, palette.muted), (2, palette.ink), (2, palette.muted)):
+            label_style = glass.surfaces[1].style
+            label_ink = next(call.kwargs['foreground'] for call in reversed(glass.style.configure.call_args_list)
+                             if call.args == (label_style,))
+            for slot, text in ((1, label_ink), (2, palette.ink), (2, palette.muted)):
                 badge = pixels(glass, slot)
                 assert badge.getpixel((0, 0)) == (0, 0, 0)
                 assert badge.getpixel((59, 23)) == (255, 255, 255)

@@ -7,6 +7,7 @@ import app
 import susu_ui
 from routes import ROUTE_FOLLOWING
 from theme import theme_for
+from test_round_surfaces import contrast
 
 
 class Widget(Mock):
@@ -41,6 +42,8 @@ class RoundPlannerWiring(TestCase):
                     self.winfo_children = lambda: [widget for widget in widgets if widget.master is self]
                     if kind == 'Canvas':
                         self.find_withtag.return_value = ()
+                    elif kind == 'Panedwindow':
+                        self.cget.return_value = 'Fixture.TPanedwindow'
                     widgets.append(self)
             return Native
         for name in names.split():
@@ -96,8 +99,23 @@ class RoundPlannerWiring(TestCase):
         planner.navigate.assert_called_once_with(False)
         self.assert_native_inset(planner.canvas, 'match', 8)
         paned, = (widget for widget in self.widgets if widget.kind == 'Panedwindow')
-        self.assertEqual([self.paints[pane] for pane in self.widgets if pane.master is paned],
-                         ['backdrop', 'backdrop'])
+        self.assertEqual(self.paints.get(paned), 'backdrop', 'the full-height sash track must show artwork')
+        self.assertEqual(paned.options['orient'], 'horizontal')
+        left, right = (widget for widget in self.widgets if widget.master is paned)
+        self.assertEqual([self.paints[left], self.paints[right]], ['backdrop', 'backdrop'])
+        self.assertEqual([(call.args[0], call.kwargs.get('weight')) for call in paned.add.call_args_list],
+                         [(left, 3), (right, 1)])
+        # Keep Tk's class bindings in charge of cursor and drag over the whole track.
+        self.assertFalse(paned.bind.called)
+        paint_grip = dict(call.args for call in self.manager.bind.call_args_list)[paned]
+        for theme_id in 'abcd':
+            paint_grip(theme_for(theme_id))
+            layout, = self.glass.style.configure.call_args.args
+            self.assertEqual(layout, 'Fixture.TPanedwindow.Vertical.Sash')
+            tones = self.glass.style.configure.call_args.kwargs
+            for art in ((16, 22, 35), (241, 234, 223)):
+                self.assertGreaterEqual(max(contrast(art, tones[color])
+                                            for color in ('lightcolor', 'bordercolor')), 3)
         self.assertEqual(self.paints[self.button('设置').master], 'match')
         self.assert_native_inset(planner.list, 'field', 4)
         self.assert_native_inset(planner.combo, 'field', 4)

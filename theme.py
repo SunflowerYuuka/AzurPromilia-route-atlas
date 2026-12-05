@@ -311,10 +311,32 @@ class ThemeManager:
 _BUTTON_RADIUS = 6
 _BUTTON_STATES = (('normal',), ('disabled',), ('focus', 'pressed'), ('focus', 'active'),
                   ('focus',), ('pressed',), ('active',))
+# Real focus still belongs to ttk. Only the painted ring respects input modality.
+_POINTER_FOCUS = 'user1'
+_HOME_BUTTON_STATES = tuple((*spec, '!' + _POINTER_FOCUS) if 'focus' in spec else spec
+                            for spec in _BUTTON_STATES)
 
 
 def _button_state(spec):
-    return next((flag for flag in spec if flag != 'focus'), 'normal')
+    return next((flag for flag in spec if flag in ('pressed', 'active', 'disabled')), 'normal')
+
+
+def _bind_button_focus_ring(widget):
+    # Tk's TButton <Button-1> calls ttk::clickToFocus before setting pressed;
+    # release clears pressed, not focus. Suppress just the painted ring, before
+    # the native class binding, without taking keyboard focus away from ttk.
+    def pointer(_):
+        if widget.instate(['!disabled']):
+            widget.state([_POINTER_FOCUS])
+
+    def keyboard(_):
+        widget.state(['!' + _POINTER_FOCUS])
+
+    widget.bind('<Button-1>', pointer, add='+')
+    # A dialog or task switch may restore the same native focus. Keep the
+    # pointer marker until actual traversal or keyboard input changes it.
+    for sequence in ('<<TraverseIn>>', '<KeyPress>'):
+        widget.bind(sequence, keyboard, add='+')
 
 
 def _style_button(style, name, t, primary, *, glass):
@@ -323,9 +345,12 @@ def _style_button(style, name, t, primary, *, glass):
     # ttk inserts a background element before the custom layout. Under the
     # transparent nine-slice its rectangular fill must be the parent paper,
     # not clam's disabled/pressed/active gray nor the primary accent.
+    # Native Button.padding can shift its children with relief. The planner's
+    # custom image supplies all feedback, so explicitly disable that offset.
+    geometry = dict(relief='flat', shiftrelief=0) if glass else {}
     style.configure(name, foreground=text['normal'], background=t.paper, borderwidth=0,
                     padding=(10, 5) if primary else (8, 4),
-                    font=('Microsoft YaHei UI', 10, 'bold' if primary else 'normal'))
+                    font=('Microsoft YaHei UI', 10, 'bold' if primary else 'normal'), **geometry)
     style.map(name, foreground=[(state, text[state]) for state in ('disabled', 'pressed', 'active')]
                                + [('!disabled', text['normal'])],
               background=[('disabled', t.paper), ('!disabled', t.paper)])
@@ -414,7 +439,9 @@ def home_backdrop(source, size):
 
 
 def _blend_colors(base, tint, amount):
-    return tuple(int(a + (b - a) * amount) for a, b in zip(ImageColor.getrgb(base), ImageColor.getrgb(tint)))
+    if isinstance(base, str):
+        base = ImageColor.getrgb(base)
+    return tuple(int(a + (b - a) * amount) for a, b in zip(base, ImageColor.getrgb(tint)))
 
 
 def _luminance(rgb):
@@ -422,6 +449,38 @@ def _luminance(rgb):
         v /= 255
         return v / 12.92 if v <= .04045 else ((v + .055) / 1.055) ** 2.4
     return sum(weight * linear(v) for weight, v in zip((.2126, .7152, .0722), rgb))
+
+
+_PLANNER_GLASS_ALPHA = .85
+
+
+def _glass_tint(t):
+    return _blend_colors(t.surface, t.line, .16)
+
+
+def _contrast_ink(text, fallback, fill, alpha):
+    # Black and white bound every artwork pixel for this fixed tint. Use the
+    # same blend as the renderer, including its integer channel rounding.
+    tint = Image.new('RGB', (1, 1), fill)
+    lo, hi = (_luminance(Image.blend(Image.new('RGB', (1, 1), edge), tint, alpha).getpixel((0, 0)))
+              for edge in ('black', 'white'))
+
+    def readable(color):
+        ink = _luminance(ImageColor.getrgb(color))
+        return (ink < lo and (lo + .05) / (ink + .05) >= 4.5
+                or ink > hi and (ink + .05) / (hi + .05) >= 4.5)
+
+    for amount in (0, .25, .5, .75, 1):
+        color = '#%02x%02x%02x' % _blend_colors(text, fallback, amount)
+        if readable(color):
+            return color
+    # Prefer whichever extreme has better contrast at its worst endpoint.
+    return '#000000' if (lo + .05) / .05 >= 1.05 / (hi + .05) else '#ffffff'
+
+
+@lru_cache(maxsize=32)
+def _glass_label_ink(t, muted):
+    return _contrast_ink(t.muted if muted else t.ink, t.ink, _glass_tint(t), _PLANNER_GLASS_ALPHA)
 
 
 @lru_cache(maxsize=128)
@@ -433,20 +492,23 @@ def _button_colors(t, primary, state, *, glass):
         fill = {'active': t.primary_hover, 'pressed': t.primary_pressed}.get(state, t.accent)
     else:
         text = t.ink
-        fill = {'active': t.hover, 'pressed': t.pressed}.get(state, t.control_fabric if glass else t.surface)
-    # Black and white bound all possible art pixels, not just their average.
-    fg = _luminance(ImageColor.getrgb(text))
+        fill = {'active': t.hover, 'pressed': t.pressed}.get(state, t.surface)
+    if glass:
+        if state != 'disabled':
+            base = ImageColor.getrgb(t.accent) if primary else _glass_tint(t)
+            # Subtle color-only feedback. The blend opacity, radius, border,
+            # and native content geometry stay fixed throughout a click.
+            fill = base if state == 'normal' else _blend_colors(base, fill, .35)
+        else:
+            fill = ImageColor.getrgb(fill)
+        fallback = t.accent_text if primary and state != 'disabled' else t.ink
+        return _contrast_ink(text, fallback, fill, _PLANNER_GLASS_ALPHA), fill, _PLANNER_GLASS_ALPHA
+    # Preserve the opaque dialog palette and its existing contrast fallback.
     rgb = ImageColor.getrgb(fill)
-    alpha = (85 if state == 'disabled' else 70) if glass else 100
-    for opacity in range(alpha, 96 if glass else 101, 5):
-        alpha = opacity / 100
-        ends = [_luminance(tuple(int(alpha * v + (1-alpha) * edge) for v in rgb)) for edge in (0, 255)]
-        ratios = [(max(bg, fg)+.05)/(min(bg, fg)+.05) for bg in ends]
-        if min(ratios) >= 4.5 and not ends[0] <= fg <= ends[1]:
-            return text, rgb, alpha
-    # Retain slight translucence even if the palette fill cannot contrast with its ink.
-    alpha = .90 if glass else 1.0
-    return ('#101820', (253, 253, 253), alpha) if fg < .18 else ('#ffffff', (16, 16, 16), alpha)
+    fg, bg = _luminance(ImageColor.getrgb(text)), _luminance(rgb)
+    if (max(bg, fg) + .05) / (min(bg, fg) + .05) >= 4.5:
+        return text, rgb, 1.0
+    return ('#101820', (253, 253, 253), 1.0) if fg < .18 else ('#ffffff', (16, 16, 16), 1.0)
 
 
 def _round_surface(source, fill, radius, line, line_width=1, *, clip=None):
@@ -465,11 +527,10 @@ _FULL_COVERAGE = [0] * 255 + [255]
 
 def glass_button_face(source, t, primary, state, *, focused=False, glass=True, clip=None):
     text, rgb, alpha = _button_colors(t, primary, state, glass=glass)
-    # Keep the normal rim at rest. On focus a contrasting two-pixel ring
-    # follows the exact same rounded shape without covering the text area.
+    # In the planners, recolor the existing rim rather than inset the fill.
     fill = Image.blend(source, Image.new('RGB', source.size, rgb), alpha)
     face, _ = _round_surface(source, fill, _BUTTON_RADIUS, text if focused else t.line,
-                             2 if focused else 1, clip=clip)
+                             2 if focused and not glass else 1, clip=clip)
     return face, text
 
 
@@ -564,8 +625,9 @@ class HomeGlass:
             self.style.map(surface.style, foreground=[('disabled', t.muted), ('!disabled', t.ink)])
         elif surface.kind == 'label':
             t = self.palette
-            self.style.configure(surface.style, foreground=t.muted if surface.muted else t.ink,
-                                 padding=(7, 3) if self.translucent else 0)
+            ink = (_glass_label_ink(t, surface.muted) if self.translucent
+                   else t.muted if surface.muted else t.ink)
+            self.style.configure(surface.style, foreground=ink, padding=(7, 3) if self.translucent else 0)
 
     def schedule(self, *_):
         if not self.closed and self.pending is None:
@@ -580,13 +642,18 @@ class HomeGlass:
         index = len(self.surfaces)
         slot = f'{self.prefix}_{index}'
         registry = self.root._root().__dict__.setdefault('_azur_glass_images', {})
-        states = _BUTTON_STATES if is_button else (('normal',),)
+        if is_button:
+            states = _HOME_BUTTON_STATES if self.translucent else _BUTTON_STATES
+            suffix = '_glass_button' if self.translucent else '_button'
+        else:
+            states, suffix = (('normal',),), '_surface'
         if slot in registry and tuple(registry[slot]) != states:
-            slot += '_button' if is_button else '_surface'
+            slot += suffix
         if slot not in registry:
             images = {state: PhotoImage(master=self.root._root(), width=1, height=1) for state in states}
             self.style.element_create(slot, 'image', images[('normal',)],
-                                      *((*state, images[state]) for state in states[1:]), width=1, height=1)
+                                      *((*state, images[state]) for state in states[1:]),
+                                      width=1, height=1, sticky='nswe', padding=0)
             registry[slot] = images
         target = f'{slot}.{original or base}' if kind == 'notebook' else f'{slot}.{base}'
         if is_button:
@@ -606,6 +673,8 @@ class HomeGlass:
                                original.startswith('Muted.'))
         self._apply_ink(surface)
         widget.configure(style=target)
+        if is_button and self.translucent:
+            _bind_button_focus_ring(widget)
         self.surfaces.append(surface)
         widget.bind('<Configure>', self.schedule, add='+')
         widget.bind('<Map>', self.schedule, add='+')
@@ -703,13 +772,13 @@ class HomeGlass:
                         self._replace(photo, face)
                 else:
                     badge = self.translucent and kind in ('label', 'checkbutton')
-                    radius = 6 if badge else {'card': 16, 'panel': 9, 'field': 7}.get(kind)
+                    radius = _BUTTON_RADIUS if badge else {'card': 16, 'panel': 9, 'field': 7}.get(kind)
                     if radius:
                         if badge:
-                            # Only the text/control rectangle is tinted. The lightest and
-                            # darkest art pixels still contrast with both ink and muted ink.
-                            tint = _blend_colors(t.surface, t.line, .16)
-                            fill = Image.blend(tile, Image.new('RGB', tile.size, tint), .97)
+                            tint = Image.new('RGB', tile.size, _glass_tint(t))
+                            # Native checks retain their existing plaque; planner
+                            # labels/status use exactly the normal button recipe.
+                            fill = Image.blend(tile, tint, _PLANNER_GLASS_ALPHA if kind == 'label' else .97)
                         elif kind == 'card':
                             fill = self.frost.crop(box)
                         elif kind == 'field':

@@ -138,9 +138,14 @@ class App:
         status = planner_surface(glass, backdrop, padding=(10, 5))
         status.pack(side='bottom', fill='x', pady=(6, 0))
         label(status, textvariable=self.status, wraplength=790).pack(anchor='w')
-        # The native sash remains solid; start artwork afresh inside each pane
-        # so its parent cannot leak paper into gaps between the pane's controls.
         main = ttk.Panedwindow(backdrop, orient='horizontal')
+        # Paint the full-height native sash track with window-aligned artwork.
+        # Clam already draws only a short centered grip on top; its native drag
+        # target still spans the whole height, independent of those grip pixels.
+        glass.add(main, 'backdrop')
+        sash_style = f"{main.cget('style')}.Vertical.Sash"
+        manager.bind(main, lambda t: glass.style.configure(
+            sash_style, lightcolor=t.surface, bordercolor=t.ink))
         main.pack(fill='both', expand=True)
         left = planner_surface(glass, main, 'backdrop')
         side = planner_surface(glass, main, 'backdrop', padding=10, width=315)

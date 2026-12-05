@@ -19,6 +19,7 @@ from capture_target import CAPTURE_MODES, FIXED, FOREGROUND_COMPAT, ObserverFail
 from navigation_session import NavigationSession, visible_route
 from routes import ROUTE_FOLLOWING
 from theme import theme_manager
+from tracking_report import Observation, TrackingReport
 from window_capture import MAX_FRAME_AGE, NoNewWindowFrame, WindowFrameSource, WindowGeneration, WindowMinimized
 
 
@@ -820,6 +821,20 @@ def _record_tracking_summary(session, result, *, trusted, fresh):
         trusted_xy=result.position if accepted else None), crop=result.diagnostic_crop if accepted else None)
 
 
+def _worker_observation(valid, notes):
+    if valid:
+        return Observation.WORKER_LOCK
+    # These are consumable tracker notes, not HUD states. In particular, a
+    # bounds or motion veto by itself does not establish a failed verification.
+    if any((note.phase == 'rejected' and note.reason == 'correlation_failed') or
+           (note.phase == 'verify_second' and note.reason == 'correlation_failed')
+           for note in notes):
+        return Observation.VERIFICATION_REJECTED
+    if any(note.phase == 'no_candidate' for note in notes):
+        return Observation.NO_CANDIDATE
+    return Observation.UNCLASSIFIED
+
+
 def _tracking_worker(settings, shared, stop, results, map_size, *, target=None, terrain_mask_for=None):
     """Optionally accept a per-capture mask producer (rgb, timestamp) -> native mask."""
     source = tracker = None
@@ -834,6 +849,7 @@ def _tracking_worker(settings, shared, stop, results, map_size, *, target=None, 
     capture_sample_id = ''
     sample_generation = None
     diagnostic_session = shared.get('diagnostic_session')
+    tracking_report = shared.get('tracking_report')
 
     def publish(pos, status, votes, trusted=False, *, independent=True, context=None,
                 heading=None, arrival_epoch=None, stage='unavailable', diagnostic_context=None, diagnostic_source=''):
@@ -896,6 +912,7 @@ def _tracking_worker(settings, shared, stop, results, map_size, *, target=None, 
         error_stage = 'navigation.tracker'
         area = settings.get('susu_area')
         _, sample_interval = tracking_profile(area, os.environ, replay=bool(video))
+        profile = 'reference_tracker'
         if area:
             from susu_tracker import tracker_for
             weights = os.environ.get('AZUR_LOFTR_WEIGHTS')
@@ -904,10 +921,15 @@ def _tracking_worker(settings, shared, stop, results, map_size, *, target=None, 
             if weights:
                 options.update(loftr_weights=weights, device=os.environ.get('AZUR_LOFTR_DEVICE', 'cpu'))
             tracker = tracker_for(area, **options)
+            profile = 'fast_sift' if fast else 'legacy_sift'
+            if weights:
+                profile += '_loftr_fallback'
             if fast and hasattr(tracker, 'configure_experiments'):
                 tracker.configure_experiments(coarse_enabled=experiment_flags.coarse)
         else:
             tracker = Tracker()
+        if tracking_report is not None:
+            tracking_report.tracker_ready(profile)
         lost = None
         previous_pixels = previous_context = None
         # Worker-local numbering preserves token identity without exporting native handles
@@ -920,7 +942,7 @@ def _tracking_worker(settings, shared, stop, results, map_size, *, target=None, 
             capture_sample_id, diagnostic_pixels, experiment_notes = '', None, ()
             sample_generation = None
             error_stage = 'navigation.capture'
-            capture_veto = False
+            independent = capture_veto = False
             try:
                 try:
                     rgb, captured_at = source.read(shared['excluded'])
@@ -1002,11 +1024,13 @@ def _tracking_worker(settings, shared, stop, results, map_size, *, target=None, 
                     update_ms = (time.monotonic() - update_start) * 1000
                 if context is not None and not trusted:
                     validate()
+                report_capture_veto = False
                 if context is not None and context.backend == 'window':
                     try:
                         _validate_capture(context, shared['excluded'])
                     except (OSError, ValueError):
                         diagnostic_pixels = None
+                        report_capture_veto = True
                 valid = trusted and pos is not None and 0 <= pos[0] < map_size[0] and 0 <= pos[1] < map_size[1]
                 if valid:
                     # Tracker verifies two consistent samples before restoring confidence.
@@ -1032,11 +1056,21 @@ def _tracking_worker(settings, shared, stop, results, map_size, *, target=None, 
                             capture_sample_id, sample_generation, float(captured_at), candidate_count=votes),)
                     publish(None, '定位中 · 请重新校准' if start-lost >= 3 else '定位中', votes,
                             independent=independent, diagnostic_context=context, stage=stage)
+                if tracking_report is not None and not stop.is_set():
+                    if (report_capture_veto or context is not None and context.backend == 'window'
+                            and not _window_frame_current(captured_at)):
+                        tracking_report.observe(Observation.NO_FRAME, breaks_lock=True)
+                    else:
+                        tracking_report.frame_received()
+                        if independent:
+                            tracking_report.observe(_worker_observation(valid, experiment_notes), breaks_lock=not valid)
             except NoNewWindowFrame as exc:
                 # A short, healthy poll miss is telemetry. Minimize retires the
                 # generation and must clear all evidence, even before restoration.
                 if not stop.is_set():
                     minimized = isinstance(exc, WindowMinimized)
+                    if tracking_report is not None:
+                        tracking_report.observe(Observation.NO_FRAME, breaks_lock=minimized)
                     if diagnostic_session is not None and diagnostic_session.enabled:
                         from tracking_diagnostics import DiagnosticEvent
                         diagnostic_session.emit(DiagnosticEvent(event='no_frame', elapsed_ms=0., sample_id='0',
@@ -1052,8 +1086,11 @@ def _tracking_worker(settings, shared, stop, results, map_size, *, target=None, 
                     else:
                         shared['capture_idle'] = TrackingDiagnostic('no_frame', capture_ms, None)
             except TargetLost as exc:
-                if isinstance(exc, ObserverFailed) and not stop.is_set():
-                    shared['tracking_error_details'] = exc.details
+                if not stop.is_set():
+                    if tracking_report is not None:
+                        tracking_report.observe(Observation.NO_FRAME, breaks_lock=True)
+                    if isinstance(exc, ObserverFailed):
+                        shared['tracking_error_details'] = exc.details
                 if previous_context is not None:
                     tracker.reset_tracking()
                 publish(None, str(exc), 0)
@@ -1064,6 +1101,11 @@ def _tracking_worker(settings, shared, stop, results, map_size, *, target=None, 
             except (OSError, ValueError) as exc:
                 if stop.is_set():
                     break
+                if tracking_report is not None:
+                    if capture_veto or error_stage == 'navigation.capture':
+                        tracking_report.observe(Observation.NO_FRAME, breaks_lock=True)
+                    elif independent:
+                        tracking_report.observe(Observation.UNCLASSIFIED, breaks_lock=True)
                 # Capture ValueError is also the expected visibility/geometry veto.
                 # Broken I/O and tracker failures are actual errors.
                 if not capture_veto and (error_stage == 'navigation.update' or isinstance(exc, OSError)):
@@ -1300,6 +1342,8 @@ class Navigator:
                        'capture_focus': target.witness if target is not None else None}
         self.diagnostic_session = _open_tracking_diagnostics(settings)
         self.shared['diagnostic_session'] = self.diagnostic_session
+        if not settings.get('video'):
+            self.shared['tracking_report'] = TrackingReport(capture_mode=settings.get('capture_mode', FIXED))
         self._show()
         self._bounds()
         self.threads = [threading.Thread(target=_tracking_worker, args=(dict(settings), self.shared, self.stop, self.results, map_image.size),
@@ -1879,6 +1923,9 @@ class Navigator:
             return
         self.closed = True
         self.stop.set()
+        tracking_report = getattr(self, 'shared', {}).get('tracking_report')
+        if tracking_report is not None:
+            tracking_report.finish()
         diagnostic_session = getattr(self, 'diagnostic_session', None)
         if diagnostic_session is not None:
             diagnostic_session.close(timeout=.25)

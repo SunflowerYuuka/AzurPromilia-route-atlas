@@ -1,6 +1,7 @@
 import re
 import os
 import queue
+from pathlib import Path
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 
@@ -15,7 +16,7 @@ APPEARANCE = '外观'
 POSITIONING = '取景与定位'
 SHORTCUTS = '快捷键'
 SOUNDS = '提示音'
-DIAGNOSTICS = '定位诊断'
+DEVELOPER = '开发者模式'
 ACTIONS = dict(done='完成', skip='跳过', undo='撤销', interact='切换穿透',
                view='查看当前点附图', hide='隐藏 / 显示',
                close='返回规划器（F12 / Ctrl+Shift+Q 始终有效）')
@@ -54,6 +55,42 @@ def _win_key(event):
     if WINDOWS and event.keycode in (0x5b, 0x5c):
         return event.keycode
     return event.keysym if event.keysym in _WIN_KEYS else None
+
+
+def _export_position_report(parent):
+    title = '导出定位问题报告'
+    try:
+        # Neither planner's settings draft nor the full-diagnostics toggle is
+        # involved. Pin the latest ended session before the modal file picker.
+        from tracking_report import export_report, latest_ended_report
+        snapshot = latest_ended_report()
+    except (ImportError, OSError, ValueError):
+        messagebox.showerror(title, '无法读取最近的定位问题报告。', parent=parent)
+        return
+    if snapshot is None:
+        messagebox.showinfo(title, '暂无已结束的实机导航会话可导出。请先完成或停止一次实机导航。', parent=parent)
+        return
+    try:
+        path = filedialog.asksaveasfilename(
+            parent=parent, title=title, initialfile='定位问题报告.json', defaultextension='.json',
+            filetypes=[('JSON 报告', '*.json')], confirmoverwrite=False)
+    except tk.TclError:
+        messagebox.showerror(title, '无法打开保存对话框，未导出报告。', parent=parent)
+        return
+    if not path:
+        messagebox.showinfo(title, '已取消导出，未写入报告。', parent=parent)
+        return
+    try:
+        # The writer creates exclusively; the chooser does not offer an
+        # overwrite prompt because even a destination race cannot overwrite.
+        export_report(snapshot, path)
+    except FileExistsError:
+        messagebox.showerror(title, '目标文件已存在，未覆盖。请重新导出并选择新文件名。', parent=parent)
+    except (OSError, ValueError):
+        messagebox.showerror(title, '不能写入定位问题报告。所选位置可能留有不完整文件，请勿分享。'
+                             '请检查目录是否可写，或另选保存位置。', parent=parent)
+    else:
+        messagebox.showinfo(title, '已导出脱敏报告到所选位置，不会自动上传。', parent=parent)
 
 
 def _format_diagnostics_error(error):
@@ -143,7 +180,7 @@ def configure(parent, settings, save) -> tk.Toplevel:
     notebook = ttk.Notebook(win)
     notebook.pack(fill='both', expand=True, padx=16, pady=(16, 0))
     pages = {}
-    for name in (APPEARANCE, POSITIONING, SHORTCUTS, SOUNDS, DIAGNOSTICS):
+    for name in (APPEARANCE, POSITIONING, SHORTCUTS, SOUNDS, DEVELOPER):
         page = ttk.Frame(notebook, padding=16)
         page.columnconfigure(1, weight=1)
         notebook.add(page, text=name)
@@ -317,18 +354,21 @@ def configure(parent, settings, save) -> tk.Toplevel:
         toggle.state(['disabled'])
         preview.state(['disabled'])
 
-    diagnostics = pages[DIAGNOSTICS]
-    for row, key, label in ((0, 'record_diagnostics', '记录定位诊断（实验开关开启时自动记录）'),
-                            (1, 'diagnostic_screenshots', '保存关键事件小地图裁图'),
-                            (2, 'diagnostic_coordinates', '保存候选与可信坐标（分开标注）')):
+    developer = pages[DEVELOPER]
+    ttk.Button(developer, text='导出定位问题报告', command=lambda: _export_position_report(win)).grid(
+        row=0, column=0, columnspan=2, sticky='w')
+    ttk.Label(developer, text='导出最近一次已结束的实机导航的脱敏摘要（不含录像回放），无需事先开启诊断。只保存到你选择的位置，不会自动上传。',
+              style='Muted.TLabel', wraplength=440).grid(row=1, column=0, columnspan=2, sticky='w', pady=(4, 10))
+    for row, key, label in ((2, 'record_diagnostics', '记录定位诊断（实验开关开启时自动记录）'),
+                            (3, 'diagnostic_screenshots', '保存关键事件小地图裁图'),
+                            (4, 'diagnostic_coordinates', '保存候选与可信坐标（分开标注）')):
         var = flag(key, settings.get(key, key != 'record_diagnostics') is True)
-        ttk.Checkbutton(diagnostics, text=label, variable=var).grid(row=row, column=0, columnspan=2, sticky='w', pady=3)
-    ttk.Label(diagnostics, text='仅记录本次导航已有的小地图帧与显式指标；日志保存在用户资料目录，不含窗口标题、路线内容或绝对路径。达到上限停止收集。',
-              style='Muted.TLabel', wraplength=440).grid(row=3, column=0, columnspan=2, sticky='w', pady=(8, 4))
-    ttk.Label(diagnostics, text='相同场景先全关记录，再每次只开一项；报障请附日志、截图和相对时间。',
-              style='Muted.TLabel', wraplength=440).grid(row=5, column=0, columnspan=2, sticky='w')
-    diagnostics_status = ttk.Label(diagnostics, text=settings.get('_diagnostics_filename', '当前会话尚无日志'))
-    diagnostics_status.grid(row=4, column=1, sticky='w')
+        ttk.Checkbutton(developer, text=label, variable=var).grid(row=row, column=0, columnspan=2, sticky='w', pady=2)
+    ttk.Label(developer, text='详细诊断仅存本机，达到上限即停止；可包含小地图裁图和坐标，请勿直接公开原始日志。',
+              style='Muted.TLabel', wraplength=440).grid(row=5, column=0, columnspan=2, sticky='w', pady=(4, 6))
+    diagnostics_status = ttk.Label(developer, text=settings.get('_diagnostics_filename', '当前会话尚无日志'),
+                                   wraplength=440)
+    diagnostics_status.grid(row=7, column=0, columnspan=2, sticky='w', pady=(4, 8))
 
     diagnostics_error = [None]
     status_after_id = [None]
@@ -366,29 +406,40 @@ def configure(parent, settings, save) -> tk.Toplevel:
         selected = notebook.select()
         if recording is not None and selected not in (shortcuts, str(shortcuts)):
             finish_recording('已取消录制。')
-        if selected in (pages[DIAGNOSTICS], str(pages[DIAGNOSTICS])):
+        if selected in (developer, str(developer)):
             refresh_diagnostics_status()
 
     def open_log_directory():
         refresh_diagnostics_status()
         directory = settings.get('_diagnostics_directory')
         if directory and os.name == 'nt':
-            os.startfile(str(directory))
-        else:
-            messagebox.showinfo('日志目录', '日志仅在用户点击此按钮时打开；Windows 系统资源管理器可用。', parent=win)
+            try:
+                directory = Path(directory)
+                if directory.is_dir():
+                    os.startfile(str(directory), 'explore')
+                    return
+            except OSError:
+                pass
+        messagebox.showinfo('定位诊断日志', '日志目录暂不可用。可能尚未生成日志，或当前系统不支持打开。', parent=win)
+
+    def open_error_logs():
+        from error_log import open_log_directory as open_error_log_directory
+        if not open_error_log_directory():
+            messagebox.showinfo('错误日志', '错误日志目录暂不可用，可能尚未生成错误日志。', parent=win)
 
     notebook.bind('<<NotebookTabChanged>>', on_tab_changed)
     status_after_id[0] = win.after(0, poll_diagnostics_status)
     for row, key, label, available in (
-            (6, 'experimental_boss', '实验：Boss 遮罩（缺少参考模板，当前不可用）', False),
-            (7, 'experimental_egg', '实验：闪烁蛋遮罩（缺少参考模板和配对动量证据，当前不可用）', False),
-            (8, 'experimental_coarse', '实验：失锁后粗搜候选（仅快速定位，默认关闭）', True)):
+            (8, 'experimental_boss', '实验：Boss 遮罩（缺少参考模板，当前不可用）', False),
+            (9, 'experimental_egg', '实验：闪烁蛋遮罩（缺少参考模板和配对动量证据，当前不可用）', False),
+            (10, 'experimental_coarse', '实验：失锁后粗搜候选（仅快速定位，默认关闭）', True)):
         var = flag(key, available and settings.get(key, False) is True)
-        checkbox = ttk.Checkbutton(diagnostics, text=label, variable=var)
+        checkbox = ttk.Checkbutton(developer, text=label, variable=var)
         if not available:
             checkbox.state(['disabled'])
         checkbox.grid(row=row, column=0, columnspan=2, sticky='w', pady=2)
-    ttk.Button(diagnostics, text='打开日志目录', command=open_log_directory).grid(row=4, column=0, sticky='w')
+    ttk.Button(developer, text='打开日志目录', command=open_log_directory).grid(row=6, column=0, sticky='w', padx=(0, 8))
+    ttk.Button(developer, text='打开错误日志目录', command=open_error_logs).grid(row=6, column=1, sticky='w')
 
     def cancel():
         stop_status_poll()
