@@ -13,7 +13,7 @@ from tools import build_windows as release
 from tracking_diagnostics import DIAGNOSTIC_VERSION
 
 
-V025_VERSION = '0.2.5-local1'
+V025_VERSION = '0.2.5-local2'
 V025_THEMES = tuple(f'assets/themes/{key}.webp' for key in 'abcd')
 V025_MODULES = (
     'app', 'capture_target', 'dense_verify', 'experimental_minimap', 'exploration',

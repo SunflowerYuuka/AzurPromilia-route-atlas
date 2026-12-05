@@ -9,8 +9,7 @@ from PIL import Image, ImageTk
 
 from marker_style import MarkerRenderer
 from routes import MODE_LABELS, ROUTE_FOLLOWING, TARGET_NAVIGATION
-from theme import (build_home_cover_layout, cover_fit, cover_palette_fallback, cover_path,
-                   draw_emblem, theme_manager)
+from theme import HomeGlass, theme_manager
 
 
 SITE = 'https://lsxy.susudesu.com/'
@@ -58,24 +57,8 @@ def _listbox(parent, height):
     return box
 
 
-def _draw_cover(c, t):
-    """Render the entire generated image with contain semantics and no overlay."""
-    w, h = c.winfo_width(), c.winfo_height()
-    if w < 2 or h < 2:
-        return
-    path = cover_path(t.id, Path(__file__).resolve().parent / 'assets')
-    try:
-        with Image.open(path) as source:
-            size = source.size
-            x, y, iw, ih = cover_fit(size, (w, h))
-            rendered = source.convert('RGB').resize((iw, ih), Image.Resampling.LANCZOS)
-        photo = ImageTk.PhotoImage(rendered, master=c)
-        c.configure(background=t.cover)
-        c.delete('theme_cover')
-        c._theme_cover_photo = photo
-        c.create_image(x, y, anchor='nw', image=photo, tags='theme_cover')
-    except (OSError, ValueError, tk.TclError):
-        cover_palette_fallback(c, t, (w, h))
+def _toolbar_cells(count):
+    return (divmod(index, 2) for index in range(count))
 
 
 class _Picker(tk.Toplevel):
@@ -104,7 +87,6 @@ class _Picker(tk.Toplevel):
         self.chosen = []
         self.visible = []
         self.source = self.photo = None
-        self._theme_cover_photo = None
         self.search_text = tk.StringVar(self)
         self.route_name = tk.StringVar(self)
         self.count = tk.StringVar(self)
@@ -113,30 +95,26 @@ class _Picker(tk.Toplevel):
         panel = ttk.Frame(self, padding=(14, 10))
         panel.pack(fill='both', expand=True)
         panel.columnconfigure(0, weight=1)
-        panel.rowconfigure(2, weight=1)
-        self.cover_layout = build_home_cover_layout()
-        cover = tk.Canvas(panel, height=220, highlightthickness=0)
-        cover.grid(row=self.cover_layout['cover_row'], column=0, columnspan=2, sticky='nsew', pady=(0, 8))
-        cover.bind('<Configure>', lambda _: _draw_cover(cover, manager.current))
-        manager.bind(cover, lambda t: _draw_cover(cover, t))
-        toolbar = ttk.Frame(panel, style='Cover.TFrame')
-        toolbar.grid(row=self.cover_layout['toolbar_row'], column=0, columnspan=2, sticky='ew', pady=(0, 10))
+        panel.rowconfigure(1, weight=1)
+        toolbar = ttk.Frame(panel)
+        toolbar.grid(row=0, column=0, columnspan=2, sticky='ew', pady=(0, 10))
         for column in range(2):
             toolbar.columnconfigure(column, weight=1)
         self.on_export = on_export
-        for index, (label, callback) in enumerate([('导入 ZIP', on_import), ('导出 ZIP', self._export),
-                                                   ('设置', on_settings)]):
+        actions = [('导入 ZIP', on_import), ('导出 ZIP', self._export),
+                   ('设置', on_settings), ('原规划器', on_legacy or self.destroy)]
+        for (row, column), (label, callback) in zip(_toolbar_cells(len(actions)), actions):
             button = ttk.Button(toolbar, text=label, command=callback)
-            button.grid(row=index // 2, column=index % 2, sticky='ew', padx=2, pady=1)
+            button.grid(row=row, column=column, sticky='ew', padx=2, pady=1)
             if label == '导出 ZIP':
                 self.export_button = button
-            elif callback is None:
+            if label == '原规划器':
+                self.legacy_button = button
+            if callback is None:
                 button.state(['disabled'])
-        self.legacy_button = ttk.Button(toolbar, text='原规划器', command=on_legacy or self.destroy)
-        self.legacy_button.grid(row=1, column=0, sticky='ew', padx=2, pady=1)
 
         map_panel = ttk.Frame(panel, padding=10, style='Card.TFrame')
-        map_panel.grid(row=self.cover_layout['content_row'], column=0, sticky='nsew', padx=(0, 10))
+        map_panel.grid(row=1, column=0, sticky='nsew', padx=(0, 10))
         top = ttk.Frame(map_panel, style='Card.TFrame')
         top.pack(fill='x', pady=(0, 8))
         ttk.Label(top, text='区域地图', style='Card.TLabel', font=('Microsoft YaHei UI', 13, 'bold')).pack(side='left')
@@ -159,7 +137,7 @@ class _Picker(tk.Toplevel):
         self.pan_redraw = None
 
         side = ttk.Frame(panel, padding=(10, 8), style='Card.TFrame')
-        side.grid(row=self.cover_layout['content_row'], column=1, sticky='nsew')
+        side.grid(row=1, column=1, sticky='nsew')
         side.columnconfigure(0, weight=1)
         side.rowconfigure(0, weight=1)
         side.rowconfigure(2, weight=1)
@@ -227,9 +205,17 @@ class _Picker(tk.Toplevel):
         self.navigate_button.pack(side='left', expand=True, fill='x')
 
         footer = ttk.Frame(panel)
-        footer.grid(row=3, column=0, columnspan=2, sticky='ew', pady=(6, 0))
+        footer.grid(row=2, column=0, columnspan=2, sticky='ew', pady=(6, 0))
         ttk.Label(footer, text='素素地图 · 站点原创内容 CC BY-NC 4.0 · 游戏素材归原权利人', style='Muted.TLabel').pack(side='left')
         ttk.Button(footer, text='访问原站 ↗', command=lambda: webbrowser.open(SITE)).pack(side='right')
+        glass = HomeGlass(self, Path(__file__).resolve().parent / 'assets')
+        glass.add(panel, 'backdrop')
+        glass.add(toolbar, 'backdrop')
+        self._apply_glass(glass, map_panel)
+        self._apply_glass(glass, side)
+        self._apply_glass(glass, footer)
+        for button in toolbar.winfo_children():
+            glass.add(button, 'toolbar_button')
         self.canvas.bind('<Configure>', self._draw)
         self.canvas.bind('<ButtonPress-1>', self._left_start)
         self.canvas.bind('<B1-Motion>', self._left_move)
@@ -242,6 +228,18 @@ class _Picker(tk.Toplevel):
         self.canvas.bind('<B3-Motion>', self._pan)
         self.area_menu.current(0)
         self._switch()
+
+    @staticmethod
+    def _apply_glass(glass, widget):
+        if isinstance(widget, ttk.Button):
+            glass.add(widget, 'button')
+        elif isinstance(widget, ttk.Label):
+            glass.add(widget, 'label')
+        elif isinstance(widget, (ttk.Frame, ttk.Notebook)):
+            if isinstance(widget, ttk.Frame):
+                glass.add(widget)
+            for child in widget.winfo_children():
+                _Picker._apply_glass(glass, child)
 
     def _switch(self, *_):
         if self.area is not None:

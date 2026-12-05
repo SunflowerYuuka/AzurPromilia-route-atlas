@@ -1,9 +1,9 @@
 """Shared desktop palettes and in-place Tk/ttk theming."""
 from collections.abc import Callable
 from dataclasses import dataclass
-from tkinter import ttk
+from tkinter import PhotoImage, TclError, ttk
 
-from PIL import Image, ImageDraw, ImageTk
+from PIL import Image, ImageColor, ImageDraw, ImageFilter, ImageTk
 
 # Keep the original default colors available to existing callers.
 PAPER = '#edf4fd'
@@ -93,12 +93,19 @@ def cover_fit(source_size, box_size):
 
 
 def button_layout(default_layout, border_element):
-    """Replace only the old border, retaining the platform's content hierarchy."""
-    def wrap(nodes):
-        return [(border_element if name == 'Button.border' else name,
-                 {**options, **({'children': wrap(options['children'])} if options.get('children') else {})})
-                for name, options in nodes]
-    return wrap(default_layout)
+    """Keep native content, but paint the filled image before its children."""
+    result = []
+    for name, options in default_layout:
+        options = options.copy()
+        if options.get('children'):
+            options['children'] = button_layout(options['children'], border_element)
+        if name == 'Button.border':
+            # TTK_BORDER draws the element *after* its children (ttkLayout.c).
+            # That is fine for an outline, but a filled image hides the text.
+            options.pop('border', None)
+            name = border_element
+        result.append((name, options))
+    return result
 
 
 def _layout_elements(layout):
@@ -114,7 +121,7 @@ class ThemeManager:
         self._style = ttk.Style(root)
         self._style.theme_use('clam')
         self._root = root
-        self._button_layout = self._style.layout('TButton')
+        self.native_button_layout = self._style.layout('TButton')
         self._check_padding, self._check_options = self._style.layout('TCheckbutton')[0]
         self._control_images = {}
         self._renders = {}
@@ -158,7 +165,6 @@ class ThemeManager:
                         font=('Microsoft YaHei UI', 14, 'bold'))
         style.configure('Muted.TLabel', foreground=t.muted)
         style.configure('Card.TFrame', background=t.surface)
-        style.configure('Cover.TFrame', background=t.cover)
         style.configure('Card.TLabel', background=t.surface)
         style.configure('Muted.Card.TLabel', foreground=t.muted)
         style.configure('TEntry', fieldbackground=t.surface, insertcolor=t.ink, padding=4)
@@ -182,7 +188,7 @@ class ThemeManager:
                             font=('Microsoft YaHei UI', 10, 'bold' if primary else 'normal'))
             style.map(style_name, foreground=[('disabled', t.muted), ('!disabled', foreground)])
             border = self._button_border(primary)
-            style.layout(style_name, button_layout(self._button_layout, border))
+            style.layout(style_name, button_layout(self.native_button_layout, border))
 
     def _style_combobox_popdowns(self):
         t, tk = self.current, self._root.tk
@@ -307,17 +313,219 @@ def cover_path(theme_id, asset_root):
     return Path(asset_root) / 'themes' / filename
 
 
-def cover_palette_fallback(canvas, t, size):
-    """Paint a simple flat fallback without touching map imagery."""
+def home_backdrop(source, size):
+    """Keep all artwork; fill side gaps with matching edge colors."""
+    x, y, w, h = cover_fit(source.size, size)
+    art = source.convert('RGB').resize((w, h), Image.Resampling.LANCZOS)
     width, height = size
-    canvas.configure(background=t.cover)
-    canvas.delete('theme_cover')
-    canvas.create_rectangle(0, 0, width, height, fill=t.cover, outline='', tags='theme_cover')
+    result = Image.new('RGB', size)
+    result.paste(art, (x, y))
+    for left, top, right, bottom, edge in (
+        (0, y, x, y+h, (0, 0, 1, h)), (x+w, y, width, y+h, (w-1, 0, w, h)),
+        (x, 0, x+w, y, (0, 0, w, 1)), (x, y+h, x+w, height, (0, h-1, w, h)),
+    ):
+        if right > left and bottom > top:
+            result.paste(art.crop(edge).resize((right-left, bottom-top)), (left, top))
+    return result
 
 
-def build_home_cover_layout():
-    """Rows dedicated to cover artwork and the separately wrapping toolbar."""
-    return {'cover_row': 0, 'toolbar_row': 1, 'content_row': 2}
+def _luminance(rgb):
+    def linear(v):
+        v /= 255
+        return v / 12.92 if v <= .04045 else ((v + .055) / 1.055) ** 2.4
+    return sum(weight * linear(v) for weight, v in zip((.2126, .7152, .0722), rgb))
+
+
+def _glass_colors(t, primary, state):
+    if state == 'disabled':
+        text, fill = t.muted, t.disabled
+    elif primary:
+        text = t.accent_text
+        fill = {'active': t.primary_hover, 'pressed': t.primary_pressed}.get(state, t.accent)
+    else:
+        text = t.ink
+        fill = {'active': t.hover, 'pressed': t.pressed}.get(state, t.surface)
+    # Black and white bound all possible art pixels, not just their average.
+    fg = _luminance(ImageColor.getrgb(text))
+    rgb = ImageColor.getrgb(fill)
+    alpha = .70 if state != 'disabled' else .85
+    while alpha <= .951:
+        ends = [_luminance(tuple(int(alpha * v + (1-alpha) * edge) for v in rgb)) for edge in (0, 255)]
+        ratios = [(max(bg, fg)+.05)/(min(bg, fg)+.05) for bg in ends]
+        if min(ratios) >= 4.5 and not ends[0] <= fg <= ends[1]:
+            return text, rgb, alpha
+        alpha += .05
+    # Retain slight translucence even if the palette fill cannot contrast with its ink.
+    return ('#101820', (253, 253, 253), .90) if fg < .18 else ('#ffffff', (16, 16, 16), .90)
+
+
+def glass_button_face(source, t, primary, state, *, focused=False):
+    text, rgb, alpha = _glass_colors(t, primary, state)
+    outline = text if focused else t.line
+    line_width = 2 if focused else 1
+    w, h = source.size
+    face = Image.blend(source, Image.new('RGB', source.size, rgb), alpha)
+    if min(w, h) < 10:
+        return face, text
+    mask = Image.new('L', source.size)
+    pattern = ImageDraw.Draw(mask)
+    points = ((5, 0), (w-6, 0), (w-1, 5), (w-1, h-6), (w-6, h-1),
+              (5, h-1), (0, h-6), (0, 5))
+    painted = ImageDraw.Draw(face)
+    if primary:
+        pattern.polygon(points, fill=255)
+        painted.polygon(points, outline=outline, width=line_width)
+    else:
+        pattern.rounded_rectangle((0, 0, w-1, h-1), radius=6, fill=255)
+        painted.rounded_rectangle((0, 0, w-1, h-1), radius=6, outline=outline, width=line_width)
+    return Image.composite(face, source, mask), text
+
+
+class HomeGlass:
+    """Paint pixels matching each widget's position, while Tk draws its text."""
+    def __init__(self, root, asset_root):
+        self.root, self.asset_root, self.style = root, asset_root, ttk.Style(root)
+        self.surfaces = []
+        self.pending = None
+        self.closed = False
+        self.key = self.art_id = None
+        self.art = self.backdrop = self.frost = None
+        self.palette = theme_manager(root).current
+        # Slots are stable across resizes and reused when reopening the home.
+        # Use a small reusable pool even if home windows are destroyed out of order.
+        pool = getattr(root._root(), '_azur_open_homes', None)
+        if pool is None:
+            pool = root._root()._azur_open_homes = set()
+        index = next(i for i in range(len(pool) + 1) if i not in pool)
+        pool.add(index)
+        self.prefix = f'AzurHome{index}'
+        root.bind('<Configure>', self.schedule, add='+')
+        root.bind('<Map>', self.schedule, add='+')
+        root.bind('<Destroy>', lambda e: self._close(e, pool, index), add='+')
+        theme_manager(root).bind(root, self._theme)
+
+    def _close(self, event, pool, index):
+        if event.widget is self.root:
+            self.closed = True
+            pool.discard(index)
+            if self.pending is not None:
+                self.root.after_cancel(self.pending)
+                self.pending = None
+            # The immutable Tcl elements retain these image names for reuse.
+            # Release the full-size buffers (and their encoded PPM data) now.
+            for _, _, _, images, _ in self.surfaces:
+                for photo in images.values():
+                    try:
+                        photo.configure(data='', width=1, height=1)
+                        photo.blank()
+                    except TclError:
+                        pass  # Interpreter may already be tearing down.
+            self.surfaces.clear()
+            self.art = self.backdrop = self.frost = None
+
+    def _theme(self, palette):
+        self.palette = palette
+        for widget, kind, primary, _, _ in self.surfaces:
+            if widget.winfo_exists():
+                self._apply_ink(widget.cget('style'), kind, primary)
+        self.schedule()
+
+    def _apply_ink(self, style, kind, primary):
+        if kind.endswith('button'):
+            text = {state: _glass_colors(self.palette, primary, state)[0]
+                    for state in ('normal', 'disabled', 'pressed', 'active')}
+            self.style.configure(style, foreground=text['normal'])
+            self.style.map(style, foreground=[(state, text[state]) for state in ('disabled', 'pressed', 'active')],
+                           focuscolor=[('focus', text['normal'])])
+        elif kind == 'label':
+            self.style.configure(style, foreground=self.palette.ink)
+
+    def schedule(self, *_):
+        if not self.closed and self.pending is None:
+            self.pending = self.root.after_idle(self.paint)
+
+    def add(self, widget, kind='panel'):
+        slot = f'{self.prefix}_{len(self.surfaces)}'
+        style = self.style
+        primary = str(widget.cget('style')) == 'Accent.TButton'
+        base = widget.winfo_class()
+        target = f'{slot}.{base}'
+        states = (('normal',), ('disabled',), ('focus', 'pressed'), ('focus', 'active'),
+                  ('focus',), ('pressed',), ('active',)) if kind.endswith('button') else (('normal',),)
+        # Tcl ttk elements are immutable; use stable image names across home reopenings.
+        registry = self.root._root().__dict__.setdefault('_azur_glass_images', {})
+        if slot not in registry:
+            images = {state: PhotoImage(master=self.root._root(), width=1, height=1) for state in states}
+            style.element_create(slot, 'image', images[('normal',)],
+                                 *((*state, images[state]) for state in states[1:]), width=1, height=1)
+            registry[slot] = images
+        images = registry[slot]
+        if kind.endswith('button'):
+            layout = button_layout(theme_manager(self.root).native_button_layout, slot)
+            style.configure(target, font=('Microsoft YaHei UI', 10, 'bold' if primary else 'normal'),
+                            padding=(10, 5) if primary else (8, 4), borderwidth=0)
+        elif base == 'TLabel':
+            # Paint the photo first, then let ttk lay out and draw the label.
+            layout = [(slot, {'sticky': 'nswe'}), ('Label.label', {'sticky': 'nswe'})]
+        else:
+            layout = [(slot, {'sticky': 'nswe'})]
+        style.layout(target, layout)
+        self._apply_ink(target, kind, primary)
+        widget.configure(style=target)
+        self.surfaces.append((widget, kind, primary, images, None))
+        widget.bind('<Configure>', self.schedule, add='+')
+        widget.bind('<Map>', self.schedule, add='+')
+
+    @staticmethod
+    def _replace(photo, pixels):
+        # PPM transfers opaque RGB pixels; put/paste at complete widget size.
+        from io import BytesIO
+        data = BytesIO()
+        pixels.save(data, 'PPM')
+        photo.configure(data=data.getvalue(), format='PPM', width=pixels.width, height=pixels.height)
+
+    def paint(self):
+        self.pending = None
+        root, t = self.root, self.palette
+        size = root.winfo_width(), root.winfo_height()
+        if min(size) < 2 or not root.winfo_ismapped():
+            return
+        key = (t.id, size)
+        if key != self.key:
+            if self.art_id != t.id:
+                try:
+                    with Image.open(cover_path(t.id, self.asset_root)) as source:
+                        self.art = source.convert('RGB')
+                except (OSError, ValueError):
+                    self.art = None
+                self.art_id = t.id
+            self.backdrop = home_backdrop(self.art, size) if self.art else Image.new('RGB', size, t.cover)
+            blurred = self.backdrop.filter(ImageFilter.GaussianBlur(3))
+            self.frost = Image.blend(blurred, Image.new('RGB', size, t.surface), .83)
+            self.key = key
+        rx, ry = root.winfo_rootx(), root.winfo_rooty()
+        for i, (widget, kind, primary, images, old) in enumerate(self.surfaces):
+            if not widget.winfo_exists() or not widget.winfo_ismapped():
+                continue
+            x, y = widget.winfo_rootx() - rx, widget.winfo_rooty() - ry
+            w, h = widget.winfo_width(), widget.winfo_height()
+            identity = (key, x, y, w, h)
+            if identity == old or min(w, h) < 2:
+                continue
+            box = x, y, x+w, y+h
+            base = self.backdrop if kind in ('backdrop', 'toolbar_button') else self.frost
+            tile = base.crop(box)
+            if kind.endswith('button'):
+                for spec, photo in images.items():
+                    state = next((flag for flag in spec if flag != 'focus'), 'normal')
+                    face, _ = glass_button_face(tile, t, primary, state, focused='focus' in spec)
+                    self._replace(photo, face)
+            else:
+                self._replace(images[('normal',)], tile)
+            # Image-element photo updates do not invalidate ttk's own draw cache.
+            # Reconfigure this widget only; don't broadcast a theme change on resize.
+            widget.configure(style=widget.cget('style'))
+            self.surfaces[i] = (widget, kind, primary, images, identity)
 
 
 def theme_manager(widget) -> ThemeManager:

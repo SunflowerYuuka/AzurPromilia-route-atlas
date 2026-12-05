@@ -1,129 +1,129 @@
-"""Headless contracts for theme cover rendering and ttk button layout."""
+"""Headless glass composition and ttk paint-order contracts."""
 import unittest
 from io import BytesIO
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock, patch, sentinel
 
-from PIL import Image
+from PIL import Image, ImageColor
 
 import susu_ui
 import theme
 
 
-def fake_canvas(width, height):
-    canvas = Mock(spec=susu_ui.tk.Canvas)
-    canvas.winfo_width.return_value = width
-    canvas.winfo_height.return_value = height
-    return canvas
-
-
 class ThemeCoverLayoutTests(unittest.TestCase):
-    def test_draw_cover_keeps_all_four_corners_in_portrait_and_landscape(self):
-        colors = ((255, 0, 0), (0, 255, 0), (0, 0, 255), (255, 255, 0))
-        source = Image.new('RGB', (12, 8))
-        for color, box in zip(colors, ((0, 0, 6, 4), (6, 0, 12, 4), (0, 4, 6, 8), (6, 4, 12, 8))):
-            source.paste(color, box)
-        palette = theme.theme_for('c')
-        for canvas_size, origin, image_size in (
-            ((24, 36), (0, 10), (24, 16)),
-            ((42, 20), (6, 0), (30, 20)),
-        ):
-            with self.subTest(canvas_size=canvas_size), BytesIO() as artwork:
-                source.save(artwork, format='PNG')
-                canvas = fake_canvas(*canvas_size)
-                with (patch.object(susu_ui, 'cover_path', return_value=artwork) as artwork_path,
-                      patch.object(susu_ui.ImageTk, 'PhotoImage', return_value=sentinel.photo) as photo):
-                    susu_ui._draw_cover(canvas, palette)
+    def test_button_image_must_paint_before_its_label(self):
+        def layout(border, overlay=False):
+            return [(border, {**({'border': '1'} if overlay else {}), 'sticky': 'nswe', 'children': [
+                ('Button.focus', {'sticky': 'nswe', 'children': [
+                    ('Button.padding', {'sticky': 'nswe', 'children': [
+                        ('Button.label', {'sticky': 'nswe'})]})]})]})]
 
-                artwork_path.assert_called_once_with('c', Path(susu_ui.__file__).resolve().parent / 'assets')
-                photo.assert_called_once()
-                rendered, = photo.call_args.args
-                self.assertEqual(photo.call_args.kwargs, {'master': canvas})
-                self.assertEqual(rendered.size, image_size)
-                right, bottom = rendered.width - 1, rendered.height - 1
-                corners = ((0, 0), (right, 0), (0, bottom), (right, bottom))
-                self.assertEqual(tuple(rendered.getpixel(point) for point in corners), colors)
-                canvas.configure.assert_called_once_with(background=palette.cover)
-                canvas.delete.assert_called_once_with('theme_cover')
-                canvas.create_image.assert_called_once_with(*origin, anchor='nw', image=sentinel.photo,
-                                                            tags='theme_cover')
-                canvas.create_rectangle.assert_not_called()
-                self.assertIs(canvas._theme_cover_photo, sentinel.photo)
-
-    def test_draw_cover_uses_palette_fallback_for_missing_file(self):
-        canvas = fake_canvas(42, 16)
-        palette = theme.theme_for('d')
-        missing = Path(__file__).with_name('missing-test-cover.png')
-        with (patch.object(susu_ui, 'cover_path', return_value=missing),
-              patch.object(susu_ui.ImageTk, 'PhotoImage') as photo):
-            susu_ui._draw_cover(canvas, palette)
-
-        photo.assert_not_called()
-        canvas.create_image.assert_not_called()
-        canvas.configure.assert_called_once_with(background=palette.cover)
-        canvas.delete.assert_called_once_with('theme_cover')
-        canvas.create_rectangle.assert_called_once_with(0, 0, 42, 16, fill=palette.cover, outline='',
-                                                        tags='theme_cover')
-
-    def test_cover_fit_contains_source_for_aspect_ratio_and_bounds(self):
-        fit = getattr(theme, 'cover_fit', None)
-        self.assertTrue(callable(fit), 'theme.cover_fit is the pure contain-layout seam')
-        for size in ((900, 360), (380, 600), (512, 341), (3, 2)):
-            x, y, w, h = fit((1536, 1024), size)
-            self.assertGreater(w, 0)
-            self.assertGreater(h, 0)
-            self.assertGreaterEqual(x, 0)
-            self.assertGreaterEqual(y, 0)
-            self.assertLessEqual(x + w, size[0])
-            self.assertLessEqual(y + h, size[1])
-            source_aspect = 1536 / 1024
-            box_aspect = size[0] / size[1]
-            expected_aspect = source_aspect
-            self.assertAlmostEqual(w / h, expected_aspect, places=2)
-
-    def test_theme_manager_replaces_only_clam_button_border_in_both_styles(self):
-        # Tk 8.6 clam has no Button.focus node: border -> padding -> label.
-        def clam_button(border):
-            return [(border, {'sticky': 'nswe', 'children': [
-                ('Button.padding', {'sticky': 'nswe', 'children': [
-                    ('Button.label', {'sticky': 'nswe'})]})]})]
-
-        layouts = {'TButton': clam_button('Button.border'), 'TCheckbutton': [('Checkbutton.padding', {})]}
+        layouts = {'TButton': layout('Button.border', overlay=True),
+                   'TCheckbutton': [('Checkbutton.padding', {})]}
         style = Mock(spec=theme.ttk.Style)
 
-        def layout(name, *new_layout):
-            if new_layout:
-                layouts[name], = new_layout
-            else:
-                return layouts[name]
+        def layout_command(name, *replacement):
+            if replacement:
+                layouts[name], = replacement
+            return layouts[name]
 
-        style.layout.side_effect = layout
+        style.layout.side_effect = layout_command
         root = Mock()
         root.tk.splitlist.return_value = ()
         with (patch.object(theme.ttk, 'Style', return_value=style),
               patch.object(theme.ThemeManager, '_style_checkbutton'),
               patch.object(theme.ImageTk, 'PhotoImage', return_value=sentinel.photo)):
             manager = theme.ThemeManager(root)
-            style.theme_use.assert_called_once_with('clam')
-            for theme_id in ('a', 'b'):
-                with self.subTest(theme_id=theme_id):
-                    manager.set_theme(theme_id)
-                    self.assertEqual(layouts['TButton'], clam_button(f'Azur.{theme_id}.round.border'))
-                    self.assertEqual(layouts['Accent.TButton'], clam_button(f'Azur.{theme_id}.cut.border'))
+            for theme_id in 'abcd':
+                manager.set_theme(theme_id)
+                self.assertEqual(layouts['TButton'], layout(f'Azur.{theme_id}.round.border'))
+                self.assertEqual(layouts['Accent.TButton'], layout(f'Azur.{theme_id}.cut.border'))
 
-    def test_home_cover_and_toolbar_are_distinct_rows(self):
-        layout = theme.build_home_cover_layout()
-        self.assertEqual(layout['cover_row'], 0)
-        self.assertEqual(layout['toolbar_row'], 1)
-        self.assertEqual(layout['content_row'], 2)
-        self.assertNotEqual(layout['cover_row'], layout['toolbar_row'])
-        source = Path('susu_ui.py').read_text(encoding='utf-8')
-        self.assertNotIn('toolbar.place(', source)
-        self.assertIn("button.grid(row=index // 2, column=index % 2", source)
+    def test_home_toolbar_reserves_separate_cells_for_all_four_actions(self):
+        self.assertEqual(tuple(susu_ui._toolbar_cells(4)), ((0, 0), (0, 1), (1, 0), (1, 1)))
+
+    def test_glass_button_text_has_contrast_even_over_black_and_white_art(self):
+        source = Image.new('RGB', (80, 30), '#000000')
+        source.paste('#ffffff', (40, 0, 80, 30))
+
+        def luminance(rgb):
+            channels = [v / 255 for v in rgb]
+            return sum(weight * (v / 12.92 if v <= .04045 else ((v + .055) / 1.055) ** 2.4)
+                       for weight, v in zip((.2126, .7152, .0722), channels))
+
+        for theme_id in 'abcd':
+            for primary in (False, True):
+                for state in ('normal', 'active', 'pressed', 'disabled'):
+                    with self.subTest(theme=theme_id, primary=primary, state=state):
+                        face, text = theme.glass_button_face(source, theme.theme_for(theme_id), primary, state)
+                        patches = [face.getpixel((x, 15)) for x in (20, 60)]
+                        self.assertNotEqual(*patches, 'artwork must show through the button face')
+                        for pixel in patches:
+                            dark, bright = sorted((luminance(pixel), luminance(ImageColor.getrgb(text))))
+                            self.assertGreaterEqual((bright + .05) / (dark + .05), 4.5)
+
+    def test_glass_focus_ring_does_not_repaint_the_text_area(self):
+        source = Image.new('RGB', (80, 30), '#908070')
+        for primary in (False, True):
+            args = source, theme.theme_for('a'), primary, 'active'
+            normal, text = theme.glass_button_face(*args)
+            focused, focused_text = theme.glass_button_face(*args, focused=True)
+            self.assertEqual(text, focused_text)
+            self.assertEqual(normal.getpixel((40, 15)), focused.getpixel((40, 15)))
+            self.assertNotEqual(normal.getpixel((40, 0)), focused.getpixel((40, 0)))
+
+    def test_home_backdrop_fills_window_and_preserves_all_four_corners(self):
+        source = Image.new('RGB', (24, 16))
+        colors = ((255, 0, 0), (0, 255, 0), (0, 0, 255), (255, 255, 0))
+        for color, box in zip(colors, ((0, 0, 12, 8), (12, 0, 24, 8), (0, 8, 12, 16), (12, 8, 24, 16))):
+            source.paste(color, box)
+        for size in ((96, 32), (36, 96), (48, 32)):
+            with self.subTest(size=size):
+                w, h = size
+                painted = theme.home_backdrop(source, size)
+                self.assertEqual(painted.size, size)
+                self.assertEqual(tuple(painted.getpixel(p) for p in ((0, 0), (w-1, 0), (0, h-1), (w-1, h-1))), colors)
+
+    def test_home_glass_recycles_tcl_images_and_does_not_remap_text_on_resize(self):
+        root = Mock(winfo_ismapped=lambda: True, winfo_width=lambda: 80, winfo_height=lambda: 32,
+                    winfo_rootx=lambda: 100, winfo_rooty=lambda: 150)
+        root._root.return_value = SimpleNamespace()
+        root.after_idle.return_value = 'paint-idle'
+        button = Mock(winfo_class=lambda: 'TButton', cget=lambda *_: '', winfo_exists=lambda: True,
+                      winfo_ismapped=lambda: True, winfo_width=lambda: 30, winfo_height=lambda: 20,
+                      winfo_rootx=lambda: 107, winfo_rooty=lambda: 155)
+        mock_style = Mock()
+        manager = SimpleNamespace(current=theme.theme_for('a'), bind=lambda widget, apply: apply(theme.theme_for('a')),
+                                  native_button_layout=[('Button.border', {'border': 1, 'children': [('Button.label', {})]})])
+        with (patch.object(theme, 'theme_manager', return_value=manager),
+              patch.object(theme.ttk, 'Style', return_value=mock_style),
+              patch.object(theme, 'PhotoImage', side_effect=lambda **_: Mock())):
+            glass = theme.HomeGlass(root, Path(__file__).with_name('missing-art-directory'))
+            glass.add(button, 'toolbar_button')
+            self.assertEqual(mock_style.element_create.call_args.args[1], 'image')
+            photos = root._root()._azur_glass_images['AzurHome0_0']
+            glass.paint()
+            first = photos[('normal',)].configure.call_args.kwargs
+            with Image.open(BytesIO(first['data'])) as ppm:
+                self.assertEqual(ppm.size, (30, 20))
+                self.assertEqual(ppm.getpixel((0, 0)), ImageColor.getrgb(manager.current.cover))
+            style_maps = mock_style.map.call_count
+            button.winfo_width = lambda: 42
+            glass.paint()
+            self.assertEqual(photos[('normal',)].configure.call_args.kwargs['width'], 42)
+            self.assertEqual(mock_style.map.call_count, style_maps)
+            glass.schedule()
+            glass._close(SimpleNamespace(widget=root), root._root()._azur_open_homes, 0)
+            root.after_cancel.assert_called_once_with('paint-idle')
+            for photo in photos.values():
+                photo.configure.assert_called_with(data='', width=1, height=1)
+            reopened = theme.HomeGlass(root, glass.asset_root)
+            reopened.add(button, 'toolbar_button')
+            mock_style.element_create.assert_called_once()
 
     def test_four_exports_are_declared_as_builder_assets(self):
-        from tools.build_windows import THEME_ASSETS, application_assets
-        self.assertEqual(len(THEME_ASSETS), 4)
+        from tools.build_windows import THEME_ASSETS
         self.assertEqual({Path(p).name for p in THEME_ASSETS}, {f'{key}.webp' for key in 'abcd'})
         self.assertEqual(tuple(THEME_ASSETS), tuple(f'assets/themes/{key}.webp' for key in 'abcd'))
 
