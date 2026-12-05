@@ -14,10 +14,11 @@ import theme
 class ThemeCoverLayoutTests(unittest.TestCase):
     def test_button_image_must_paint_before_its_label(self):
         def layout(border, overlay=False):
-            return [(border, {**({'border': '1'} if overlay else {}), 'sticky': 'nswe', 'children': [
-                ('Button.focus', {'sticky': 'nswe', 'children': [
-                    ('Button.padding', {'sticky': 'nswe', 'children': [
-                        ('Button.label', {'sticky': 'nswe'})]})]})]})]
+            contents = [('Button.padding', {'sticky': 'nswe', 'children': [
+                ('Button.label', {'sticky': 'nswe'})]})]
+            if overlay:
+                contents = [('Button.focus', {'sticky': 'nswe', 'children': contents})]
+            return [(border, {**({'border': '1'} if overlay else {}), 'sticky': 'nswe', 'children': contents})]
 
         layouts = {'TButton': layout('Button.border', overlay=True),
                    'TCheckbutton': [('Checkbutton.padding', {})]}
@@ -37,13 +38,20 @@ class ThemeCoverLayoutTests(unittest.TestCase):
             manager = theme.ThemeManager(root)
             for theme_id in 'abcd':
                 manager.set_theme(theme_id)
-                self.assertEqual(layouts['TButton'], layout(f'Azur.{theme_id}.round.border'))
-                self.assertEqual(layouts['Accent.TButton'], layout(f'Azur.{theme_id}.cut.border'))
+                self.assertEqual(layouts['TButton'], layout(f'Azur.{theme_id}.secondary.round.border'))
+                self.assertEqual(layouts['Accent.TButton'], layout(f'Azur.{theme_id}.primary.round.border'))
+                # ttk paints a rectangular background before our transparent
+                # nine-slice. Neither the face color nor clam state gray belongs there.
+                paper = theme.theme_for(theme_id).paper
+                for name in ('TButton', 'Accent.TButton'):
+                    mapping = next(call.kwargs for call in reversed(style.map.call_args_list)
+                                   if call.args == (name,))
+                    self.assertEqual(mapping['background'], [('disabled', paper), ('!disabled', paper)])
 
     def test_home_toolbar_reserves_separate_cells_for_all_four_actions(self):
         self.assertEqual(tuple(susu_ui._toolbar_cells(4)), ((0, 0), (0, 1), (1, 0), (1, 1)))
 
-    def test_glass_button_text_has_contrast_even_over_black_and_white_art(self):
+    def test_glass_and_opaque_button_text_remains_readable_in_each_state(self):
         source = Image.new('RGB', (80, 30), '#000000')
         source.paste('#ffffff', (40, 0, 80, 30))
 
@@ -56,12 +64,15 @@ class ThemeCoverLayoutTests(unittest.TestCase):
             for primary in (False, True):
                 for state in ('normal', 'active', 'pressed', 'disabled'):
                     with self.subTest(theme=theme_id, primary=primary, state=state):
-                        face, text = theme.glass_button_face(source, theme.theme_for(theme_id), primary, state)
-                        patches = [face.getpixel((x, 15)) for x in (20, 60)]
-                        self.assertNotEqual(*patches, 'artwork must show through the button face')
-                        for pixel in patches:
-                            dark, bright = sorted((luminance(pixel), luminance(ImageColor.getrgb(text))))
-                            self.assertGreaterEqual((bright + .05) / (dark + .05), 4.5)
+                        for glass in (False, True):
+                            face, text = theme.glass_button_face(source, theme.theme_for(theme_id), primary,
+                                                                state, glass=glass)
+                            patches = [face.getpixel((x, 15)) for x in (20, 60)]
+                            self.assertEqual(patches[0] != patches[1], glass,
+                                             'only glass face should show art')
+                            for pixel in patches:
+                                dark, bright = sorted((luminance(pixel), luminance(ImageColor.getrgb(text))))
+                                self.assertGreaterEqual((bright + .05) / (dark + .05), 4.5)
 
     def test_glass_focus_ring_does_not_repaint_the_text_area(self):
         source = Image.new('RGB', (80, 30), '#908070')
@@ -90,7 +101,7 @@ class ThemeCoverLayoutTests(unittest.TestCase):
                     winfo_rootx=lambda: 100, winfo_rooty=lambda: 150)
         root._root.return_value = SimpleNamespace()
         root.after_idle.return_value = 'paint-idle'
-        button = Mock(winfo_class=lambda: 'TButton', cget=lambda *_: '', winfo_exists=lambda: True,
+        button = Mock(master=root, winfo_class=lambda: 'TButton', cget=lambda *_: '', winfo_exists=lambda: True,
                       winfo_ismapped=lambda: True, winfo_width=lambda: 30, winfo_height=lambda: 20,
                       winfo_rootx=lambda: 107, winfo_rooty=lambda: 155)
         mock_style = Mock()

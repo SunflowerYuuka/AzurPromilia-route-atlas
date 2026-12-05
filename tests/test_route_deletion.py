@@ -44,6 +44,7 @@ class RouteDeletion(unittest.TestCase):
             mocks.enter_context(patch.object(app, 'ASSETS', self.root))
             mocks.enter_context(patch('susu_data.areas', return_value=[]))
             mocks.enter_context(patch.object(app, 'theme_manager'))
+            mocks.enter_context(patch.object(app, 'HomeGlass'))
             mode_switch = Mock(winfo_class=lambda: 'TCheckbutton')
             mode_label = Mock(winfo_class=lambda: 'TLabel')
             mocks.enter_context(patch.object(app, 'RouteModeControl', return_value=Mock(
@@ -228,6 +229,7 @@ class RouteDeletion(unittest.TestCase):
         planner, buttons = self.planner()
         self.assertIn('删除路线', buttons)
         with (patch.object(app.messagebox, 'askokcancel', return_value=True),
+              patch.object(planner, '_choose_live_target', return_value=Mock()),
               patch('overlay.Navigator') as nav,
               patch.object(app.messagebox, 'askyesno') as confirm):
             buttons['开始游戏导航'].command()
@@ -264,7 +266,7 @@ class RouteDeletion(unittest.TestCase):
         planner, buttons = self.planner()
         self.assertIsNone(planner.route)
         self.assertEqual(planner.items, [])
-        with patch.object(app.simpledialog, 'askstring', return_value='新路线'):
+        with patch('point_editor.ask_route_name', return_value='新路线'):
             buttons['新建'].command()
         self.assertEqual(planner.route['name'], '新路线')
         buttons['删除路线'].state.assert_called_with(['!disabled'])

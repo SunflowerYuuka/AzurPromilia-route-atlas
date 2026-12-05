@@ -1,9 +1,10 @@
 """Shared desktop palettes and in-place Tk/ttk theming."""
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import lru_cache
 from tkinter import PhotoImage, TclError, ttk
 
-from PIL import Image, ImageColor, ImageDraw, ImageFilter, ImageTk
+from PIL import Image, ImageChops, ImageColor, ImageDraw, ImageFilter, ImageTk
 
 # Keep the original default colors available to existing callers.
 PAPER = '#edf4fd'
@@ -99,6 +100,10 @@ def button_layout(default_layout, border_element):
         options = options.copy()
         if options.get('children'):
             options['children'] = button_layout(options['children'], border_element)
+        if name == 'Button.focus':
+            # The face supplies the focus ring; avoid a second rectangular outline.
+            result.extend(options.get('children', ()))
+            continue
         if name == 'Button.border':
             # TTK_BORDER draws the element *after* its children (ttkLayout.c).
             # That is fine for an outline, but a filled image hides the text.
@@ -124,6 +129,7 @@ class ThemeManager:
         self.native_button_layout = self._style.layout('TButton')
         self._check_padding, self._check_options = self._style.layout('TCheckbutton')[0]
         self._control_images = {}
+        self._home_tabs_enabled = False
         self._renders = {}
         self._current = theme_for(None)
         self._apply_styles()
@@ -174,6 +180,7 @@ class ThemeManager:
         self._style_combobox_popdowns()
         style.configure('TNotebook.Tab', padding=(10, 5), background=t.hover)
         style.map('TNotebook.Tab', background=[('selected', t.accent)], foreground=[('selected', t.accent_text)])
+        self._style_home_controls()
         self._style_checkbutton()
         style.configure('Card.TCheckbutton', background=t.surface, padding=(4, 2))
         for widget_class in ('Listbox', 'Text'):
@@ -182,13 +189,56 @@ class ThemeManager:
                                   ('highlightColor', t.focus), ('highlightBackground', t.line)):
                 self._root.option_add(f'*{widget_class}.{option}', color)
         for primary, style_name in ((False, 'TButton'), (True, 'Accent.TButton')):
-            foreground = t.accent_text if primary else t.ink
-            style.configure(style_name, background=t.accent if primary else t.surface, foreground=foreground,
-                            borderwidth=0, padding=(10, 5) if primary else (8, 4),
-                            font=('Microsoft YaHei UI', 10, 'bold' if primary else 'normal'))
-            style.map(style_name, foreground=[('disabled', t.muted), ('!disabled', foreground)])
+            _style_button(style, style_name, t, primary, glass=False)
             border = self._button_border(primary)
             style.layout(style_name, button_layout(self.native_button_layout, border))
+
+    def _style_home_controls(self):
+        t, style = self.current, self._style
+        # Keep the native client geometry but neutralize clam's fixed bevel.
+        edges = ('bordercolor', 'lightcolor', 'darkcolor')
+        bevel = ('background', *edges)
+        style.configure('Home.TNotebook', **dict.fromkeys(bevel, t.surface), tabmargins=(0, 0, 0, 3))
+        style.map('Home.TNotebook', **dict.fromkeys(bevel, [('disabled', t.surface), ('!disabled', t.surface)]))
+        if self._home_tabs_enabled:
+            self._style_home_tabs(t, style)
+        for name in ('Home.TEntry', 'Home.TCombobox'):
+            style.configure(name, background=t.surface, fieldbackground=t.surface,
+                            **dict.fromkeys(edges, t.surface))
+            style.map(name, **dict.fromkeys(edges, [('focus', t.focus), ('!focus', t.surface)]),
+                      foreground=[('disabled', t.muted), ('!disabled', t.ink)],
+                      background=[('!disabled', t.surface), ('disabled', t.disabled)],
+                      fieldbackground=[('!disabled', t.surface), ('disabled', t.disabled)])
+
+    def home_notebook_style(self):
+        """Opt in to rounded planner tabs and return the notebook style name."""
+        if not self._home_tabs_enabled:
+            self._home_tabs_enabled = True
+            self._style_home_tabs(self.current, self._style)
+        return 'Home.TNotebook'
+
+    def _style_home_tabs(self, t, style):
+        name = 'Home.TNotebook.Tab'
+        element = f'Azur.{t.id}.round.tab'
+        if element not in self._control_images:
+            def photo(fill, focus=None):
+                return _round_photo(self._root, fill, t.line, focus, gutter=2)
+
+            normal = photo(t.hover)
+            variants = [('disabled', photo(t.disabled)),
+                        ('selected', 'focus', photo(t.accent, t.accent_text)),
+                        ('selected', photo(t.accent)), ('active', photo(t.pressed))]
+            style.element_create(element, 'image', normal, *variants, border=9,
+                                 padding=(0, 0, 2, 0), sticky='nswe')
+            self._control_images[element] = normal, variants
+        # The notebook still lays out and hit-tests the native tab, and ttk
+        # still paints its label/mnemonic. Only its face and focus ring change.
+        style.layout(name, [(element, {'sticky': 'nswe', 'children': [
+            ('Notebook.padding', {'sticky': 'nswe', 'children': [('Notebook.label', {'sticky': 'nswe'})]})
+        ]})])
+        style.configure(name, padding=(10, 5))
+        style.map(name, padding=[('disabled', (10, 5)), ('!disabled', (10, 5))],
+                  foreground=[('disabled', t.muted), ('selected', t.accent_text), ('!selected', t.ink)])
 
     def _style_combobox_popdowns(self):
         t, tk = self.current, self._root.tk
@@ -230,18 +280,15 @@ class ThemeManager:
 
     def _button_border(self, primary):
         t = self.current
-        shape = 'cut' if primary else 'round'
-        element = f'Azur.{t.id}.{shape}.border'
+        role = 'primary' if primary else 'secondary'
+        element = f'Azur.{t.id}.{role}.round.border'
         if element not in self._control_images:
-            normal, hover, pressed = ((t.accent, t.primary_hover, t.primary_pressed) if primary
-                                      else (t.surface, t.hover, t.pressed))
-            states = [(('disabled',), t.disabled, False), (('focus', 'pressed'), pressed, True),
-                      (('focus', 'active'), hover, True), (('focus',), normal, True),
-                      (('pressed',), pressed, False), (('active',), hover, False)]
-            default = _button_image(self._root, primary, normal, t.line, None)
-            ring = t.accent_text if primary else t.focus
-            variants = [(*state, _button_image(self._root, primary, fill, t.line, ring if focused else None))
-                        for state, fill, focused in states]
+            def photo(spec):
+                text, fill, _ = _button_colors(t, primary, _button_state(spec), glass=False)
+                return _round_photo(self._root, fill, t.line, text if 'focus' in spec else None)
+
+            default = photo(('normal',))
+            variants = [(*spec, photo(spec)) for spec in _BUTTON_STATES[1:]]
             self._style.element_create(element, 'image', default, *variants, border=9,
                                         padding=(0, 0, 0, 0), sticky='nswe')
             # Keeping border and padding independent prevents a stretched 9-slice
@@ -250,30 +297,56 @@ class ThemeManager:
         return element
 
 
-def _button_image(root, cut, fill, line, focus):
-    # Keep the fixed corners and stretch only the center of the 9-slice image.
+_BUTTON_RADIUS = 6
+_BUTTON_STATES = (('normal',), ('disabled',), ('focus', 'pressed'), ('focus', 'active'),
+                  ('focus',), ('pressed',), ('active',))
+
+
+def _button_state(spec):
+    return next((flag for flag in spec if flag != 'focus'), 'normal')
+
+
+def _style_button(style, name, t, primary, *, glass):
+    text = {state: _button_colors(t, primary, state, glass=glass)[0]
+            for state in ('normal', 'disabled', 'pressed', 'active')}
+    # ttk inserts a background element before the custom layout. Under the
+    # transparent nine-slice its rectangular fill must be the parent paper,
+    # not clam's disabled/pressed/active gray nor the primary accent.
+    style.configure(name, foreground=text['normal'], background=t.paper, borderwidth=0,
+                    padding=(10, 5) if primary else (8, 4),
+                    font=('Microsoft YaHei UI', 10, 'bold' if primary else 'normal'))
+    style.map(name, foreground=[(state, text[state]) for state in ('disabled', 'pressed', 'active')]
+                               + [('!disabled', text['normal'])],
+              background=[('disabled', t.paper), ('!disabled', t.paper)])
+
+
+@lru_cache(maxsize=32)
+def _round_mask(size, radius, inset=0):
+    # Supersample curves only. BOX keeps fully outside pixels exactly zero.
     scale = 3
-    edge = 23 * scale - 1
-    image = Image.new('RGBA', (24 * scale, 24 * scale))
-    draw = ImageDraw.Draw(image)
+    w, h = size
+    mask = Image.new('L', (w * scale, h * scale))
+    if min(w, h) > 2 * inset:
+        lo = inset * scale
+        radius = max(0, min(radius, min(w, h) / 2) - inset)
+        ImageDraw.Draw(mask).rounded_rectangle((lo, lo, w * scale - lo - 1, h * scale - lo - 1),
+                                               radius=radius * scale, fill=255)
+    return mask.resize(size, Image.Resampling.BOX)
 
-    def outline(inset, color):
-        lo, hi = inset * scale, edge - inset * scale
-        corner = (6 - inset) * scale
-        if cut:
-            draw.polygon([(lo + corner, lo), (hi - corner, lo), (hi, lo + corner), (hi, hi - corner),
-                          (hi - corner, hi), (lo + corner, hi), (lo, hi - corner), (lo, lo + corner)], fill=color)
-        else:
-            draw.rounded_rectangle((lo, lo, hi, hi), radius=corner, fill=color)
 
-    outline(0, line)
+def _round_photo(root, fill, line, focus, *, gutter=0):
+    # Keep the fixed corners and stretch only the center of the 9-slice image.
+    image = Image.new('RGB', (24 - gutter, 24), line)
+    box = 0, 0, *image.size
     if focus:
-        # The inner ring contrasts with both the outer border and the button face.
-        outline(1, focus)
-        outline(3, fill)
-    else:
-        outline(1, fill)
-    return ImageTk.PhotoImage(image.resize((24, 24), Image.Resampling.LANCZOS), master=root)
+        image.paste(focus, box, _round_mask(image.size, _BUTTON_RADIUS, 1))
+    image.paste(fill, box, _round_mask(image.size, _BUTTON_RADIUS, 3 if focus else 1))
+    image.putalpha(_round_mask(image.size, _BUTTON_RADIUS))
+    if gutter:
+        with_gutter = Image.new('RGBA', (24, 24))
+        with_gutter.paste(image)
+        image = with_gutter
+    return ImageTk.PhotoImage(image, master=root)
 
 
 def _check_image(root, t, fill, mark=None):
@@ -336,7 +409,8 @@ def _luminance(rgb):
     return sum(weight * linear(v) for weight, v in zip((.2126, .7152, .0722), rgb))
 
 
-def _glass_colors(t, primary, state):
+@lru_cache(maxsize=128)
+def _button_colors(t, primary, state, *, glass):
     if state == 'disabled':
         text, fill = t.muted, t.disabled
     elif primary:
@@ -348,43 +422,66 @@ def _glass_colors(t, primary, state):
     # Black and white bound all possible art pixels, not just their average.
     fg = _luminance(ImageColor.getrgb(text))
     rgb = ImageColor.getrgb(fill)
-    alpha = .70 if state != 'disabled' else .85
-    while alpha <= .951:
+    alpha = (85 if state == 'disabled' else 70) if glass else 100
+    for opacity in range(alpha, 96 if glass else 101, 5):
+        alpha = opacity / 100
         ends = [_luminance(tuple(int(alpha * v + (1-alpha) * edge) for v in rgb)) for edge in (0, 255)]
         ratios = [(max(bg, fg)+.05)/(min(bg, fg)+.05) for bg in ends]
         if min(ratios) >= 4.5 and not ends[0] <= fg <= ends[1]:
             return text, rgb, alpha
-        alpha += .05
     # Retain slight translucence even if the palette fill cannot contrast with its ink.
-    return ('#101820', (253, 253, 253), .90) if fg < .18 else ('#ffffff', (16, 16, 16), .90)
+    alpha = .90 if glass else 1.0
+    return ('#101820', (253, 253, 253), alpha) if fg < .18 else ('#ffffff', (16, 16, 16), alpha)
 
 
-def glass_button_face(source, t, primary, state, *, focused=False):
-    text, rgb, alpha = _glass_colors(t, primary, state)
-    outline = text if focused else t.line
-    line_width = 2 if focused else 1
-    w, h = source.size
-    face = Image.blend(source, Image.new('RGB', source.size, rgb), alpha)
-    if min(w, h) < 10:
-        return face, text
-    mask = Image.new('L', source.size)
-    pattern = ImageDraw.Draw(mask)
-    points = ((5, 0), (w-6, 0), (w-1, 5), (w-1, h-6), (w-6, h-1),
-              (5, h-1), (0, h-6), (0, 5))
-    painted = ImageDraw.Draw(face)
-    if primary:
-        pattern.polygon(points, fill=255)
-        painted.polygon(points, outline=outline, width=line_width)
-    else:
-        pattern.rounded_rectangle((0, 0, w-1, h-1), radius=6, fill=255)
-        painted.rounded_rectangle((0, 0, w-1, h-1), radius=6, outline=outline, width=line_width)
-    return Image.composite(face, source, mask), text
+def _round_surface(source, fill, radius, line, line_width=1, *, clip=None):
+    mask = _round_mask(source.size, radius)
+    if clip is not None:
+        # Parent edge pixels are already composited. Paint only inside the
+        # fully covered area, not on the parent's antialiased fringe.
+        mask = ImageChops.multiply(mask, clip.point(_FULL_COVERAGE))
+    edge = Image.new('RGB', source.size, line)
+    edge.paste(fill, mask=_round_mask(source.size, radius, line_width))
+    return Image.composite(edge, source, mask), mask
+
+
+_FULL_COVERAGE = [0] * 255 + [255]
+
+
+def glass_button_face(source, t, primary, state, *, focused=False, glass=True, clip=None):
+    text, rgb, alpha = _button_colors(t, primary, state, glass=glass)
+    # Keep the normal rim at rest. On focus a contrasting two-pixel ring
+    # follows the exact same rounded shape without covering the text area.
+    fill = Image.blend(source, Image.new('RGB', source.size, rgb), alpha)
+    face, _ = _round_surface(source, fill, _BUTTON_RADIUS, text if focused else t.line,
+                             2 if focused else 1, clip=clip)
+    return face, text
+
+
+@dataclass
+class _HomeSurface:
+    widget: object
+    kind: str
+    primary: bool
+    images: dict
+    style: str
+    muted: bool
+    identity: tuple | None = None
+    pixels: Image.Image | None = None
+    clip: Image.Image | None = None
 
 
 class HomeGlass:
-    """Paint pixels matching each widget's position, while Tk draws its text."""
+    """Paint widget-relative surfaces while Tk draws native text and controls.
+
+    Pass ``asset_root=None`` for solid palette surfaces. Use ``match`` for
+    layout-only frames and ``checkbutton`` for native checks. Inset rectangular
+    native children inside round cards, panels and fields; Tk itself does not
+    clip child windows to a curve.
+    """
     def __init__(self, root, asset_root):
         self.root, self.asset_root, self.style = root, asset_root, ttk.Style(root)
+        self.translucent = asset_root is not None
         self.surfaces = []
         self.pending = None
         self.closed = False
@@ -413,8 +510,8 @@ class HomeGlass:
                 self.pending = None
             # The immutable Tcl elements retain these image names for reuse.
             # Release the full-size buffers (and their encoded PPM data) now.
-            for _, _, _, images, _ in self.surfaces:
-                for photo in images.values():
+            for surface in self.surfaces:
+                for photo in surface.images.values():
                     try:
                         photo.configure(data='', width=1, height=1)
                         photo.blank()
@@ -425,56 +522,69 @@ class HomeGlass:
 
     def _theme(self, palette):
         self.palette = palette
-        for widget, kind, primary, _, _ in self.surfaces:
-            if widget.winfo_exists():
-                self._apply_ink(widget.cget('style'), kind, primary)
+        for surface in self.surfaces:
+            if surface.widget.winfo_exists():
+                if surface.kind == 'checkbutton':
+                    self.style.layout(surface.style, self._checkbutton_layout(surface.style.partition('.')[0]))
+                self._apply_ink(surface)
         self.schedule()
 
-    def _apply_ink(self, style, kind, primary):
-        if kind.endswith('button'):
-            text = {state: _glass_colors(self.palette, primary, state)[0]
-                    for state in ('normal', 'disabled', 'pressed', 'active')}
-            self.style.configure(style, foreground=text['normal'])
-            self.style.map(style, foreground=[(state, text[state]) for state in ('disabled', 'pressed', 'active')],
-                           focuscolor=[('focus', text['normal'])])
-        elif kind == 'label':
-            self.style.configure(style, foreground=self.palette.ink)
+    def _apply_ink(self, surface):
+        if surface.kind in ('button', 'toolbar_button'):
+            _style_button(self.style, surface.style, self.palette, surface.primary, glass=self.translucent)
+        elif surface.kind == 'checkbutton':
+            t = self.palette
+            self.style.configure(surface.style, padding=(4, 2), foreground=t.ink, focuscolor=t.focus)
+            self.style.map(surface.style, foreground=[('disabled', t.muted), ('!disabled', t.ink)])
+        elif surface.kind == 'label':
+            t = self.palette
+            self.style.configure(surface.style, foreground=t.muted if surface.muted else t.ink)
 
     def schedule(self, *_):
         if not self.closed and self.pending is None:
             self.pending = self.root.after_idle(self.paint)
 
     def add(self, widget, kind='panel'):
-        slot = f'{self.prefix}_{len(self.surfaces)}'
-        style = self.style
-        primary = str(widget.cget('style')) == 'Accent.TButton'
+        original = str(widget.cget('style'))
         base = widget.winfo_class()
-        target = f'{slot}.{base}'
-        states = (('normal',), ('disabled',), ('focus', 'pressed'), ('focus', 'active'),
-                  ('focus',), ('pressed',), ('active',)) if kind.endswith('button') else (('normal',),)
-        # Tcl ttk elements are immutable; use stable image names across home reopenings.
+        is_button = kind in ('button', 'toolbar_button')
+        # Keep a stable slot within each state signature. A reopened planner
+        # may use a slot for a frame previously occupied by a button, or vice versa.
+        index = len(self.surfaces)
+        slot = f'{self.prefix}_{index}'
         registry = self.root._root().__dict__.setdefault('_azur_glass_images', {})
+        states = _BUTTON_STATES if is_button else (('normal',),)
+        if slot in registry and tuple(registry[slot]) != states:
+            slot += '_button' if is_button else '_surface'
         if slot not in registry:
             images = {state: PhotoImage(master=self.root._root(), width=1, height=1) for state in states}
-            style.element_create(slot, 'image', images[('normal',)],
-                                 *((*state, images[state]) for state in states[1:]), width=1, height=1)
+            self.style.element_create(slot, 'image', images[('normal',)],
+                                      *((*state, images[state]) for state in states[1:]), width=1, height=1)
             registry[slot] = images
-        images = registry[slot]
-        if kind.endswith('button'):
+        target = f'{slot}.{base}'
+        if is_button:
             layout = button_layout(theme_manager(self.root).native_button_layout, slot)
-            style.configure(target, font=('Microsoft YaHei UI', 10, 'bold' if primary else 'normal'),
-                            padding=(10, 5) if primary else (8, 4), borderwidth=0)
+        elif kind == 'checkbutton':
+            layout = self._checkbutton_layout(slot)
         elif base == 'TLabel':
             # Paint the photo first, then let ttk lay out and draw the label.
             layout = [(slot, {'sticky': 'nswe'}), ('Label.label', {'sticky': 'nswe'})]
         else:
             layout = [(slot, {'sticky': 'nswe'})]
-        style.layout(target, layout)
-        self._apply_ink(target, kind, primary)
+        self.style.layout(target, layout)
+        surface = _HomeSurface(widget, kind, original == 'Accent.TButton', registry[slot], target,
+                               original.startswith('Muted.'))
+        self._apply_ink(surface)
         widget.configure(style=target)
-        self.surfaces.append((widget, kind, primary, images, None))
+        self.surfaces.append(surface)
         widget.bind('<Configure>', self.schedule, add='+')
         widget.bind('<Map>', self.schedule, add='+')
+        self.schedule()
+
+    def _checkbutton_layout(self, slot):
+        # Draw the parent tile first; retain all native checkbutton content.
+        # Read TCheckbutton again after each palette swaps its indicator image.
+        return [(slot, {'sticky': 'nswe'}), *self.style.layout('TCheckbutton')]
 
     @staticmethod
     def _replace(photo, pixels):
@@ -484,6 +594,26 @@ class HomeGlass:
         pixels.save(data, 'PPM')
         photo.configure(data=data.getvalue(), format='PPM', width=pixels.width, height=pixels.height)
 
+    def _parent_surface(self, widget, rendered):
+        """Find pixels drawn by the nearest painted or intentionally solid ancestor."""
+        parent = widget.master
+        while parent is not None and parent is not self.root:
+            if parent in rendered:
+                return rendered[parent], None
+            cls = parent.winfo_class()
+            if cls in ('TPanedwindow', 'TNotebook', 'TFrame'):
+                style = str(parent.cget('style'))
+                return None, (self.palette.surface if style in ('Card.TFrame', 'Home.TNotebook')
+                              else self.palette.paper)
+            if cls in ('Frame', 'Labelframe', 'Panedwindow'):
+                color = parent.cget('background')
+                try:
+                    return None, ImageColor.getrgb(color)
+                except ValueError:
+                    return None, tuple(v // 257 for v in parent.winfo_rgb(color))
+            parent = parent.master
+        return None, None
+
     def paint(self):
         self.pending = None
         root, t = self.root, self.palette
@@ -492,40 +622,73 @@ class HomeGlass:
             return
         key = (t.id, size)
         if key != self.key:
-            if self.art_id != t.id:
+            if self.translucent and self.art_id != t.id:
                 try:
                     with Image.open(cover_path(t.id, self.asset_root)) as source:
                         self.art = source.convert('RGB')
                 except (OSError, ValueError):
                     self.art = None
                 self.art_id = t.id
-            self.backdrop = home_backdrop(self.art, size) if self.art else Image.new('RGB', size, t.cover)
-            blurred = self.backdrop.filter(ImageFilter.GaussianBlur(3))
-            self.frost = Image.blend(blurred, Image.new('RGB', size, t.surface), .83)
+            self.backdrop = (home_backdrop(self.art, size) if self.art else
+                             Image.new('RGB', size, t.cover if self.translucent else t.paper))
+            blurred = self.backdrop.filter(ImageFilter.GaussianBlur(3)) if self.translucent else self.backdrop
+            self.frost = Image.blend(blurred, Image.new('RGB', size, t.surface), .83 if self.translucent else 1)
             self.key = key
         rx, ry = root.winfo_rootx(), root.winfo_rooty()
-        for i, (widget, kind, primary, images, old) in enumerate(self.surfaces):
-            if not widget.winfo_exists() or not widget.winfo_ismapped():
-                continue
+
+        def depth(surface):
+            count, parent = 0, surface.widget.master
+            while parent is not None and parent is not root:
+                count, parent = count + 1, parent.master
+            return count
+
+        rendered = {}
+        live = (s for s in self.surfaces if s.widget.winfo_exists() and s.widget.winfo_ismapped())
+        for surface in sorted(live, key=depth):
+            widget, kind = surface.widget, surface.kind
             x, y = widget.winfo_rootx() - rx, widget.winfo_rooty() - ry
             w, h = widget.winfo_width(), widget.winfo_height()
-            identity = (key, x, y, w, h)
-            if identity == old or min(w, h) < 2:
+            if min(w, h) < 2:
                 continue
             box = x, y, x+w, y+h
-            base = self.backdrop if kind in ('backdrop', 'toolbar_button') else self.frost
-            tile = base.crop(box)
-            if kind.endswith('button'):
-                for spec, photo in images.items():
-                    state = next((flag for flag in spec if flag != 'focus'), 'normal')
-                    face, _ = glass_button_face(tile, t, primary, state, focused='focus' in spec)
-                    self._replace(photo, face)
-            else:
-                self._replace(images[('normal',)], tile)
-            # Image-element photo updates do not invalidate ttk's own draw cache.
-            # Reconfigure this widget only; don't broadcast a theme change on resize.
-            widget.configure(style=widget.cget('style'))
-            self.surfaces[i] = (widget, kind, primary, images, identity)
+            parent, color = (None, None) if kind == 'backdrop' else self._parent_surface(widget, rendered)
+            identity = key, box, color, parent.identity if parent else None
+            if identity != surface.identity:
+                clip = None
+                if parent:
+                    px, py = parent.identity[1][:2]
+                    region = x-px, y-py, x-px+w, y-py+h
+                    tile = parent.pixels.crop(region)
+                    if parent.clip is not None:
+                        clip = parent.clip.crop(region)
+                elif color is not None:
+                    tile = Image.new('RGB', (w, h), color)
+                else:
+                    tile = self.backdrop.crop(box)
+
+                if kind in ('button', 'toolbar_button'):
+                    for spec, photo in surface.images.items():
+                        face, _ = glass_button_face(tile, t, surface.primary, _button_state(spec),
+                                                    focused='focus' in spec, glass=self.translucent, clip=clip)
+                        self._replace(photo, face)
+                else:
+                    radius = {'card': 16, 'panel': 9, 'field': 7}.get(kind)
+                    if radius:
+                        if kind == 'card':
+                            fill = self.frost.crop(box)
+                        elif kind == 'field':
+                            # Native inset controls share this exact surface color.
+                            fill = t.surface
+                        else:
+                            fill = (Image.blend(tile, Image.new('RGB', (w, h), t.surface), .65)
+                                    if self.translucent else t.paper)
+                        tile, clip = _round_surface(tile, fill, radius, t.line, clip=clip)
+                    self._replace(surface.images[('normal',)], tile)
+                # Photo updates do not invalidate ttk's own draw cache. Refresh
+                # only this widget, without resetting its command or state.
+                widget.configure(style=surface.style)
+                surface.identity, surface.pixels, surface.clip = identity, tile, clip
+            rendered[widget] = surface
 
 
 def theme_manager(widget) -> ThemeManager:

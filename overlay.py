@@ -12,7 +12,7 @@ from tkinter import ttk
 from typing import NamedTuple
 
 import numpy as np
-from PIL import Image, ImageOps, ImageTk
+from PIL import Image, ImageDraw, ImageOps, ImageTk
 
 from capture_target import CAPTURE_MODES, FIXED, FOREGROUND_COMPAT, TargetLost, WindowTarget
 from navigation_session import NavigationSession, visible_route
@@ -1115,19 +1115,33 @@ def _hud_shortcut(key):
 def _hud_action(canvas, box, theme, action, *, primary=False):
     x1, y1, x2, y2 = box
     r = min(6, (x2-x1)/2, (y2-y1)/2)
-    if primary:
-        points = (x1+r, y1, x2-r, y1, x2, y1+r, x2, y2-r,
-                  x2-r, y2, x1+r, y2, x1, y2-r, x1, y1+r)
-    else:
-        # Doubled points keep the sides straight in Tk's smoothed polygon.
-        points = (x1+r, y1, x1+r, y1, x2-r, y1, x2-r, y1, x2, y1,
-                  x2, y1+r, x2, y1+r, x2, y2-r, x2, y2-r, x2, y2,
-                  x2-r, y2, x2-r, y2, x1+r, y2, x1+r, y2, x1, y2,
-                  x1, y2-r, x1, y2-r, x1, y1+r, x1, y1+r, x1, y1)
-    canvas.create_polygon(*points, smooth=not primary, outline=theme.line,
+    # Doubled points keep the sides straight in Tk's smoothed polygon.
+    points = (x1+r, y1, x1+r, y1, x2-r, y1, x2-r, y1, x2, y1,
+              x2, y1+r, x2, y1+r, x2, y2-r, x2, y2-r, x2, y2,
+              x2-r, y2, x2-r, y2, x1+r, y2, x1+r, y2, x1, y2,
+              x1, y2-r, x1, y2-r, x1, y1+r, x1, y1+r, x1, y1)
+    canvas.create_polygon(*points, smooth=True, outline=theme.line,
                           fill=theme.accent if primary else theme.surface,
                           activefill=theme.primary_hover if primary else theme.hover,
                           tags=(f'act:{action}',))
+
+
+_STOP_SIZE = (155, 42)
+
+
+def _stop_face(palette, fill):
+    """Composite the curved face on the opaque stop window's own paper color."""
+    width, height = _STOP_SIZE
+    scale = 3
+    face = Image.new('RGB', (width * scale, height * scale), palette.paper)
+    # Tk's native class binding offsets the image for sunken relief. Keep
+    # the artwork inside the image edge so that offset cannot clip the border.
+    inset = 2 * scale
+    ImageDraw.Draw(face).rounded_rectangle((inset, inset, face.width - 1 - inset, face.height - 1 - inset),
+                                          radius=6 * scale, fill=fill,
+                                          outline=palette.line, width=scale)
+    # Average only the covered samples; Lanczos ringing tints even untouched corners.
+    return face.resize(_STOP_SIZE, Image.Resampling.BOX)
 
 
 def _hud_text(canvas, x, y, text, width, *, backing=None, **style):
@@ -1220,13 +1234,18 @@ class Navigator:
         self.canvas.bind('<ButtonRelease-1>', lambda _: setattr(self, 'drag', None))
         self.hud.bind('<Escape>', lambda _: self.close())
         manager = theme_manager(root)
-        palette = manager.current
-        self.stop_window = self._window('155x42-12+12')
+        width, height = _STOP_SIZE
+        self.stop_window = self._window(f'{width}x{height}-12+12')
         self.stop_button = tk.Button(self.stop_window, text='■   停止导航   F12', command=self.close,
-                                     bg=palette.accent, fg=palette.accent_text, activebackground=palette.primary_hover,
-                                     activeforeground=palette.accent_text, relief='flat', bd=0, font=HUD_TITLE,
+                                     relief='flat', bd=0, font=HUD_TITLE, compound='center',
                                      highlightthickness=0, cursor='hand2', takefocus=False)
         self.stop_button.pack(fill='both', expand=True)
+        # Only swap the art; Tk's Button class still owns presses and activation.
+        self._stop_state, self._stop_armed = 'normal', False
+        for sequence, event in (('<Enter>', 'enter'), ('<Leave>', 'leave'), ('<ButtonPress-1>', 'press'),
+                                ('<ButtonRelease-1>', 'release')):
+            self.stop_button.bind(sequence, lambda e, k=event: self._stop_pointer(e, k), add='+')
+        manager.bind(self.stop_button, self._apply_stop_theme)
         self.stop_window.deiconify()
         self.stop_window.update_idletasks()
         self.shared = {'excluded': (), 'capture_target': target,
@@ -1259,9 +1278,32 @@ class Navigator:
         manager.bind(self.hud, self._apply_hud_theme)
         self._tick()
 
-    def _apply_hud_theme(self, palette):
-        self.stop_button.configure(bg=palette.accent, fg=palette.accent_text,
-                                   activebackground=palette.primary_hover, activeforeground=palette.accent_text)
+    def _apply_stop_theme(self, palette):
+        self.stop_window.configure(bg=palette.paper)
+        self.stop_button.configure(bg=palette.paper, activebackground=palette.paper,
+                                   fg=palette.accent_text, activeforeground=palette.accent_text)
+        fills = dict(normal=palette.accent, hover=palette.primary_hover, pressed=palette.primary_pressed)
+        self._stop_faces = {state: ImageTk.PhotoImage(_stop_face(palette, fill), master=self.stop_window)
+                            for state, fill in fills.items()}
+        self.stop_button.configure(image=self._stop_faces[self._stop_state])
+
+    def _stop_pointer(self, event, kind):
+        if kind == 'enter':
+            # Tk crossing events carry the Button1Mask bit if the press is
+            # still held. A release outside need not reach this widget.
+            self._stop_armed = self._stop_armed and bool(event.state & 0x100)
+            self._stop_state = 'pressed' if self._stop_armed else 'hover'
+        elif kind == 'leave':
+            self._stop_state = 'normal'
+        elif kind == 'press':
+            self._stop_armed, self._stop_state = True, 'pressed'
+        else:  # release; preserve normal if the pointer has left the button
+            self._stop_armed = False
+            if self._stop_state != 'normal':
+                self._stop_state = 'hover'
+        self.stop_button.configure(image=self._stop_faces[self._stop_state])
+
+    def _apply_hud_theme(self, _palette):
         self._draw()
 
     def _window(self, geometry):
@@ -1705,6 +1747,7 @@ class Navigator:
         self.stop_button.configure(text='■   停止导航   F12')
         self.session.reset_arrival()
         win = self.viewer = tk.Toplevel(self.root)
+        theme_manager(self.root).bind(win, lambda theme: win.configure(background=theme.paper))
         win.title(target['name'] + ' · 参考图')
         win.attributes('-topmost', True)
         win.protocol('WM_DELETE_WINDOW', self._close_view)

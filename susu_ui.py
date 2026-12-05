@@ -13,6 +13,14 @@ from theme import HomeGlass, theme_manager
 
 
 SITE = 'https://lsxy.susudesu.com/'
+ASSETS = Path(__file__).resolve().parent / 'assets'
+
+
+def planner_surface(glass, parent, kind='match', **options):
+    """Make a themed surround without changing the child widgets' layouts."""
+    frame = ttk.Frame(parent, **options)
+    glass.add(frame, kind)
+    return frame
 
 
 def choose_points(parent, areas, on_create, *, on_navigate=None, on_legacy=None, on_exit=None,
@@ -29,13 +37,21 @@ def choose_points(parent, areas, on_create, *, on_navigate=None, on_legacy=None,
 class RouteModeControl(ttk.Frame):
     """A route mode switch shared by the home draft and saved-route planner."""
 
-    def __init__(self, parent, on_change):
+    def __init__(self, parent, on_change, *, glass=None):
         super().__init__(parent)
+        if glass is not None:
+            glass.add(self, 'match')
         self.mode = tk.StringVar(self, value=ROUTE_FOLLOWING)
-        ttk.Checkbutton(self, text='显示路线', variable=self.mode,
-                        onvalue=ROUTE_FOLLOWING, offvalue=TARGET_NAVIGATION,
-                        command=lambda: on_change(self.mode.get())).pack(side='left')
+        check = ttk.Checkbutton(self, text='显示路线', variable=self.mode,
+                                onvalue=ROUTE_FOLLOWING, offvalue=TARGET_NAVIGATION,
+                                style='Card.TCheckbutton' if glass is not None else 'TCheckbutton',
+                                command=lambda: on_change(self.mode.get()))
+        if glass is not None:
+            glass.add(check, 'checkbutton')
+        check.pack(side='left')
         self.label = ttk.Label(self)
+        if glass is not None:
+            glass.add(self.label, 'label')
         self.label.pack(side='left', padx=8)
         self.mode.trace_add('write', self._update_label)
         self._update_label()
@@ -44,12 +60,12 @@ class RouteModeControl(ttk.Frame):
         self.label.configure(text=MODE_LABELS[self.mode.get()])
 
 
-def _listbox(parent, height):
-    frame = ttk.Frame(parent)
+def _listbox(glass, parent, height):
+    frame = planner_surface(glass, parent, 'field', padding=4)
     frame.pack(fill='both', expand=True, pady=3)
     box = tk.Listbox(frame, height=height, width=32, exportselection=False,
                      relief='flat', highlightthickness=1, activestyle='dotbox', borderwidth=0)
-    theme_manager(box).bind(box, lambda t: box.configure(**t.list_options))
+    theme_manager(box).bind(box, lambda t: box.configure(**(t.list_options | {'highlightbackground': t.surface})))
     scroll = ttk.Scrollbar(frame, orient='vertical', command=box.yview)
     box.configure(yscrollcommand=scroll.set)
     scroll.pack(side='right', fill='y')
@@ -80,7 +96,10 @@ class _Picker(tk.Toplevel):
         close = on_exit or self.destroy
         self.protocol('WM_DELETE_WINDOW', close)
         self.bind('<Escape>', lambda _: close())
-        self.geometry(f'{min(1060, self.winfo_screenwidth()-40)}x{min(700, self.winfo_screenheight()-100)}')
+        available_width = self.winfo_screenwidth() - 40
+        available_height = self.winfo_screenheight() - 100
+        self.minsize(min(760, available_width), min(570, available_height))
+        self.geometry(f'{min(1060, available_width)}x{min(700, available_height)}')
         self.areas, self.on_create = areas, on_create
         self.area = None
         self.drafts = {}
@@ -92,38 +111,53 @@ class _Picker(tk.Toplevel):
         self.count = tk.StringVar(self)
         self.route_count = tk.StringVar(self)
 
-        panel = ttk.Frame(self, padding=(14, 10))
+        glass = HomeGlass(self, ASSETS)
+
+        def button(parent, *, kind='button', **options):
+            control = ttk.Button(parent, **options)
+            glass.add(control, kind)
+            return control
+
+        def label(parent, **options):
+            control = ttk.Label(parent, **options)
+            glass.add(control, 'label')
+            return control
+
+        panel = planner_surface(glass, self, 'backdrop', padding=(14, 10))
         panel.pack(fill='both', expand=True)
         panel.columnconfigure(0, weight=1)
         panel.rowconfigure(1, weight=1)
-        toolbar = ttk.Frame(panel)
+        toolbar = planner_surface(glass, panel, 'card', padding=8)
         toolbar.grid(row=0, column=0, columnspan=2, sticky='ew', pady=(0, 10))
         for column in range(2):
             toolbar.columnconfigure(column, weight=1)
         self.on_export = on_export
         actions = [('导入 ZIP', on_import), ('导出 ZIP', self._export),
                    ('设置', on_settings), ('原规划器', on_legacy or self.destroy)]
-        for (row, column), (label, callback) in zip(_toolbar_cells(len(actions)), actions):
-            button = ttk.Button(toolbar, text=label, command=callback)
-            button.grid(row=row, column=column, sticky='ew', padx=2, pady=1)
-            if label == '导出 ZIP':
-                self.export_button = button
-            if label == '原规划器':
-                self.legacy_button = button
+        for (row, column), (title, callback) in zip(_toolbar_cells(len(actions)), actions):
+            control = button(toolbar, kind='toolbar_button', text=title, command=callback)
+            control.grid(row=row, column=column, sticky='ew', padx=2, pady=1)
+            if title == '导出 ZIP':
+                self.export_button = control
+            if title == '原规划器':
+                self.legacy_button = control
             if callback is None:
-                button.state(['disabled'])
+                control.state(['disabled'])
 
-        map_panel = ttk.Frame(panel, padding=10, style='Card.TFrame')
+        map_panel = planner_surface(glass, panel, 'card', padding=10)
         map_panel.grid(row=1, column=0, sticky='nsew', padx=(0, 10))
-        top = ttk.Frame(map_panel, style='Card.TFrame')
+        top = planner_surface(glass, map_panel)
         top.pack(fill='x', pady=(0, 8))
-        ttk.Label(top, text='区域地图', style='Card.TLabel', font=('Microsoft YaHei UI', 13, 'bold')).pack(side='left')
-        self.area_menu = ttk.Combobox(top, state='readonly', width=20, values=[area['name'] for area in areas])
-        self.area_menu.pack(side='right')
+        label(top, text='区域地图', font=('Microsoft YaHei UI', 13, 'bold')).pack(side='left')
+        area_field = planner_surface(glass, top, 'field', padding=4)
+        area_field.pack(side='right')
+        self.area_menu = ttk.Combobox(area_field, style='Home.TCombobox', state='readonly', width=20,
+                                      values=[area['name'] for area in areas])
+        self.area_menu.pack(fill='x')
         self.area_menu.bind('<<ComboboxSelected>>', self._switch)
-        ttk.Label(map_panel, text='单击添加点　·　左 / 右键拖动　·　滚轮缩放', style='Muted.Card.TLabel').pack(
+        label(map_panel, text='单击添加点　·　左 / 右键拖动　·　滚轮缩放', style='Muted.TLabel').pack(
             side='bottom', anchor='w', pady=(6, 0))
-        ttk.Label(map_panel, text='↑ 高处　 ↓ 低处　 ✓ 已探索　 ① 路线顺序', style='Card.TLabel').pack(
+        label(map_panel, text='↑ 高处　 ↓ 低处　 ✓ 已探索　 ① 路线顺序').pack(
             side='bottom', anchor='w', pady=(4, 0))
         self.canvas = tk.Canvas(map_panel, width=240, height=180, highlightthickness=0)
         self.canvas.pack(fill='both', expand=True)
@@ -136,86 +170,88 @@ class _Picker(tk.Toplevel):
         self.markers = MarkerRenderer(self.canvas)
         self.pan_redraw = None
 
-        side = ttk.Frame(panel, padding=(10, 8), style='Card.TFrame')
+        side = planner_surface(glass, panel, 'card', padding=(10, 8))
         side.grid(row=1, column=1, sticky='nsew')
         side.columnconfigure(0, weight=1)
         side.rowconfigure(0, weight=1)
         side.rowconfigure(2, weight=1)
-        self.modes = ttk.Notebook(side)
-        self.modes.grid(row=0, column=0, sticky='nsew')
-        resources, free = ttk.Frame(self.modes, padding=6), ttk.Frame(self.modes, padding=8)
+        resources_panel = planner_surface(glass, side, 'field', padding=8)
+        resources_panel.grid(row=0, column=0, sticky='nsew')
+        self.modes = ttk.Notebook(resources_panel, style=manager.home_notebook_style())
+        self.modes.pack(fill='both', expand=True)
+        resources = ttk.Frame(self.modes, style='Card.TFrame', padding=6)
+        free = ttk.Frame(self.modes, style='Card.TFrame', padding=8)
         self.modes.add(resources, text='资源点连线')
         self.modes.add(free, text='自由点连线')
-        ttk.Label(free, text='依次点击地图，添加自由点。').pack(anchor='w')
+        label(free, text='依次点击地图，添加自由点。').pack(anchor='w')
         self.category_text = tk.StringVar(self)
-        self.category_button = ttk.Button(resources, textvariable=self.category_text, command=self._categories)
+        self.category_button = button(resources, textvariable=self.category_text, command=self._categories)
         self.category_button.pack(fill='x')
-        search_bar = ttk.Frame(resources)
+        search_bar = planner_surface(glass, resources)
         search_bar.pack(fill='x', pady=(5, 2))
-        ttk.Label(search_bar, text='搜索').pack(side='left', padx=(0, 6))
-        self.search = ttk.Entry(search_bar, textvariable=self.search_text, width=18)
-        self.search.pack(side='left', fill='x', expand=True)
-        result_bar = ttk.Frame(resources)
+        label(search_bar, text='搜索').pack(side='left', padx=(0, 6))
+        search_field = planner_surface(glass, search_bar, 'field', padding=4)
+        search_field.pack(side='left', fill='x', expand=True)
+        self.search = ttk.Entry(search_field, style='Home.TEntry', textvariable=self.search_text, width=18)
+        self.search.pack(fill='x')
+        result_bar = planner_surface(glass, resources)
         result_bar.pack(side='bottom', fill='x')
-        ttk.Label(result_bar, textvariable=self.count, style='Muted.TLabel').pack(side='left')
-        self.add_button = ttk.Button(result_bar, text='加入路线', command=self._add_result)
+        label(result_bar, textvariable=self.count, style='Muted.TLabel').pack(side='left')
+        self.add_button = button(result_bar, text='加入路线', command=self._add_result)
         self.add_button.pack(side='right')
-        explored_bar = ttk.Frame(resources)
+        explored_bar = planner_surface(glass, resources)
         explored_bar.pack(side='bottom', fill='x', pady=2)
         self.hide_button = ttk.Checkbutton(explored_bar, text='隐藏已探索', variable=self.hide_explored,
-                                           command=self._filter)
+                                           style='Card.TCheckbutton', command=self._filter)
+        glass.add(self.hide_button, 'checkbutton')
         self.hide_button.pack(side='left')
-        self.explored_button = ttk.Button(explored_bar, text='标记已探索', command=self._toggle_result)
+        self.explored_button = button(explored_bar, text='标记已探索', command=self._toggle_result)
         self.explored_button.pack(side='right')
-        self.results = _listbox(resources, 4)
+        self.results = _listbox(glass, resources, 4)
         self.results.bind('<Double-Button-1>', self._add_result)
         self.results.bind('<Return>', self._add_result)
         self.results.bind('<<ListboxSelect>>', self._highlight)
 
-        ttk.Label(side, textvariable=self.route_count, style='Card.TLabel', font=('Microsoft YaHei UI', 12, 'bold')).grid(
+        label(side, textvariable=self.route_count, font=('Microsoft YaHei UI', 12, 'bold')).grid(
             row=1, column=0, sticky='w', pady=(8, 1))
-        list_panel = ttk.Frame(side, style='Card.TFrame')
+        list_panel = planner_surface(glass, side)
         list_panel.grid(row=2, column=0, sticky='nsew')
-        self.route = _listbox(list_panel, 3)
-        bar = ttk.Frame(side, style='Card.TFrame')
+        self.route = _listbox(glass, list_panel, 3)
+        bar = planner_surface(glass, side)
         bar.grid(row=3, column=0, sticky='ew')
-        self.undo_button = ttk.Button(bar, text='撤销末点', command=lambda: self._remove(-1))
-        self.undo_button.pack(side='left', expand=True, fill='x', padx=(0, 4))
-        self.remove_button = ttk.Button(bar, text='移除选中点', command=self._remove_selected)
-        self.remove_button.pack(side='left', expand=True, fill='x')
-        self.mark_route_button = ttk.Button(bar, text='整条标已探索', command=self._mark_route)
-        self.mark_route_button.pack(side='left', expand=True, fill='x', padx=(4, 0))
-        self.unmark_route_button = ttk.Button(bar, text='整条路线标记未探索', command=self._unmark_route)
-        self.unmark_route_button.pack(side='left', expand=True, fill='x', padx=(4, 0))
-        label_bar = ttk.Frame(side, style='Card.TFrame')
-        label_bar.grid(row=4, column=0, sticky='ew', pady=(8, 6))
-        ttk.Label(label_bar, text='路线名称', style='Card.TLabel').pack(side='left', padx=(0, 6))
-        self.name = ttk.Entry(label_bar, textvariable=self.route_name, width=16)
-        self.name.pack(side='left', fill='x', expand=True)
-        self.route_mode = RouteModeControl(side, lambda _: self._draw())
+        for column in range(2):
+            bar.columnconfigure(column, weight=1)
+        self.undo_button = button(bar, text='撤销末点', command=lambda: self._remove(-1))
+        self.remove_button = button(bar, text='移除选中点', command=self._remove_selected)
+        self.mark_route_button = button(bar, text='整条标已探索', command=self._mark_route)
+        self.unmark_route_button = button(bar, text='整条路线标记未探索', command=self._unmark_route)
+        route_buttons = (self.undo_button, self.remove_button, self.mark_route_button, self.unmark_route_button)
+        for (row, column), control in zip(_toolbar_cells(len(route_buttons)), route_buttons):
+            control.grid(row=row, column=column, sticky='ew', padx=(0, 4) if column == 0 else 0, pady=1)
+        label_bar = planner_surface(glass, side)
+        label_bar.grid(row=4, column=0, sticky='ew', pady=(6, 4))
+        label(label_bar, text='路线名称').pack(side='left', padx=(0, 6))
+        name_field = planner_surface(glass, label_bar, 'field', padding=4)
+        name_field.pack(side='left', fill='x', expand=True)
+        self.name = ttk.Entry(name_field, style='Home.TEntry', textvariable=self.route_name, width=16)
+        self.name.pack(fill='x')
+        self.route_mode = RouteModeControl(side, lambda _: self._draw(), glass=glass)
         if self.include_mode:
             self.route_mode.grid(row=5, column=0, sticky='w', pady=(0, 4))
         else:
             self.route_mode.grid_remove()
-        actions = ttk.Frame(side, style='Card.TFrame')
+        actions = planner_surface(glass, side)
         actions.grid(row=6, column=0, sticky='ew')
-        self.create_button = ttk.Button(actions, text='创建路线', command=self._create)
+        self.create_button = button(actions, text='创建路线', command=self._create)
         self.create_button.pack(side='left', expand=True, fill='x', padx=(0, 4))
-        self.navigate_button = ttk.Button(actions, text='开始导航', style='Accent.TButton', command=self._navigate)
+        self.navigate_button = button(actions, text='开始导航', style='Accent.TButton', command=self._navigate)
         self.navigate_button.pack(side='left', expand=True, fill='x')
 
-        footer = ttk.Frame(panel)
+        footer = planner_surface(glass, panel, 'panel', padding=8)
         footer.grid(row=2, column=0, columnspan=2, sticky='ew', pady=(6, 0))
-        ttk.Label(footer, text='素素地图 · 站点原创内容 CC BY-NC 4.0 · 游戏素材归原权利人', style='Muted.TLabel').pack(side='left')
-        ttk.Button(footer, text='访问原站 ↗', command=lambda: webbrowser.open(SITE)).pack(side='right')
-        glass = HomeGlass(self, Path(__file__).resolve().parent / 'assets')
-        glass.add(panel, 'backdrop')
-        glass.add(toolbar, 'backdrop')
-        self._apply_glass(glass, map_panel)
-        self._apply_glass(glass, side)
-        self._apply_glass(glass, footer)
-        for button in toolbar.winfo_children():
-            glass.add(button, 'toolbar_button')
+        label(footer, text='素素地图 · 站点原创内容 CC BY-NC 4.0 · 游戏素材归原权利人',
+              style='Muted.TLabel').pack(side='left')
+        button(footer, text='访问原站 ↗', command=lambda: webbrowser.open(SITE)).pack(side='right')
         self.canvas.bind('<Configure>', self._draw)
         self.canvas.bind('<ButtonPress-1>', self._left_start)
         self.canvas.bind('<B1-Motion>', self._left_move)
@@ -223,23 +259,12 @@ class _Picker(tk.Toplevel):
         self.search_text.trace_add('write', self._filter)
         self.route_name.trace_add('write', self._enable_create)
         self.modes.bind('<<NotebookTabChanged>>', self._filter)
+        self.modes.enable_traversal()
         self.canvas.bind('<MouseWheel>', self._zoom)
         self.canvas.bind('<ButtonPress-3>', self._pan_start)
         self.canvas.bind('<B3-Motion>', self._pan)
         self.area_menu.current(0)
         self._switch()
-
-    @staticmethod
-    def _apply_glass(glass, widget):
-        if isinstance(widget, ttk.Button):
-            glass.add(widget, 'button')
-        elif isinstance(widget, ttk.Label):
-            glass.add(widget, 'label')
-        elif isinstance(widget, (ttk.Frame, ttk.Notebook)):
-            if isinstance(widget, ttk.Frame):
-                glass.add(widget)
-            for child in widget.winfo_children():
-                _Picker._apply_glass(glass, child)
 
     def _switch(self, *_):
         if self.area is not None:
@@ -286,15 +311,20 @@ class _Picker(tk.Toplevel):
         popup.resizable(False, False)
         popup.protocol('WM_DELETE_WINDOW', self._close_categories)
         popup.bind('<Escape>', lambda _: self._close_categories())
-        frame = ttk.Frame(popup, padding=6)
-        frame.pack(fill='both', expand=True)
-        ttk.Button(frame, text='完成', command=self._close_categories).pack(side='bottom', fill='x', pady=(6, 0))
         manager = theme_manager(popup)
         manager.bind(popup, lambda t: popup.configure(background=t.paper))
-        canvas = tk.Canvas(frame, width=215, height=min(260, max(64, 32 * len(self.category_vars))),
+        glass = HomeGlass(popup, None)
+        frame = planner_surface(glass, popup, 'card', padding=8)
+        frame.pack(fill='both', expand=True, padx=6, pady=6)
+        done = ttk.Button(frame, text='完成', command=self._close_categories)
+        glass.add(done, 'button')
+        done.pack(side='bottom', fill='x', pady=(6, 0))
+        category_list = planner_surface(glass, frame, 'field', padding=4)
+        category_list.pack(fill='both', expand=True)
+        canvas = tk.Canvas(category_list, width=215, height=min(260, max(64, 32 * len(self.category_vars))),
                            highlightthickness=0)
         manager.bind(canvas, lambda t: canvas.configure(background=t.surface))
-        scroll = ttk.Scrollbar(frame, orient='vertical', command=canvas.yview)
+        scroll = ttk.Scrollbar(category_list, orient='vertical', command=canvas.yview)
         scroll.pack(side='right', fill='y')
         canvas.configure(yscrollcommand=scroll.set)
         canvas.pack(side='left', fill='both', expand=True)
@@ -310,6 +340,7 @@ class _Picker(tk.Toplevel):
             icon = self.markers.photo(self.category_icons[name], 20)
             if icon is not None:
                 check.configure(image=icon, compound='left')
+            glass.add(check, 'checkbutton')
             check.pack(fill='x')
             self.category_checks[name] = check
         popup.update_idletasks()

@@ -5,14 +5,14 @@ import os
 from collections import ChainMap
 from pathlib import Path
 import tkinter as tk
-from tkinter import ttk, messagebox, filedialog, simpledialog
+from tkinter import ttk, messagebox, filedialog
 from uuid import uuid4
 from PIL import Image, ImageTk
 from capture_target import FIXED, FOREGROUND_COMPAT
 from routes import Library, MODE_LABELS, ROUTE_FOLLOWING
-from susu_ui import RouteModeControl
+from susu_ui import RouteModeControl, planner_surface
 from point_editor import edit_point, preview
-from theme import draw_emblem, theme_manager
+from theme import HomeGlass, theme_manager
 
 BASE = Path(__file__).resolve().parent
 ASSETS = BASE / 'assets'
@@ -94,83 +94,111 @@ class App:
 
     def build(self):
         manager = theme_manager(self.root)
+        glass = HomeGlass(self.root, ASSETS)
         self.route_buttons = []
 
-        def route_button(parent, **options):
-            button = ttk.Button(parent, **options)
-            self.route_buttons.append(button)
-            return button
-        header=tk.Frame(self.root,padx=16,pady=10)
-        header.pack(fill='x')
-        mark = tk.Canvas(header, width=28, height=28, highlightthickness=0)
-        mark.pack(side='left', padx=(0, 8))
-        heading_label = tk.Label(header, text='星原  /  探索导航', font=('Microsoft YaHei UI',16,'bold'))
-        heading_label.pack(side='left')
+        def button(parent, *, kind='button', needs_route=False, **options):
+            control = ttk.Button(parent, **options)
+            glass.add(control, kind)
+            if needs_route:
+                self.route_buttons.append(control)
+            return control
 
-        def paint_header(t):
-            header.configure(background=t.heading)
-            heading_label.configure(background=t.heading, foreground=t.heading_text)
-            mark.configure(background=t.heading)
-            draw_emblem(mark, 14, 14, t)
+        def label(parent, **options):
+            control = ttk.Label(parent, **options)
+            glass.add(control, 'label')
+            return control
 
-        manager.bind(header, paint_header)
-        for label,fn in [('设置',self.configure),('导出 ZIP',self.export),('导入 ZIP',self.import_route),('素素地图 · 查找资源',self.search_catalog)]:
-            button = route_button if fn == self.export else ttk.Button
-            button(header,text=label,command=fn).pack(side='right',padx=3)
-        main=ttk.Panedwindow(self.root,orient='horizontal')
-        main.pack(fill='both',expand=True)
-        left=ttk.Frame(main,padding=8)
-        side=ttk.Frame(main,padding=10,width=315)
-        main.add(left,weight=3)
-        main.add(side,weight=1)
-        tools=ttk.Frame(left)
-        tools.pack(fill='x',pady=(0,6))
-        for title,mode in [('浏览 / 拖动','browse'),('添加资源','resource'),('段上插点','waypoint'),('设起点','start')]:
-            button = ttk.Button if mode == 'browse' else route_button
-            button(tools,text=title,command=lambda m=mode:self.set_mode(m)).pack(side='left',padx=1)
-        ttk.Button(tools,text='全图',width=5,command=self.fit).pack(side='right')
-        self.canvas=tk.Canvas(left,highlightthickness=0,width=540,height=420)
-        self.canvas.pack(fill='both',expand=True)
+        backdrop = planner_surface(glass, self.root, 'backdrop', padding=10)
+        backdrop.pack(fill='both', expand=True)
+        header = planner_surface(glass, backdrop, 'card', padding=10)
+        header.pack(fill='x', pady=(0, 8))
+        label(header, text='星原  /  探索导航', font=('Microsoft YaHei UI', 16, 'bold')).pack(side='left', padx=5)
+        for title, action in [('设置', self.configure), ('导出 ZIP', self.export), ('导入 ZIP', self.import_route),
+                              ('素素地图 · 查找资源', self.search_catalog)]:
+            button(header, kind='toolbar_button', needs_route=action == self.export,
+                   text=title, command=action).pack(side='right', padx=3)
+
+        status = planner_surface(glass, backdrop, 'panel', padding=(10, 5))
+        status.pack(side='bottom', fill='x', pady=(6, 0))
+        label(status, textvariable=self.status).pack(fill='x')
+        # Keep the native sash; its background is the theme paper, not a glass image.
+        main = ttk.Panedwindow(backdrop, orient='horizontal')
+        main.pack(fill='both', expand=True)
+        left = planner_surface(glass, main)
+        side = planner_surface(glass, main, 'card', padding=10, width=315)
+        main.add(left, weight=3)
+        main.add(side, weight=1)
+        tools = planner_surface(glass, left, 'card', padding=8)
+        tools.pack(fill='x', pady=(0, 6))
+        for title, mode in [('浏览 / 拖动', 'browse'), ('添加资源', 'resource'), ('段上插点', 'waypoint'), ('设起点', 'start')]:
+            button(tools, kind='toolbar_button', needs_route=mode != 'browse', text=title,
+                   command=lambda m=mode: self.set_mode(m)).pack(side='left', padx=1)
+        button(tools, kind='toolbar_button', text='全图', width=5, command=self.fit).pack(side='right')
+
+        foot = planner_surface(glass, left, 'panel', padding=8)
+        foot.pack(side='bottom', fill='x', pady=(6, 0))
+        self.source_label = label(foot)
+        self.source_label.pack(side='left')
+        filter_field = planner_surface(glass, foot, 'field', padding=4)
+        filter_field.pack(side='right')
+        filt = ttk.Combobox(filter_field, textvariable=self.filter, values=['全部点位', '仅资源点', '仅路径点'],
+                            style='Home.TCombobox', state='readonly', width=9)
+        filt.pack(fill='x')
+        filt.bind('<<ComboboxSelected>>', lambda _: self.draw())
+
+        map_frame = planner_surface(glass, left, 'card', padding=8)
+        map_frame.pack(fill='both', expand=True)
+        self.canvas = tk.Canvas(map_frame, highlightthickness=0, width=540, height=420)
+        self.canvas.pack(fill='both', expand=True)
         manager.bind(self.canvas, self._paint_map_surround)
         for event,fn in [('<Configure>',lambda _:self.draw()),('<ButtonPress-1>',self.press),('<B1-Motion>',self.move),('<ButtonRelease-1>',self.release),('<MouseWheel>',self.wheel)]:
             self.canvas.bind(event,fn)
-        foot=ttk.Frame(left)
-        foot.pack(fill='x',pady=4)
-        self.source_label = ttk.Label(foot)
-        self.source_label.pack(side='left')
-        filt=ttk.Combobox(foot,textvariable=self.filter,values=['全部点位','仅资源点','仅路径点'],state='readonly',width=9)
-        filt.pack(side='right');filt.bind('<<ComboboxSelected>>',lambda _:self.draw())
-        ttk.Label(side,text='采集路线',font=('Microsoft YaHei UI',14,'bold')).pack(anchor='w')
-        row=ttk.Frame(side);row.pack(fill='x',pady=6)
-        self.combo=ttk.Combobox(row,state='readonly',width=22)
-        self.combo.pack(side='left',fill='x',expand=True)
-        self.combo.bind('<<ComboboxSelected>>',lambda _:self.select(self.combo.current()))
-        self.archive_button = route_button(row,text='删除路线',command=self.delete_route)
-        self.archive_button.pack(side='left',padx=(4,0))
-        ttk.Button(row,text='新建',width=5,command=self.new).pack(side='left',padx=(4,0))
-        self.route_mode=RouteModeControl(side,self.change_route_mode)
+
+        label(side, text='采集路线', font=('Microsoft YaHei UI', 14, 'bold')).pack(anchor='w')
+        row = planner_surface(glass, side)
+        row.pack(fill='x', pady=(4, 2))
+        row.columnconfigure(0, weight=1)
+        route_field = planner_surface(glass, row, 'field', padding=4)
+        route_field.grid(row=0, column=0, sticky='ew')
+        self.combo = ttk.Combobox(route_field, style='Home.TCombobox', state='readonly', width=14)
+        self.combo.pack(fill='x')
+        self.combo.bind('<<ComboboxSelected>>', lambda _: self.select(self.combo.current()))
+        self.archive_button = button(row, needs_route=True, text='删除路线', command=self.delete_route)
+        self.archive_button.grid(row=0, column=1, padx=(4, 0))
+        button(row, text='新建', width=0, command=self.new).grid(row=0, column=2, padx=(4, 0))
+        self.route_mode = RouteModeControl(side, self.change_route_mode, glass=glass)
         self.route_mode.pack(anchor='w')
-        ttk.Label(side,textvariable=self.subtitle).pack(anchor='w',pady=4)
-        self.list=tk.Listbox(side,exportselection=False,activestyle='none',width=31,height=11,bd=0,highlightthickness=1,font=('Microsoft YaHei UI',10))
-        self.list.pack(fill='both',expand=True)
-        manager.bind(self.list, lambda t: self.list.configure(**t.list_options))
+        label(side, textvariable=self.subtitle).pack(anchor='w', pady=4)
+        route_list = planner_surface(glass, side, 'field', padding=4)
+        self.list = tk.Listbox(route_list, exportselection=False, activestyle='none', width=31, height=8,
+                               bd=0, highlightthickness=1, font=('Microsoft YaHei UI', 10))
+        self.list.pack(fill='both', expand=True)
+        manager.bind(self.list, lambda t: self.list.configure(**(t.list_options | {'highlightbackground': t.surface})))
         self.list.bind('<<ListboxSelect>>',lambda _:self.draw())
         self.list.bind('<Double-Button-1>',lambda _:self.edit())
         self.list.bind('<ButtonPress-1>',lambda e:setattr(self,'list_drag',self.list.nearest(e.y)))
         self.list.bind('<ButtonRelease-1>',self.list_drop)
+
+        actions = planner_surface(glass, side)
+        actions.pack(side='bottom', fill='x', pady=(4, 0))
+        route_list.pack(fill='both', expand=True)
         for buttons in [[('编辑点位',self.edit),('查看附图',self.view),('移除点位',self.remove)], [('上移',lambda:self.reorder(-1)),('下移',lambda:self.reorder(1)),('最近邻排序',self.sort)], [('完成',lambda:self.progress('done')),('跳过',lambda:self.progress('skip')),('撤销',lambda:self.progress('undo')),('重置',self.reset)]]:
-            row=ttk.Frame(side);row.pack(fill='x',pady=2)
-            for label,fn in buttons:
-                route_button(row,text=label,width=7,command=fn).pack(side='left',fill='x',expand=True,padx=1)
-        self.mark_route_button = route_button(side, text='整条路线标记已探索', command=self.mark_saved_route)
-        self.mark_route_button.pack(fill='x', pady=2)
-        self.unmark_route_button = route_button(side, text='整条路线标记未探索', command=self.mark_saved_route_unexplored)
-        self.unmark_route_button.pack(fill='x', pady=2)
-        route_button(side,text='用录屏试走',command=lambda:self.navigate(True)).pack(fill='x',pady=(10,2))
-        route_button(side,text='开始游戏导航',style='Accent.TButton',command=lambda:self.navigate(False)).pack(fill='x',pady=2)
-        route_button(side,text='前台兼容导航（屏幕取景）',
-                     command=lambda:self.navigate(False, capture_mode=FOREGROUND_COMPAT)).pack(fill='x',pady=2)
-        ttk.Label(self.root,textvariable=self.status,padding=(12,6)).pack(fill='x')
+            row = planner_surface(glass, actions)
+            row.pack(fill='x', pady=1)
+            for title, action in buttons:
+                # Explicitly override clam's inherited minimum button width here.
+                button(row, needs_route=True, text=title, width=0, command=action).pack(
+                    side='left', fill='x', expand=True, padx=1)
+        self.mark_route_button = button(actions, needs_route=True, text='整条路线标记已探索', command=self.mark_saved_route)
+        self.mark_route_button.pack(fill='x', pady=1)
+        self.unmark_route_button = button(actions, needs_route=True, text='整条路线标记未探索', command=self.mark_saved_route_unexplored)
+        self.unmark_route_button.pack(fill='x', pady=1)
+        button(actions, needs_route=True, text='用录屏试走', command=lambda: self.navigate(True)).pack(fill='x', pady=(5, 1))
+        button(actions, needs_route=True, text='开始游戏导航', style='Accent.TButton',
+               command=lambda: self.navigate(False)).pack(fill='x', pady=1)
+        button(actions, needs_route=True, text='前台兼容导航（屏幕取景）',
+               command=lambda: self.navigate(False, capture_mode=FOREGROUND_COMPAT)).pack(fill='x', pady=1)
 
     def save_settings(self):
         persisted = {key: value for key, value in self.settings.items() if not key.startswith('_')}
@@ -606,7 +634,9 @@ class App:
         self.lib.save(route);self.items.append(route);self.select(len(self.items)-1)
 
     def new(self):
-        name=simpledialog.askstring('新建路线','路线名称',parent=self.root)
+        from point_editor import ask_route_name
+
+        name=ask_route_name(self.root)
         if name and name.strip():
             route=dict(id=uuid4().hex,name=name.strip(),map=self.map_info.copy(),mode=ROUTE_FOLLOWING,points=[],progress=[]);self.lib.save(route);self.items.append(route);self.select(len(self.items)-1);self.set_mode('resource')
 
