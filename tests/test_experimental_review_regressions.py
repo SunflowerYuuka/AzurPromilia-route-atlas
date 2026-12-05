@@ -68,22 +68,31 @@ class EggMotionTests(unittest.TestCase):
 
 
 class ResultScopedDiagnosticsTests(unittest.TestCase):
-    def run_worker(self, frames, tracker=None, *, masker=None, settings=None, writer=None):
+    def run_worker(self, frames, tracker=None, *, masker=None, settings=None, writer=None, rotate_at=None):
         import overlay
         from contextlib import nullcontext
         settings = {'susu_area': 'fixture', 'record_diagnostics': True, **(settings or {})}
         factory = patch('susu_tracker.tracker_for', return_value=tracker) if tracker is not None else nullcontext()
         events, outputs = [], []
         stop = threading.Event()
-        generation = SimpleNamespace(generation=4)
+        geometry = (1920, 1080), (0, 0)
+        generations = [overlay.WindowGeneration(1, geometry, measure=lambda _: geometry) for _ in range(2)]
+        backend = 'screen' if settings.get('capture_mode') == overlay.FOREGROUND_COMPAT else 'window'
 
         class Source:
-            capture_context = overlay.CaptureContext(1, (1920, 1080), (55, 33, 235, 213),
-                                                     (0, 0), 'window', generation)
+            capture_context = None
             arrival_epoch = None
 
             def read(self, excluded):
-                return next(inputs)
+                index, value = next(inputs)
+                if isinstance(value, Exception):
+                    raise value
+                generation = generations[int(rotate_at is not None and index >= rotate_at)]
+                if generation is generations[1]:
+                    generations[0].set()
+                self.capture_context = overlay.CaptureContext(1, geometry[0], (55, 33, 235, 213),
+                                                               geometry[1], backend, generation)
+                return value
 
             def close(self):
                 pass
@@ -91,7 +100,7 @@ class ResultScopedDiagnosticsTests(unittest.TestCase):
         class Results(queue.Queue):
             def put_nowait(self, result):
                 outputs.append(result)
-                if len(outputs) == len(frames):
+                if len(outputs) == sum(not isinstance(value, Exception) for value in frames):
                     stop.set()
                 return super().put_nowait(result)
 
@@ -100,7 +109,7 @@ class ResultScopedDiagnosticsTests(unittest.TestCase):
             if writer is not None:
                 writer.emit(event, crop=crop)
 
-        inputs = iter(frames)
+        inputs = iter(enumerate(frames))
         shared = {'excluded': (), 'diagnostic_session': SimpleNamespace(enabled=True, screenshots=True, emit=emit)}
         with (patch.object(overlay, 'LiveSource', return_value=Source()),
               patch.object(overlay, '_fast_tracking', return_value=True),
@@ -127,8 +136,8 @@ class ResultScopedDiagnosticsTests(unittest.TestCase):
                 writer.close(timeout=2)
             rows = [json.loads(line) for line in next(Path(tmp).rglob('*.jsonl')).read_text().splitlines()][1:]
             self.assertEqual([(r['stage'], r['sample_id'], r['captured_at'], r['generation']) for r in rows], [
-                ('search_started', '1', 1., 4), ('no_candidate', '1', 1., 4), ('search_started', '2', 1.1, 4),
-                ('coarse_candidate', '2', 1.1, 4), ('verify_current', '3', 1.2, 4), ('rejected', '3', 1.2, 4),
+                ('search_started', '1', 1., 1), ('no_candidate', '1', 1., 1), ('search_started', '2', 1.1, 1),
+                ('coarse_candidate', '2', 1.1, 1), ('verify_current', '3', 1.2, 1), ('rejected', '3', 1.2, 1),
             ])
             self.assertTrue(rows[0]['image_file'].endswith('-1.jpg'))
             self.assertTrue(all('image_file' not in row for row in rows if row['stage'] in {'no_candidate', 'coarse_candidate'}))
@@ -140,17 +149,82 @@ class ResultScopedDiagnosticsTests(unittest.TestCase):
         ])
         for event, crop in events:
             rgb, stamp = inputs[int(event.sample_id) - 1]
-            self.assertEqual((event.captured_at, event.generation, event.backend), (stamp, 4, 'window'))
+            self.assertEqual((event.captured_at, event.generation, event.backend), (stamp, 1, 'window'))
             self.assertIsNone(event.trusted_xy)
             if event.stage in {'no_candidate', 'coarse_candidate'}:
                 self.assertIsNone(crop)
                 self.assertIsNone(event.capture_ms)
             else:
                 self.assertEqual((crop.sample_id, crop.captured_at, crop.generation, crop.rgb),
-                                 (event.sample_id, stamp, 4, rgb.tobytes()))
+                                 (event.sample_id, stamp, 1, rgb.tobytes()))
         self.assertEqual(tracker.coarse_origin_sample, '1')
         self.assertEqual(tracker.coarse_query_time, 1.1)
         self.assertEqual(tracker.pop_diagnostics(), ())
+
+    def test_real_generation_tokens_keep_old_notes_distinct_in_both_live_modes(self):
+        import overlay
+        from susu_tracker import FastSusuTracker
+        for mode, backend in [(overlay.FIXED, 'window'), (overlay.FOREGROUND_COMPAT, 'screen')]:
+            with self.subTest(mode=mode):
+                tracker = FastSusuTracker(NoMatch(), lambda _: (None, 1., 0), InlinePool(),
+                                          coarse_search=lambda _: ((120., 130.), 1., 1))
+                events, outputs = self.run_worker([(frame(n), 1. + n / 10) for n in range(5)], tracker,
+                    settings={'capture_mode': mode, 'experimental_coarse': True}, rotate_at=3)
+                self.assertEqual([(r.diagnostic_crop.generation, r.diagnostic_crop.backend) for r in outputs],
+                                 [(1, backend)] * 3 + [(2, backend)] * 2)
+                self.assertEqual([(e.sample_id, e.generation, e.backend, crop is None) for e, crop in events
+                                  if e.event == 'coarse_candidate'], [('2', 1, backend, True)])
+                self.assertEqual([(e.sample_id, e.generation, e.backend, crop is None) for e, crop in events
+                                  if e.event == 'no_candidate'], [('1', 1, backend, True), ('4', 2, backend, True)])
+
+    def test_healthy_no_frame_logs_once_when_throttled_without_using_previous_crop(self):
+        from overlay import _open_tracking_diagnostics
+        from susu_tracker import FastSusuTracker
+        from window_capture import NoNewWindowFrame
+        tracker = FastSusuTracker(NoMatch(), lambda _: (None, 1., 0), InlinePool())
+        with tempfile.TemporaryDirectory() as tmp:
+            writer = _open_tracking_diagnostics({'_diagnostics_root': tmp, 'record_diagnostics': True})
+            try:
+                self.run_worker([(frame(1), 1.), NoNewWindowFrame('miss'), NoNewWindowFrame('miss'),
+                                 (frame(2), 1.2)], tracker, writer=writer)
+            finally:
+                writer.close(timeout=2)
+            rows = [json.loads(line) for line in next(Path(tmp).rglob('*.jsonl')).read_text().splitlines()][1:]
+            missed = [r for r in rows if r['event'] == 'no_frame']
+            self.assertEqual(len(missed), 1)
+            self.assertEqual((missed[0]['sample_id'], missed[0]['captured_at'], missed[0]['generation'], missed[0]['backend']),
+                             ('0', None, 1, 'window'))
+            self.assertFalse({'image_file', 'candidate_xy', 'trusted_xy'} & missed[0].keys())
+
+    def test_second_correlation_outcome_and_hud_source_and_timing(self):
+        import overlay
+        from susu_tracker import FastSusuTracker
+        for source in ('standard', 'coarse'):
+            for succeeds in (False, True):
+                with self.subTest(source=source, succeeds=succeeds):
+                    class Match(NoMatch):
+                        matches = iter([(120., 130.), (120., 130.) if succeeds else None])
+
+                        def match(self, *args):
+                            return next(self.matches)
+
+                    hit = ((120., 130.), 1., 1)
+                    tracker = FastSusuTracker(Match(), lambda _: hit if source == 'standard' else (None, 1., 0),
+                                              InlinePool(), coarse_search=lambda _: hit)
+                    count = 3 if source == 'standard' else 4
+                    events, outputs = self.run_worker([(frame(n), 1. + n / 10) for n in range(count)], tracker,
+                        settings={'experimental_coarse': source == 'coarse'})
+                    result = outputs[-1]
+                    self.assertEqual([(e.reason, e.source, e.sample_id) for e, _ in events if e.stage == 'verify_second'],
+                                     [('correlation_succeeded' if succeeds else 'correlation_failed', source, str(count))])
+                    self.assertTrue(all(e.trusted_xy is None and e.timings_ms is None for e, _ in events))
+                    if succeeds:
+                        summaries = []
+                        session = SimpleNamespace(enabled=True, emit=lambda event, *, crop: summaries.append(event))
+                        overlay._record_tracking_summary(session, result, trusted=True, fresh=True)
+                        self.assertEqual([(e.source, e.generation, e.timings_ms, e.trusted_xy) for e in summaries],
+                                         [(source, 1, (result.diagnostic.update_ms,), (120., 130.))])
+                        self.assertGreater(summaries[0].timings_ms[0], 0.)
 
     def test_standard_factory_and_worker_enable_coarse_only_on_opt_in(self):
         from susu_tracker import SusuTracker
@@ -185,7 +259,7 @@ class ResultScopedDiagnosticsTests(unittest.TestCase):
         events, _ = self.run_worker([(frame(1), 1.), (frame(2), 1.1), (frame(3), 2.)], tracker)
         timeout = [(e.sample_id, e.captured_at, e.generation, e.capture_ms, crop)
                    for e, crop in events if e.event == 'timeout']
-        self.assertEqual(timeout, [('2', 1.1, 4, None, None)])
+        self.assertEqual(timeout, [('2', 1.1, 1, None, None)])
 
     def test_worker_does_not_use_previous_motion_for_egg_hold(self):
         from susu_tracker import FastSusuTracker

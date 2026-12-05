@@ -346,9 +346,10 @@ class FastSusuTracker:
             self.pending = None
             if 0 < t - seen <= .8:
                 outcome = TrackingStage.REJECTED
-                self._diagnose('verify_second', 'pending_recheck', self.last_proposal_source, votes,
-                               sample=self.current_sample, generation=generation, captured_at=t)
                 xy = self.local.match(canonical, anchor, scale, 16, mask)
+                reason = 'correlation_failed' if xy is None else 'correlation_succeeded'
+                self._diagnose('verify_second', reason, self.last_proposal_source, votes,
+                               sample=self.current_sample, generation=generation, captured_at=t)
                 if xy is not None:
                     result = self._accept(xy, t, scale, votes, validate, 'relock')
                     if result[1]:

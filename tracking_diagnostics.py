@@ -25,10 +25,10 @@ LOCK_INIT_TIMEOUT = 2.0
 EVENTS = frozenset({'no_frame', 'search_failed', 'rejected', 'locked', 'lost', 'mask_hit', 'coarse_candidate', 'verification', 'motion_veto', 'timeout', 'no_candidate', 'proposal'})
 STAGES = EVENTS | {'mask', 'mask_hit', 'mask_ignored', 'verify_current', 'verify_second', 'motion_veto', 'timeout', 'no_candidate', 'duplicate', 'proposal', 'search_started', 'rejected', ''}
 KEY_EVENTS = EVENTS - {'no_frame'}
-REASONS = frozenset({'', 'timeout', 'stale', 'invalid', 'insufficient_evidence', 'motion_conflict', 'no_candidate', 'candidate', 'proposal', 'rejected', 'budget', 'duplicate', 'pending_recheck', 'mask_rejected', 'correlation_failed'})
+REASONS = frozenset({'', 'timeout', 'stale', 'invalid', 'insufficient_evidence', 'motion_conflict', 'no_candidate', 'candidate', 'proposal', 'rejected', 'budget', 'duplicate', 'pending_recheck', 'mask_rejected', 'correlation_failed', 'correlation_succeeded'})
 BACKENDS = frozenset({'', 'window', 'screen', 'replay'})
 SOURCES = frozenset({'', 'candidate', 'sift', 'loftr', 'dense', 'coarse', 'standard',
-                     'none', 'local', 'relock', 'boss', 'egg', 'mask'})
+                     'none', 'local', 'relock', 'recording', 'boss', 'egg', 'mask'})
 
 
 @dataclass(frozen=True)
