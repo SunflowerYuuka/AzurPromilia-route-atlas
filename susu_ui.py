@@ -1,5 +1,6 @@
 """Pick a local 素素地图 resource itinerary in the planner's Tk window."""
 import tkinter as tk
+from pathlib import Path
 from tkinter import messagebox, ttk
 import webbrowser
 from uuid import uuid4
