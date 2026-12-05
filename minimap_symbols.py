@@ -182,8 +182,11 @@ def _gold_tip(patch, min_red_green, min_green_blue):
 
 
 def _builtin_heading(rgb):
-    # Only the observed native icon scale. Do not resize a crop to make a guess.
-    if not _matches_size(rgb, (180, 180)):
+    # Accept only observed square layouts. Normalize the scaled 150 px HUD
+    # to the existing geometry; unknown/custom shapes still abstain.
+    if _matches_size(rgb, (150, 150)):
+        rgb = cv2.resize(rgb, (180, 180), interpolation=cv2.INTER_LINEAR)
+    elif not _matches_size(rgb, (180, 180)):
         return None
     patch = rgb[78:103, 78:103]
     # If adding the fainter gold fringe changes the tip, the saturated core

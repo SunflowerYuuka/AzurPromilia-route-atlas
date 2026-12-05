@@ -108,6 +108,19 @@ class SymbolsTest(unittest.TestCase):
                     self.assertIsNotNone(result)
                     self.assertLess(abs(math.remainder(result-angle, math.tau)), math.radians(10))
 
+    def test_observed_150_pixel_layout_recognizes_arrow_but_not_ambiguous_shapes(self):
+        from minimap_symbols import character_heading
+        north = self.gold_mark([(0, -8), (5, 4), (0, 6), (-5, 4)])
+        for frame, angle in ((north, 0.), (np.rot90(north, -1), math.pi/2)):
+            resized = cv2.resize(frame, (150,150), interpolation=cv2.INTER_AREA)
+            result = character_heading(resized, None, locked_direction=True)
+            self.assertIsNotNone(result)
+            self.assertLess(abs(math.remainder(result-angle, math.tau)), math.radians(12))
+            self.assertIsNone(character_heading(resized, None))
+        ambiguous = self.gold_mark([(0,-7), (5,0), (0,7), (-5,0)])
+        self.assertIsNone(character_heading(cv2.resize(ambiguous, (150,150)), None, locked_direction=True))
+        self.assertIsNone(character_heading(cv2.resize(north, (160,160)), None, locked_direction=True))
+
     def test_gold_tip_abstains_on_ambiguous_noncentral_and_non_arrow_shapes(self):
         from minimap_symbols import character_heading
         for frame in (
