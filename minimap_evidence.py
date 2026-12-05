@@ -167,6 +167,23 @@ def _terrain_mask():
     return mask
 
 
+def newly_visible_terrain(previous_fov, current_clean, dx, dy, *, uncertainty=1.):
+    """Clean current pixels outside the previous field of view shifted by scene motion.
+
+    The previous view is a solid disk, not its terrain mask: uncovered UI
+    holes inside an already observed area are not genuinely new terrain.
+    Ignore the uncertain band and any mixed interpolation pixels.
+    """
+    if (not all(map(math.isfinite, (dx, dy, uncertainty))) or uncertainty < 0
+            or math.hypot(dx, dy) <= uncertainty or math.hypot(dx, dy) > 40):
+        return np.zeros_like(current_clean, dtype=np.uint8)
+    extent = math.ceil(uncertainty)
+    old = cv2.dilate(np.uint8(previous_fov > 0), np.ones((2*extent+1, 2*extent+1), np.uint8))
+    transform = np.float32([[1, 0, dx], [0, 1, dy]])
+    seen = cv2.warpAffine(old.astype(np.float32), transform, current_clean.shape[::-1])
+    return np.uint8((current_clean > 0) & (seen == 0))
+
+
 def enough_terrain(mask):
     """Only permit an optional symbol mask/raw fallback for local holes, not broad occlusion."""
     if mask is None:

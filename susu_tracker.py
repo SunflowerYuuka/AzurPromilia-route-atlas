@@ -9,7 +9,7 @@ import math
 import cv2
 import numpy as np
 
-from minimap_evidence import MotionHistory, canonical_mask, enough_terrain, estimate_translation
+from minimap_evidence import MotionEvidence, MotionHistory, canonical_mask, enough_terrain, estimate_translation, newly_visible_terrain
 from minimap_symbols import color_terrain_mask
 from vision import Tracker, load_gray
 from experimental_minimap import ExperimentDiagnostic, bounded_coarse_proposal
@@ -28,12 +28,11 @@ class LocalTerrain:
         self.gray = np.ascontiguousarray(gray)
         self.support = np.zeros((180, 180), np.uint8)
         cv2.circle(self.support, (90, 90), 76, 1, -1)
+        self.fov = self.support.copy()
         cv2.circle(self.support, (90, 90), 13, 0, -1)
 
-    def recovery_match(self, canonical, anchor, scale, radius, mask):
-        """Try photometric normalization only inside an existing candidate's search area."""
-        if not .3 <= scale <= 1.3 or not 0 < radius <= 64:
-            return None
+    def clean_mask(self, canonical, mask):
+        """A conservative positive terrain mask, independent of matched positions."""
         r, g, b = canonical.astype(np.int16).transpose(2, 0, 1)
         pigment = (r >= 85) & (r-g >= 23) & (r-b >= 16)
         keep = 1 - cv2.dilate(pigment.astype(np.uint8), np.ones((7,7), np.uint8))
@@ -42,18 +41,42 @@ class LocalTerrain:
             keep &= glyph > 0
         if mask is not None:
             keep &= mask > 0
+        return keep
+
+    @staticmethod
+    def _normalize_frame(canonical, keep):
+        valid = keep.astype(np.float32)
+        den = cv2.GaussianBlur(valid, (0,0), 10)
+        rgb = canonical.astype(np.float32)
+        low = cv2.GaussianBlur(rgb * valid[:,:,None], (0,0), 10) / np.maximum(den[:,:,None], .01)
+        return np.uint8(np.clip(rgb - low + 128, 0, 255))
+
+    def continuous_motion(self, previous, current, before, after):
+        """Preserve strong raw motion; retry missing evidence with lighting removed."""
+        motion = estimate_translation(previous, current, before, after)
+        minimum = .80 * np.count_nonzero(self.support)
+        if motion is not None or min(np.count_nonzero(before), np.count_nonzero(after)) < minimum:
+            return motion
+        return estimate_translation(self._normalize_frame(previous, before),
+                                    self._normalize_frame(current, after), before, after)
+
+    def recovery_match(self, canonical, anchor, scale, radius, mask):
+        """Try photometric normalization only inside an existing candidate's search area."""
+        result = self._normalized_match(canonical, anchor, scale, radius, self.clean_mask(canonical, mask),
+                                        require_occlusion=True)
+        return result[:2] if result is not None else None
+
+    def _normalized_match(self, canonical, anchor, scale, radius, keep, *, require_occlusion, newly=None, relaxed=False):
+        if not .3 <= scale <= 1.3 or not 0 < radius <= 64:
+            return None
         # Don't invent texture when there is little independent terrain left.
         support = (self.support > 0) & (keep > 0)
         inner = (self.support > 0) & (cv2.erode(keep, np.ones((5,5), np.uint8)) > 0)
         if np.count_nonzero(support) < .80 * np.count_nonzero(self.support) or np.count_nonzero(inner) < .70 * np.count_nonzero(self.support):
             return None
-        if np.count_nonzero((self.support > 0) & (keep == 0)) < 12:
+        if require_occlusion and np.count_nonzero((self.support > 0) & (keep == 0)) < 12:
             return None
-        valid = keep.astype(np.float32)
-        den = cv2.GaussianBlur(valid, (0,0), 10)
-        rgb = canonical.astype(np.float32)
-        low = cv2.GaussianBlur(rgb * valid[:,:,None], (0,0), 10) / np.maximum(den[:,:,None], .01)
-        query = np.uint8(np.clip(rgb - low + 128, 0, 255))
+        query = self._normalize_frame(canonical, keep)
         # Compute the map normalization locally with a kernel halo; never scan
         # a new region or reuse masked data in regional SIFT/LoFTR proposals.
         blur_sigma = 10 * scale
@@ -65,12 +88,69 @@ class LocalTerrain:
         if patch.size == 0:
             return None
         terrain = np.uint8(np.clip(patch-cv2.GaussianBlur(patch,(0,0),blur_sigma)+128,0,255))
-        winner = LocalTerrain(terrain).match(query, (x-left,y-top), scale, radius, keep)
+        verifier = LocalTerrain(terrain)
+        local_anchor = (x-left, y-top)
+        winner = verifier.match(query, local_anchor, scale, radius, keep)
+        weak = winner is None and relaxed
+        if weak:
+            winner = verifier.match(query, local_anchor, scale, radius, keep, peak_floor=.62)
         if winner is None:
             return None
-        return (winner[0]+left, winner[1]+top), np.uint8(support)
+        new_confirmed = verifier._check_new_terrain(query, winner, scale, newly) if newly is not None else None
+        if new_confirmed is False:
+            return None
+        return (winner[0]+left, winner[1]+top), np.uint8(support), new_confirmed, weak
 
-    def match(self, canonical, anchor, scale, radius, mask):
+    def _check_new_terrain(self, query, xy, scale, newly):
+        # Compare at the same atlas sampling footprint as the full correlation.
+        footprint = 2 * math.ceil(1 / scale) + 1
+        safe = cv2.erode(newly, np.ones((footprint, footprint), np.uint8),
+                         borderType=cv2.BORDER_CONSTANT, borderValue=0)
+        yy, xx = np.nonzero(safe)
+        if len(xx) < 300 or max(np.ptp(xx), np.ptp(yy)) < 34:
+            return None  # A narrow or largely covered strip cannot corroborate.
+        gray = cv2.cvtColor(query, cv2.COLOR_RGB2GRAY)
+        if scale < 1:
+            gray = cv2.blur(gray, (footprint, footprint))
+        values = gray[yy, xx].astype(np.float32)
+        if values.std() < 5:
+            return None
+        mx = np.float32(xy[0] + scale * (xx-90))[None, :]
+        my = np.float32(xy[1] + scale * (yy-90))[None, :]
+        terrain = cv2.remap(self.gray, mx, my, cv2.INTER_LINEAR).ravel().astype(np.float32)
+        terrain -= terrain.mean()
+        values -= values.mean()
+        norm = np.linalg.norm(terrain) * np.linalg.norm(values)
+        return bool(norm > 0 and np.dot(terrain, values) / norm >= .68)
+
+    def continuous_anchor(self, canonical, predicted, scale, motion, mask, *, reveal_motion=None, relaxed=False):
+        """Confirm a motion prediction, never publish the prediction alone."""
+        keep = self.clean_mask(canonical, mask)
+        edge = motion if reveal_motion is None else reveal_motion
+        newly = newly_visible_terrain(self.fov, keep & self.support, edge.dx, edge.dy,
+                                     uncertainty=1. + edge.residual)
+        # Keep support and the competing-peak margin even when allowing a
+        # slightly weaker main peak after confirmed coherent movement.
+        result = self._normalized_match(canonical, predicted, scale, 12, keep,
+                                        require_occlusion=False, newly=newly, relaxed=relaxed)
+        if result is None:
+            # Normalization can erase useful broad contours. For a clean
+            # crop with no substantial fresh strip, preserve strict raw
+            # matching, still at the motion prediction. Never override a
+            # potentially informative new-strip disagreement this way.
+            if np.count_nonzero(newly) >= 300 or not keep[self.support != 0].all():
+                return None
+            raw = self.match(canonical, predicted, scale, 12, keep)
+            if raw is None:
+                return None
+            result = raw, None, None, False
+        xy, _, new_confirmed, weak = result
+        limit = min(2., scale*(2.+motion.residual)) if weak else min(6., scale*(4.+2.*motion.residual))
+        if math.dist(xy, predicted) > limit:
+            return None
+        return xy, 'relaxed' if weak else 'new_terrain' if new_confirmed else 'overlap'
+
+    def match(self, canonical, anchor, scale, radius, mask, *, peak_floor=.68):
         if not .3 <= scale <= 1.3 or not 0 < radius <= 64:
             return None
         half = math.ceil(76 * scale)
@@ -102,7 +182,7 @@ class LocalTerrain:
         yy, xx = np.ogrid[:scores.shape[0], :scores.shape[1]]
         scores[(xx+x0+half-ax)**2 + (yy+y0+half-ay)**2 > radius**2] = -np.inf
         _, peak, _, (x, y) = cv2.minMaxLoc(scores)
-        if peak < .68:
+        if peak < peak_floor:
             return None
         scores[(xx-x)**2 + (yy-y)**2 <= max(3, round(10 * scale))**2] = -np.inf
         if peak - cv2.minMaxLoc(scores)[1] < .09:
@@ -325,10 +405,14 @@ class FastSusuTracker:
         self.last_method = 'none'
         self.recovery_pending = None
         self.recovery_followup = None
+        self.continuous_reference = None
+        self.continuous_reveal = None
+        self.continuous_steps = []
         self.previous_generation = None
         self.last_stage = TrackingStage.INDEXING if self.warming is not None else TrackingStage.SEARCHING
 
     recovery_enabled = False
+    continuous_enabled = False
     recovery_pending = None
     recovery_motion = staticmethod(estimate_translation)
 
@@ -365,6 +449,73 @@ class FastSusuTracker:
         self.pending = self.recovery_pending = self.recovery_followup = None
         return xy, True, votes
 
+    def _set_continuous_reference(self, canonical, clean, generation):
+        if self.continuous_enabled and generation is not None:
+            self.continuous_reference = canonical, np.uint8(clean & self.local.support), generation
+            if self.continuous_reveal is None:
+                self.continuous_reveal = self.position, self.last_good
+
+    def _continuous_update(self, canonical, mask, t, generation, validate):
+        if not self.continuous_enabled or self.continuous_reference is None:
+            return None
+        previous, clean_before, old_generation = self.continuous_reference
+        if generation != old_generation or self.last_good is None or t-self.last_good > .8:
+            self.continuous_reference = self.continuous_reveal = None
+            self.continuous_steps.clear()
+            return None
+        keep = self.local.clean_mask(canonical, mask)
+        motion = (None if np.array_equal(previous, canonical) else
+                  self.local.continuous_motion(previous, canonical, clean_before, keep & self.local.support))
+        reason = 'insufficient_evidence'
+        if motion is not None and math.hypot(motion.dx, motion.dy) > 40:
+            pixels = self.previous_pixels
+            self.reset_tracking()
+            self.position = None
+            self.last_time, self.previous_generation, self.previous_pixels = t, generation, pixels
+            self._diagnose('motion_veto', 'motion_conflict', 'continuous', sample=self.current_sample,
+                           generation=generation, captured_at=t)
+            return None
+        if motion is not None:
+            scale = self.scale
+            predicted = self.position[0]-scale*motion.dx, self.position[1]-scale*motion.dy
+            edge_origin, edge_time = self.continuous_reveal
+            # Difference between recent atlas-anchored positions advances
+            # the visible strip over several slow frames without integrating
+            # fractional motion error indefinitely. It never supplies xy.
+            edge = MotionEvidence((edge_origin[0]-predicted[0])/scale,
+                                  (edge_origin[1]-predicted[1])/scale, motion.support,
+                                  motion.residual + 1./scale)
+            step = np.array((motion.dx, motion.dy))
+            speed = np.linalg.norm(step)
+            relaxed = (len(self.continuous_steps) == 2 and t-self.last_good <= .35
+                       and .75 <= speed <= 16 and motion.residual <= 1.
+                       and all(np.dot(step, old) >= .85 * speed * np.linalg.norm(old)
+                               and np.linalg.norm(step-old) <= max(2., .5*speed)
+                               for old in self.continuous_steps))
+            anchor = self.local.continuous_anchor(canonical, predicted, scale, motion, mask,
+                                                  reveal_motion=edge, relaxed=relaxed)
+            reason = 'correlation_failed'
+            if anchor is not None:
+                xy, support = anchor
+                result = self._accept(xy, t, scale, 0, validate, 'continuous_'+support)
+                if result[1]:
+                    if support == 'new_terrain' or t-edge_time >= 2. or math.hypot(edge.dx, edge.dy) > 40:
+                        self.continuous_reveal = None
+                    if (support != 'relaxed' and .75 <= speed <= 16 and motion.residual <= 1.
+                            and math.dist(xy, predicted) <= 1.5):
+                        self.continuous_steps = [*self.continuous_steps[-1:], step]
+                    else:
+                        self.continuous_steps.clear()
+                    self._set_continuous_reference(canonical, keep, generation)
+                else:
+                    self.continuous_steps.clear()
+                return result
+        self.continuous_steps.clear()
+        self._diagnose('continuous_verify', reason, 'continuous', sample=self.current_sample,
+                       generation=generation, captured_at=t)
+        self.last_stage = TrackingStage.REJECTED
+        return self.position, False, 0
+
     def _recovery_agrees(self, anchor, scale, previous, previous_mask, current, current_mask, xy):
         evidence = self.recovery_motion(previous, current, previous_mask, current_mask)
         if evidence is None:
@@ -385,7 +536,7 @@ class FastSusuTracker:
             return self.position, False, 0
         if (self.last_time is not None and t - self.last_time > 1
                 or self.motion.shape not in (None, frame.shape)
-                or self.recovery_enabled and self.previous_generation is not None
+                or (self.recovery_enabled or self.continuous_enabled) and self.previous_generation is not None
                 and generation != self.previous_generation):
             self.reset_tracking()
         self.last_time = t
@@ -404,8 +555,11 @@ class FastSusuTracker:
             self.motion.reset()
             self.last_good = None
         self.motion.advance(canonical, frame.shape, mask)
+        local_result = self._continuous_update(canonical, mask, t, generation, validate)
+        if local_result is not None:
+            return local_result
         raw_matched = False
-        if self.last_good is not None and t - self.last_good <= .8:
+        if not self.continuous_enabled and self.last_good is not None and t - self.last_good <= .8:
             radius = min(32., 8 + 40 * (t - self.last_good))
             xy = self.local.match(canonical, self.position, self.scale, radius, mask)
             if xy is not None:
@@ -449,7 +603,10 @@ class FastSusuTracker:
                             self._diagnose('verify_second', reason, 'recovery', votes,
                                            sample=self.current_sample, generation=generation, captured_at=t)
                             self.last_proposal_source = 'recovery'
-                            self.recovery_followup = t + .8, canonical, new_mask, generation
+                            if self.continuous_enabled:
+                                self._set_continuous_reference(canonical, new_mask, generation)
+                            else:
+                                self.recovery_followup = t + .8, canonical, new_mask, generation
                             return result
                 self._diagnose('verify_second', reason, 'recovery', votes,
                                sample=self.current_sample, generation=generation, captured_at=t)
@@ -465,6 +622,8 @@ class FastSusuTracker:
                 if xy is not None:
                     result = self._accept(xy, t, scale, votes, validate, 'relock')
                     if result[1]:
+                        if self.continuous_enabled:
+                            self._set_continuous_reference(canonical, self.local.clean_mask(canonical, mask), generation)
                         return result
             else:
                 outcome = TrackingStage.EXPIRED

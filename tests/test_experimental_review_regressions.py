@@ -122,6 +122,22 @@ class ResultScopedDiagnosticsTests(unittest.TestCase):
             overlay._tracking_worker(settings, shared, stop, Results(maxsize=1), (400, 400))
         return events, outputs
 
+    def test_worker_publishes_continuous_locks_only_after_two_frame_acquisition(self):
+        import cv2
+        from susu_tracker import FastSusuTracker, LocalTerrain
+        rng = np.random.default_rng(51)
+        gray = cv2.GaussianBlur(rng.normal(120, 45, (420,420)).astype(np.float32), (0,0), 1.25)
+        gray = np.uint8(np.clip(120+2.7*(gray-120), 10, 245))
+        def crop(x):
+            return np.repeat(gray[80:260, x-90:x+90,None], 3, axis=2)
+        inputs = [(crop(x), 1.+i*.15) for i,x in enumerate((157,158,160,162,164,166))]
+        tracker = FastSusuTracker(LocalTerrain(gray), lambda _: ((158.,170.), 1., 9), InlinePool())
+        events, outputs = self.run_worker(inputs, tracker, settings={'experimental_continuous': True})
+        self.assertEqual([r.trusted for r in outputs], [False, False, True, True, True, True],
+                         [(event.stage, event.reason, event.source) for event, _ in events])
+        self.assertEqual([r.position for r in outputs[2:]], [(x,170.) for x in (160,162,164,166)])
+        self.assertTrue(all(r.diagnostic_source in {'continuous_overlap','continuous_new_terrain'} for r in outputs[3:]))
+
     def test_worker_emits_each_phase_once_and_preserves_async_origin_without_later_crop(self):
         from overlay import _open_tracking_diagnostics
         from susu_tracker import FastSusuTracker
@@ -318,7 +334,7 @@ class ResultScopedDiagnosticsTests(unittest.TestCase):
                 rows = [json.loads(x) for x in next(Path(tmp).rglob('*.jsonl')).read_text().splitlines()]
                 self.assertEqual(rows[0], {'record_type': 'session', 'version': '0.2.5-local8', 'capture_mode': mode,
                     'flags': {'experimental_boss': False, 'experimental_egg': False, 'experimental_coarse': mode != 'replay',
-                               'experimental_recovery': False}})
+                               'experimental_recovery': False, 'experimental_continuous': False}})
                 self.assertEqual((rows[1]['sample_id'], rows[1]['captured_at']), ('5', 2.5))
 
 
