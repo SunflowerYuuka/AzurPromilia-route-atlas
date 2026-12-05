@@ -1238,21 +1238,18 @@ def _hud_action(canvas, box, theme, action, *, primary=False):
 
 
 _STOP_SIZE = (155, 42)
+_STOP_KEY = '#fa01fa'
+_STOP_DRAG_SLOP = 5
 
 
 def _stop_face(palette, fill):
-    """Composite the curved face on the opaque stop window's own paper color."""
+    """Draw rounded artwork with no opaque paper-colored backing."""
     width, height = _STOP_SIZE
-    scale = 3
-    face = Image.new('RGB', (width * scale, height * scale), palette.paper)
-    # Tk's native class binding offsets the image for sunken relief. Keep
-    # the artwork inside the image edge so that offset cannot clip the border.
-    inset = 2 * scale
-    ImageDraw.Draw(face).rounded_rectangle((inset, inset, face.width - 1 - inset, face.height - 1 - inset),
-                                          radius=6 * scale, fill=fill,
-                                          outline=palette.line, width=scale)
-    # Average only the covered samples; Lanczos ringing tints even untouched corners.
-    return face.resize(_STOP_SIZE, Image.Resampling.BOX)
+    face = Image.new('RGBA', (width, height))
+    # Windows removes the exact key color; a binary edge avoids magenta fringes.
+    ImageDraw.Draw(face).rounded_rectangle((0, 0, width-1, height-1), radius=9,
+                                          fill=fill, outline=palette.line, width=1)
+    return face
 
 
 def _hud_text(canvas, x, y, text, width, *, backing=None, **style):
@@ -1361,15 +1358,16 @@ class Navigator:
         manager = theme_manager(root)
         width, height = _STOP_SIZE
         self.stop_window = self._window(f'{width}x{height}-12+12')
-        self.stop_button = tk.Button(self.stop_window, text='■   停止导航   F12', command=self.close,
-                                     relief='flat', bd=0, font=HUD_TITLE, compound='center',
-                                     highlightthickness=0, cursor='hand2', takefocus=False)
+        if WINDOWS:
+            self.stop_window.attributes('-transparentcolor', _STOP_KEY)
+        self.stop_button = tk.Label(self.stop_window, text='■   停止导航   F12',
+                                    relief='flat', bd=0, padx=0, pady=0, font=HUD_TITLE, compound='center',
+                                    highlightthickness=0, cursor='hand2', takefocus=False)
         self.stop_button.pack(fill='both', expand=True)
-        # Only swap the art; Tk's Button class still owns presses and activation.
-        self._stop_state, self._stop_armed = 'normal', False
+        self._stop_state, self._stop_armed, self._stop_drag = 'normal', False, None
         for sequence, event in (('<Enter>', 'enter'), ('<Leave>', 'leave'), ('<ButtonPress-1>', 'press'),
-                                ('<ButtonRelease-1>', 'release')):
-            self.stop_button.bind(sequence, lambda e, k=event: self._stop_pointer(e, k), add='+')
+                                ('<B1-Motion>', 'motion'), ('<ButtonRelease-1>', 'release')):
+            self.stop_button.bind(sequence, lambda e, k=event: self._stop_pointer(e, k))
         manager.bind(self.stop_button, self._apply_stop_theme)
         self.stop_window.deiconify()
         self.stop_window.update_idletasks()
@@ -1433,9 +1431,9 @@ class Navigator:
                 cleanup(self.root.state, self.root_state)
 
     def _apply_stop_theme(self, palette):
-        self.stop_window.configure(bg=palette.paper)
-        self.stop_button.configure(bg=palette.paper, activebackground=palette.paper,
-                                   fg=palette.accent_text, activeforeground=palette.accent_text)
+        backing = _STOP_KEY if WINDOWS else palette.paper
+        self.stop_window.configure(bg=backing)
+        self.stop_button.configure(bg=backing, fg=palette.accent_text)
         fills = dict(normal=palette.accent, hover=palette.primary_hover, pressed=palette.primary_pressed)
         self._stop_faces = {state: ImageTk.PhotoImage(_stop_face(palette, fill), master=self.stop_window)
                             for state, fill in fills.items()}
@@ -1443,19 +1441,36 @@ class Navigator:
 
     def _stop_pointer(self, event, kind):
         if kind == 'enter':
-            # Tk crossing events carry the Button1Mask bit if the press is
-            # still held. A release outside need not reach this widget.
-            self._stop_armed = self._stop_armed and bool(event.state & 0x100)
+            if not (event.state & 0x100):
+                self._stop_drag, self._stop_armed = None, False
             self._stop_state = 'pressed' if self._stop_armed else 'hover'
         elif kind == 'leave':
             self._stop_state = 'normal'
         elif kind == 'press':
             self._stop_armed, self._stop_state = True, 'pressed'
-        else:  # release; preserve normal if the pointer has left the button
-            self._stop_armed = False
-            if self._stop_state != 'normal':
-                self._stop_state = 'hover'
+            self._stop_drag = (event.x_root, event.y_root, self.stop_window.winfo_x(), self.stop_window.winfo_y())
+        elif kind in ('motion', 'release'):
+            if self._stop_drag is None:
+                return 'break'
+            sx, sy, wx, wy = self._stop_drag
+            dx, dy = event.x_root-sx, event.y_root-sy
+            if max(abs(dx), abs(dy)) >= _STOP_DRAG_SLOP:
+                self._stop_armed = False
+            if kind == 'motion':
+                if not self._stop_armed:
+                    self.stop_window.geometry(f'+{wx+dx}+{wy+dy}')
+                    self.stop_window.update_idletasks()
+                    self._bounds()
+            else:
+                click = self._stop_armed and 0 <= event.x < _STOP_SIZE[0] and 0 <= event.y < _STOP_SIZE[1]
+                self._stop_drag, self._stop_armed = None, False
+                if click:
+                    self.close()
+                    return 'break'
+                self._stop_state = 'normal'
         self.stop_button.configure(image=self._stop_faces[self._stop_state])
+        if kind in ('press', 'motion', 'release'):
+            return 'break'
 
     def _apply_hud_theme(self, _palette):
         self._draw()

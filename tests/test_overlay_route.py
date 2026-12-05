@@ -136,6 +136,38 @@ class RouteHudTest(unittest.TestCase):
         self.assertNotEqual(nav.status, '已定位')
         self.assertEqual(nav.session.index, 1)
 
+    def test_stop_pointer_drag_moves_window_without_stopping(self):
+        nav = self.nav
+        nav.stop_window = Mock()
+        nav.stop_window.winfo_x.return_value = 420
+        nav.stop_window.winfo_y.return_value = 50
+        nav.stop_button = Mock()
+        nav._stop_faces = dict(normal='n', hover='h', pressed='p')
+        nav._stop_state, nav._stop_armed = 'normal', False
+        nav._stop_drag = None
+        nav.close = Mock()
+        nav._bounds = Mock()
+        def mouse(x, y):
+            return SimpleNamespace(x_root=x, y_root=y, x=20, y=15, state=0x100)
+        self.assertEqual(nav._stop_pointer(mouse(440,65), 'press'), 'break')
+        nav._stop_pointer(mouse(442,65), 'motion')
+        nav.stop_window.geometry.assert_not_called()
+        nav._stop_pointer(mouse(460,72), 'motion')
+        nav.stop_window.geometry.assert_called_once_with('+440+57')
+        self.assertEqual(nav._stop_pointer(mouse(460,72), 'release'), 'break')
+        nav.close.assert_not_called()
+        nav._stop_pointer(mouse(460,72), 'press')
+        nav._stop_pointer(mouse(460,72), 'release')
+        nav.close.assert_called_once_with()
+
+    def test_stop_face_has_no_square_backing(self):
+        from theme import theme_for
+        face = overlay._stop_face(theme_for('a'), '#173659')
+        self.assertEqual(face.mode, 'RGBA')
+        for p in ((0,0), (0,41), (154,0), (154,41)):
+            self.assertEqual(face.getpixel(p)[3], 0)
+        self.assertEqual(face.getpixel((78,21)), (23,54,89,255))
+
     def test_native_preview_displays_while_unlocked_and_clears_on_capture_veto(self):
         nav = self.nav
         self.start_tick()

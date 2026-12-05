@@ -15,9 +15,9 @@ import sys
 import tempfile
 import threading
 
-VERSION = '0.2.5-local11'
+VERSION = '0.2.5-local12'
 DIRECTORY = 'error-logs'
-_FILENAME = 'errors-local11.json'
+_FILENAME = 'errors-local12.json'
 _MAX_BYTES = 128 * 1024
 _MAX_ENTRIES = 48
 _MAX_FRAMES = 12
@@ -229,7 +229,7 @@ def _persist(entry, data):
             _last_directory = None
         for fallback in (False, True):
             try:
-                root = (Path(tempfile.gettempdir()) / 'AzurPromiliaNavigator-local11' if fallback
+                root = (Path(tempfile.gettempdir()) / 'AzurPromiliaNavigator-local12' if fallback
                         else data if data is not None else data_root())
                 directory = root / DIRECTORY
                 _save(directory, entry)
