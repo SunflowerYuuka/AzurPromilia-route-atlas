@@ -149,7 +149,8 @@ def validate_draft(data):
                 diagnostic_coordinates=data.get('diagnostic_coordinates', True),
                 experimental_boss=data.get('experimental_boss', False) is True,
                 experimental_egg=data.get('experimental_egg', False) is True,
-                experimental_coarse=data.get('experimental_coarse', False) is True)
+                experimental_coarse=data.get('experimental_coarse', False) is True,
+                experimental_recovery=data.get('experimental_recovery', False) is True)
 
 
 def save_fields(settings, fields, save):
@@ -432,7 +433,8 @@ def configure(parent, settings, save) -> tk.Toplevel:
     for row, key, label, available in (
             (8, 'experimental_boss', '实验：Boss 遮罩（缺少参考模板，当前不可用）', False),
             (9, 'experimental_egg', '实验：闪烁蛋遮罩（缺少参考模板和配对动量证据，当前不可用）', False),
-            (10, 'experimental_coarse', '实验：失锁后粗搜候选（仅快速定位，默认关闭）', True)):
+            (10, 'experimental_coarse', '实验：失锁后粗搜候选（仅快速定位，默认关闭）', True),
+            (11, 'experimental_recovery', '实验：小地图覆盖干扰复核（实机快速定位，默认关闭）', True)):
         var = flag(key, available and settings.get(key, False) is True)
         checkbox = ttk.Checkbutton(developer, text=label, variable=var)
         if not available:

@@ -773,7 +773,9 @@ def _open_tracking_diagnostics(settings):
     flags = runtime_experiment_flags(settings, fast=_fast_tracking(settings.get('susu_area'), os.environ,
                                                                     bool(settings.get('video'))))
     effective = {**settings, 'experimental_boss': flags.boss, 'experimental_egg': flags.egg,
-                 'experimental_coarse': flags.coarse}
+                 'experimental_coarse': flags.coarse, 'experimental_recovery': flags.recovery}
+    if flags.recovery and not flags.coarse and not settings.get('record_diagnostics'):
+        effective['diagnostic_screenshots'] = effective['diagnostic_coordinates'] = False
     return DiagnosticSession(settings.get('_diagnostics_root', 'diagnostics'), flags=effective,
                              capture_mode='replay' if settings.get('video') else settings.get('capture_mode', FIXED))
 
@@ -926,6 +928,10 @@ def _tracking_worker(settings, shared, stop, results, map_size, *, target=None, 
                 profile += '_loftr_fallback'
             if fast and hasattr(tracker, 'configure_experiments'):
                 tracker.configure_experiments(coarse_enabled=experiment_flags.coarse)
+                if experiment_flags.recovery:
+                    from susu_tracker import FastSusuTracker
+                    if isinstance(tracker, FastSusuTracker):
+                        tracker.recovery_enabled = True
         else:
             tracker = Tracker()
         if tracking_report is not None:

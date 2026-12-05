@@ -36,12 +36,12 @@ class ErrorLogTests(unittest.TestCase):
         self.log.initialize(self.data)
 
     def entries(self):
-        return json.loads((self.log.log_directory() / 'errors-local6.json').read_text('utf-8'))
+        return json.loads((self.log.log_directory() / 'errors-local7.json').read_text('utf-8'))
 
     def test_records_only_version_timestamp_phase_and_safe_metadata(self):
         entry = logged_failure(self.log)
         self.assertEqual(self.entries(), [entry])
-        self.assertEqual(entry['version'], '0.2.5-local6')
+        self.assertEqual(entry['version'], '0.2.5-local7')
         self.assertTrue(entry['timestamp'].endswith('Z'))
         self.assertEqual(entry['stage'], 'app.import')
         self.assertEqual(entry['exception_type'], 'OSError')
@@ -85,7 +85,7 @@ class ErrorLogTests(unittest.TestCase):
         entries = self.entries()
         self.assertLessEqual(len(entries), 48)
         self.assertEqual(entries[-1]['stack'][-1]['line'], 80)
-        self.assertLess((self.log.log_directory() / 'errors-local6.json').stat().st_size, 131072)
+        self.assertLess((self.log.log_directory() / 'errors-local7.json').stat().st_size, 131072)
 
     def test_writable_fallback_and_sink_loss_do_not_throw(self):
         self.data.write_text('not a directory', 'utf-8')

@@ -9,9 +9,9 @@ import math
 import cv2
 import numpy as np
 
-from minimap_evidence import MotionHistory, canonical_mask, enough_terrain
+from minimap_evidence import MotionHistory, canonical_mask, enough_terrain, estimate_translation
+from minimap_symbols import color_terrain_mask
 from vision import Tracker, load_gray
-from experimental_minimap import ExperimentDiagnostic, bounded_coarse_proposal
 from experimental_minimap import ExperimentDiagnostic, bounded_coarse_proposal
 
 # RANSAC similarity fit from the 1120x760 recording map to this image revision.
@@ -29,6 +29,46 @@ class LocalTerrain:
         self.support = np.zeros((180, 180), np.uint8)
         cv2.circle(self.support, (90, 90), 76, 1, -1)
         cv2.circle(self.support, (90, 90), 13, 0, -1)
+
+    def recovery_match(self, canonical, anchor, scale, radius, mask):
+        """Try photometric normalization only inside an existing candidate's search area."""
+        if not .3 <= scale <= 1.3 or not 0 < radius <= 64:
+            return None
+        r, g, b = canonical.astype(np.int16).transpose(2, 0, 1)
+        pigment = (r >= 85) & (r-g >= 23) & (r-b >= 16)
+        keep = 1 - cv2.dilate(pigment.astype(np.uint8), np.ones((7,7), np.uint8))
+        glyph = color_terrain_mask(canonical)
+        if glyph is not None:
+            keep &= glyph > 0
+        if mask is not None:
+            keep &= mask > 0
+        # Don't invent texture when there is little independent terrain left.
+        support = (self.support > 0) & (keep > 0)
+        inner = (self.support > 0) & (cv2.erode(keep, np.ones((5,5), np.uint8)) > 0)
+        if np.count_nonzero(support) < .80 * np.count_nonzero(self.support) or np.count_nonzero(inner) < .70 * np.count_nonzero(self.support):
+            return None
+        if np.count_nonzero((self.support > 0) & (keep == 0)) < 12:
+            return None
+        valid = keep.astype(np.float32)
+        den = cv2.GaussianBlur(valid, (0,0), 10)
+        rgb = canonical.astype(np.float32)
+        low = cv2.GaussianBlur(rgb * valid[:,:,None], (0,0), 10) / np.maximum(den[:,:,None], .01)
+        query = np.uint8(np.clip(rgb - low + 128, 0, 255))
+        # Compute the map normalization locally with a kernel halo; never scan
+        # a new region or reuse masked data in regional SIFT/LoFTR proposals.
+        blur_sigma = 10 * scale
+        pad = math.ceil(radius) + math.ceil(76*scale) + math.ceil(5*blur_sigma) + 4
+        x, y = anchor
+        left, top = max(0, math.floor(x)-pad), max(0, math.floor(y)-pad)
+        right, bottom = min(self.gray.shape[1], math.ceil(x)+pad), min(self.gray.shape[0], math.ceil(y)+pad)
+        patch = self.gray[top:bottom,left:right].astype(np.float32)
+        if patch.size == 0:
+            return None
+        terrain = np.uint8(np.clip(patch-cv2.GaussianBlur(patch,(0,0),blur_sigma)+128,0,255))
+        winner = LocalTerrain(terrain).match(query, (x-left,y-top), scale, radius, keep)
+        if winner is None:
+            return None
+        return (winner[0]+left, winner[1]+top), np.uint8(support)
 
     def match(self, canonical, anchor, scale, radius, mask):
         if not .3 <= scale <= 1.3 or not 0 < radius <= 64:
@@ -283,7 +323,13 @@ class FastSusuTracker:
         self.last_time = self.last_good = self.scale = self.pending = self.previous_pixels = None
         self.next_search = -math.inf
         self.last_method = 'none'
+        self.recovery_pending = None
+        self.previous_generation = None
         self.last_stage = TrackingStage.INDEXING if self.warming is not None else TrackingStage.SEARCHING
+
+    recovery_enabled = False
+    recovery_pending = None
+    recovery_motion = staticmethod(estimate_translation)
 
     def configure_experiments(self, *, coarse_enabled=False, coarse_search=None):
         self.coarse_enabled = coarse_enabled is True
@@ -315,7 +361,7 @@ class FastSusuTracker:
         self.position, self.scale, self.last_good = xy, scale, t
         self.last_method = method
         self.last_stage = TrackingStage.LOCKED
-        self.pending = None
+        self.pending = self.recovery_pending = None
         return xy, True, votes
 
     def update(self, rgb, captured_at, *, validate=None, terrain_mask=None, allow_raw_fallback=False, diagnostic_sample='', generation=None):
@@ -329,9 +375,12 @@ class FastSusuTracker:
             self.reset_tracking()
             return self.position, False, 0
         if (self.last_time is not None and t - self.last_time > 1
-                or self.motion.shape not in (None, frame.shape)):
+                or self.motion.shape not in (None, frame.shape)
+                or self.recovery_enabled and self.previous_generation is not None
+                and generation != self.previous_generation):
             self.reset_tracking()
         self.last_time = t
+        self.previous_generation = generation
         pixels = frame.tobytes()
         independent = pixels != self.previous_pixels
         self.previous_pixels = pixels
@@ -357,6 +406,30 @@ class FastSusuTracker:
                         self.job[0].cancel()
                     return result
         outcome = None  # A completed attempt takes precedence over its newly queued retry.
+        if self.recovery_pending is not None:
+            anchor, scale, votes, seen, old_frame, old_mask, old_generation = self.recovery_pending
+            self.recovery_pending = None
+            if self.recovery_enabled and generation == old_generation and 0 < t-seen <= .8:
+                outcome = TrackingStage.REJECTED
+                match = self.local.recovery_match(canonical, anchor, scale, 16, mask)
+                reason = 'correlation_failed'
+                if match is not None:
+                    xy, new_mask = match
+                    evidence = self.recovery_motion(old_frame, canonical, old_mask, new_mask)
+                    reason = 'insufficient_evidence'
+                    if evidence is not None:
+                        predicted = (anchor[0]-scale*evidence.dx, anchor[1]-scale*evidence.dy)
+                        reason = 'motion_conflict'
+                        if math.dist(predicted, xy) <= min(6., scale*(4.+2.*evidence.residual)):
+                            result = self._accept(xy, t, scale, votes, validate, 'relock')
+                            reason = 'correlation_succeeded'
+                            if result[1]:
+                                self._diagnose('verify_second', reason, 'recovery', votes,
+                                               sample=self.current_sample, generation=generation, captured_at=t)
+                                self.last_proposal_source = 'recovery'
+                                return result
+                self._diagnose('verify_second', reason, 'recovery', votes,
+                               sample=self.current_sample, generation=generation, captured_at=t)
         if self.pending is not None:
             anchor, scale, votes, seen, sample, sample_generation = self.pending
             self.pending = None
@@ -414,6 +487,16 @@ class FastSusuTracker:
                             self.pending = current, scale, votes, t, self.current_sample, generation
                             self.last_stage = TrackingStage.SEARCHING
                             return self.position, False, votes
+                        if (self.recovery_enabled and source == 'standard'
+                                and generation is not None and generation == self.origin_generation):
+                            recovery = self.local.recovery_match(canonical, xy, scale, min(64., 12+40*(t-seen)), mask)
+                            if recovery is not None:
+                                center, support = recovery
+                                self._diagnose('verify_current', 'pending_recheck', 'recovery', votes, center,
+                                               sample=self.current_sample, generation=generation, captured_at=t)
+                                self.recovery_pending = center, scale, votes, t, canonical, support, generation
+                                self.last_stage = TrackingStage.SEARCHING
+                                return self.position, False, votes
                         outcome = TrackingStage.REJECTED
                         self._diagnose('rejected', 'correlation_failed', source, votes, xy,
                                        sample=self.current_sample, generation=generation, captured_at=t)

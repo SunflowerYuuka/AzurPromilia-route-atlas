@@ -9,9 +9,9 @@ import threading
 import time
 import uuid
 
-DIAGNOSTIC_VERSION = '0.2.5-local6'
+DIAGNOSTIC_VERSION = '0.2.5-local7'
 CAPTURE_MODES = frozenset({'fixed', 'foreground_compat', 'replay'})
-EXPERIMENT_KEYS = ('experimental_boss', 'experimental_egg', 'experimental_coarse')
+EXPERIMENT_KEYS = ('experimental_boss', 'experimental_egg', 'experimental_coarse', 'experimental_recovery')
 
 MAX_SESSIONS = 16
 MAX_JSONL = 4 * 1024 * 1024
@@ -28,7 +28,7 @@ KEY_EVENTS = EVENTS - {'no_frame'}
 REASONS = frozenset({'', 'timeout', 'stale', 'invalid', 'insufficient_evidence', 'motion_conflict', 'no_candidate', 'candidate', 'proposal', 'rejected', 'budget', 'duplicate', 'pending_recheck', 'mask_rejected', 'correlation_failed', 'correlation_succeeded'})
 BACKENDS = frozenset({'', 'window', 'screen', 'replay'})
 SOURCES = frozenset({'', 'candidate', 'sift', 'loftr', 'dense', 'coarse', 'standard',
-                     'none', 'local', 'relock', 'recording', 'boss', 'egg', 'mask'})
+                     'none', 'local', 'relock', 'recovery', 'recording', 'boss', 'egg', 'mask'})
 
 
 @dataclass(frozen=True)

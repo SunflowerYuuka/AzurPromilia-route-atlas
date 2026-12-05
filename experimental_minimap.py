@@ -10,13 +10,16 @@ class ExperimentFlags:
     boss: bool = False
     egg: bool = False
     coarse: bool = False
+    recovery: bool = False
     @classmethod
     def from_settings(cls, settings):
-        return cls(settings.get('experimental_boss') is True, settings.get('experimental_egg') is True, settings.get('experimental_coarse') is True)
+        return cls(settings.get('experimental_boss') is True, settings.get('experimental_egg') is True,
+                   settings.get('experimental_coarse') is True, settings.get('experimental_recovery') is True)
 
 def runtime_experiment_flags(settings, *, fast):
     """Neither mask has a production reference; coarse search uses the fast tracker only."""
-    return ExperimentFlags(coarse=fast and settings.get('experimental_coarse') is True)
+    return ExperimentFlags(coarse=fast and settings.get('experimental_coarse') is True,
+                           recovery=fast and not settings.get('video') and settings.get('experimental_recovery') is True)
 
 
 @dataclass(frozen=True)
