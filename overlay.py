@@ -1,6 +1,7 @@
 """Read-only game minimap navigation. All Tk calls stay on the main thread."""
 import ctypes
 from ctypes import wintypes as wt
+import error_log
 import logging
 import math
 import os
@@ -14,7 +15,7 @@ from typing import NamedTuple
 import numpy as np
 from PIL import Image, ImageDraw, ImageOps, ImageTk
 
-from capture_target import CAPTURE_MODES, FIXED, FOREGROUND_COMPAT, TargetLost, WindowTarget
+from capture_target import CAPTURE_MODES, FIXED, FOREGROUND_COMPAT, ObserverFailed, TargetLost, WindowTarget
 from navigation_session import NavigationSession, visible_route
 from routes import ROUTE_FOLLOWING
 from theme import theme_manager
@@ -230,6 +231,7 @@ def _keys_worker(keys, stop, actions, enqueue=None):
                 polled.setdefault(vk, {})[mods] = action
                 previous[vk] = bool(async_key_state(vk) & 0x8000)
             except ValueError as exc:
+                error_log.record_error_async('navigation.hotkeys', exc)
                 actions.put(('error', str(exc)))
         msg = wt.MSG()
         while not stop.wait(.012):
@@ -675,7 +677,8 @@ def _rare_worker(settings, shared, stop, *, target=None):
             settings.get('rare_kibo_wav'), eligible, automatic=True))
     except Exception as exc:
         # Optional alert errors cannot suspend the tracking worker or publish results.
-        logging.getLogger(__name__).warning('Rare Kibo monitoring paused (%s)', type(exc).__name__)
+        if not stop.is_set() and not isinstance(exc, TargetLost):
+            error_log.record_error_async('navigation.alert', exc)
 
 
 class ReplaySource:
@@ -820,6 +823,8 @@ def _record_tracking_summary(session, result, *, trusted, fresh):
 def _tracking_worker(settings, shared, stop, results, map_size, *, target=None, terrain_mask_for=None):
     """Optionally accept a per-capture mask producer (rgb, timestamp) -> native mask."""
     source = tracker = None
+    worker_start = time.monotonic()
+    error_stage = 'navigation.setup'
     fast = False
     sample_start = captured_at = None
     capture_ms = update_ms = None
@@ -869,7 +874,8 @@ def _tracking_worker(settings, shared, stop, results, map_size, *, target=None, 
         try:
             symbols = load_calibration(settings.get('minimap_symbols') or os.environ.get('AZUR_MINIMAP_SYMBOLS'))
         except (OSError, ValueError, RuntimeError, Image.DecompressionBombError) as exc:
-            logging.getLogger(__name__).warning('Local minimap calibration disabled: %s', exc)
+            error_log.record_error('navigation.calibration', exc)
+            logging.getLogger(__name__).warning('Local minimap calibration disabled; see local error details')
             # The unreadable profile might have specified an independent witness.
             symbols = MinimapCalibration(heading_configured=True)
         heading_available = (settings.get('show_character_heading') is True
@@ -881,11 +887,13 @@ def _tracking_worker(settings, shared, stop, results, map_size, *, target=None, 
         # Only apply the color mask to the native HUD, not a manual crop or replay.
         native_roi = (55, 33, 180, 180)
         native_mask = not video and roi == native_roi
+        error_stage = 'navigation.source'
         if video:
             source = ReplaySource(video, roi)
         else:
             source = LiveSource(roi, auto_scale=settings.get('roi_auto', roi == tuple(ROI)), target=target,
                                 capture_mode=settings.get('capture_mode', FIXED), stop=stop)
+        error_stage = 'navigation.tracker'
         area = settings.get('susu_area')
         _, sample_interval = tracking_profile(area, os.environ, replay=bool(video))
         if area:
@@ -905,16 +913,20 @@ def _tracking_worker(settings, shared, stop, results, map_size, *, target=None, 
         # Worker-local numbering preserves token identity without exporting native handles
         # or retaining retired generations. The original token still governs validation.
         active_token, generation_number = None, 0
+        next_report = worker_start
         while not stop.is_set():
             sample_start = start = time.monotonic()
             captured_at = capture_ms = update_ms = None
             capture_sample_id, diagnostic_pixels, experiment_notes = '', None, ()
             sample_generation = None
+            error_stage = 'navigation.capture'
+            capture_veto = False
             try:
                 try:
                     rgb, captured_at = source.read(shared['excluded'])
                 finally:
                     capture_ms = (time.monotonic() - start) * 1000
+                error_stage = 'navigation.update'
                 diagnostic_sample += 1
                 capture_sample_id = str(diagnostic_sample)
                 context = None if video else source.capture_context
@@ -970,9 +982,14 @@ def _tracking_worker(settings, shared, stop, results, map_size, *, target=None, 
                                 mask_kwargs.update(terrain_mask=optional_mask, allow_raw_fallback=True)
                 if context is not None:
                     def validate():
-                        _validate_capture(context, shared['excluded'])
-                        if context.backend == 'window' and not _window_frame_current(captured_at):
-                            raise ValueError('窗口取景暂无新画面')
+                        nonlocal capture_veto
+                        try:
+                            _validate_capture(context, shared['excluded'])
+                            if context.backend == 'window' and not _window_frame_current(captured_at):
+                                raise ValueError('窗口取景暂无新画面')
+                        except (OSError, ValueError):
+                            capture_veto = True
+                            raise
                     mask_kwargs['validate'] = validate
                 update_start = time.monotonic()
                 try:
@@ -1035,6 +1052,8 @@ def _tracking_worker(settings, shared, stop, results, map_size, *, target=None, 
                     else:
                         shared['capture_idle'] = TrackingDiagnostic('no_frame', capture_ms, None)
             except TargetLost as exc:
+                if isinstance(exc, ObserverFailed) and not stop.is_set():
+                    shared['tracking_error_details'] = exc.details
                 if previous_context is not None:
                     tracker.reset_tracking()
                 publish(None, str(exc), 0)
@@ -1045,6 +1064,13 @@ def _tracking_worker(settings, shared, stop, results, map_size, *, target=None, 
             except (OSError, ValueError) as exc:
                 if stop.is_set():
                     break
+                # Capture ValueError is also the expected visibility/geometry veto.
+                # Broken I/O and tracker failures are actual errors.
+                if not capture_veto and (error_stage == 'navigation.update' or isinstance(exc, OSError)):
+                    # Throttle recurrent backend errors before doing any file I/O.
+                    if start >= next_report:
+                        error_log.record_error_async(error_stage, exc, elapsed_ms=(time.monotonic() - start)*1000)
+                        next_report = start + 5.0
                 # Invalid samples drop the lock and any pending asynchronous proposal.
                 if previous_context is not None and previous_context.backend == 'window':
                     tracker.reset_tracking()
@@ -1056,14 +1082,23 @@ def _tracking_worker(settings, shared, stop, results, map_size, *, target=None, 
                 diagnostic_pixels, experiment_notes = None, ()
                 publish(None, str(exc), 0)
             stop.wait(max(.005, sample_interval - (time.monotonic()-start)))
+    except TargetLost as exc:
+        if isinstance(exc, ObserverFailed) and not stop.is_set():
+            shared['tracking_error_details'] = exc.details
+        publish(None, str(exc), 0)
     except Exception as exc:
-        diagnostic_pixels, experiment_notes = None, ()
-        publish(None, f'导航已暂停 · {exc}', 0)
+        if not stop.is_set():
+            diagnostic_pixels, experiment_notes = None, ()
+            entry = error_log.record_error(error_stage, exc, elapsed_ms=(time.monotonic() - worker_start)*1000)
+            shared['tracking_error_details'] = entry
+            publish(None, '导航已暂停 · 请查看本机错误详情', 0)
     finally:
-        if fast and tracker is not None:
-            tracker.close()
-        if source is not None:
-            source.close()
+        for resource in (tracker if fast else None, source):
+            if resource is not None:
+                try:
+                    resource.close()
+                except Exception as exc:
+                    error_log.record_error_async('navigation.cleanup', exc)
 
 
 # Heading is more perishable than a frozen map position. Also expire it
@@ -1218,7 +1253,20 @@ class Navigator:
         self.root_state = root.state()
         geometry = settings.get('geometry') or '360x300+350+70'
         self.geometry = geometry
-        root.withdraw()
+        self._startup_windows = []
+        self.diagnostic_session = self.rare_monitor_stop = None
+        self.threads = []
+        try:
+            root.withdraw()
+            self._initialize_windows_and_workers(geometry, target)
+        except Exception:
+            self._abort_start()
+            raise
+        finally:
+            self._startup_windows = None
+
+    def _initialize_windows_and_workers(self, geometry, target):
+        root, settings, map_image = self.root, self.settings, self.map
         self.background = self._window(geometry)
         self.background.attributes('-alpha', min(1, max(.08, float(settings.get('opacity', .66)))))
         self.base = tk.Canvas(self.background, bg=HUD_BAR, highlightthickness=0)
@@ -1278,6 +1326,33 @@ class Navigator:
         manager.bind(self.hud, self._apply_hud_theme)
         self._tick()
 
+    def _abort_start(self):
+        """Roll back only resources acquired by this incomplete Navigator."""
+        self.closed = True
+        self.stop.set()
+        def cleanup(fn, *args, **kwargs):
+            try:
+                fn(*args, **kwargs)
+            except Exception as exc:
+                error_log.record_error_async('navigation.cleanup', exc)
+
+        if self.diagnostic_session is not None:
+            cleanup(self.diagnostic_session.close, timeout=.25)
+        if self.rare_monitor_stop is not None:
+            from rare_kibo import alert_monitor
+            cleanup(alert_monitor.cancel, self.rare_monitor_stop)
+        if self.after_id:
+            cleanup(self.root.after_cancel, self.after_id)
+        for window in reversed(self._startup_windows):
+            cleanup(window.destroy)
+        for thread in self.threads:
+            if thread.ident is not None:
+                cleanup(thread.join, timeout=.6)
+        if self.root_state != 'withdrawn':
+            cleanup(self.root.deiconify)
+            if self.root_state in ('zoomed', 'iconic'):
+                cleanup(self.root.state, self.root_state)
+
     def _apply_stop_theme(self, palette):
         self.stop_window.configure(bg=palette.paper)
         self.stop_button.configure(bg=palette.paper, activebackground=palette.paper,
@@ -1308,6 +1383,8 @@ class Navigator:
 
     def _window(self, geometry):
         win = tk.Toplevel(self.root, takefocus=False)
+        if getattr(self, '_startup_windows', None) is not None:
+            self._startup_windows.append(win)
         win.withdraw()
         win.overrideredirect(True)
         win.geometry(geometry)
@@ -1509,6 +1586,12 @@ class Navigator:
             self.capture_idle = capture_idle
         if dirty and not self.hidden:
             self._draw()
+        entry = self.shared.pop('tracking_error_details', None) or getattr(self, 'pending_error_details', None)
+        if entry is not None:
+            self.pending_error_details = None
+            parent = getattr(self, 'stop_window', None)
+            error_log.show_details(parent, entry, message='导航遇到错误。可查看本机安全详情。', modal=False)
+        if dirty and not self.hidden:
             if sample_start is not None and self.status.startswith(('定位中', '已定位')):
                 self.hud.update_idletasks()
                 now = time.monotonic()
@@ -1768,7 +1851,8 @@ class Navigator:
                     self.view_photo = ImageTk.PhotoImage(thumb, master=win)
                 image.configure(image=self.view_photo, text='')
             except (OSError, ValueError) as exc:
-                image.configure(image='', text=f'参考图无法打开：{exc}')
+                image.configure(image='', text='参考图无法打开。')
+                error_log.show_error(win, 'navigation.reference_image', exc, title='参考图无法打开')
             counter.configure(text=f'{self.view_index+1} / {len(files)}')
         ttk.Button(controls, text='上一张', command=lambda: show(-1)).pack(side='left')
         counter.pack(side='left', padx=12)

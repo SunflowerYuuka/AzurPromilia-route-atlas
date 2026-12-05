@@ -394,9 +394,10 @@ class MonitorSlot:
             if not stop.is_set():
                 try:
                     run(stop)
-                except Exception:
-                    import logging
-                    logging.getLogger(__name__).exception('Rare Kibo monitor failed')
+                except Exception as exc:
+                    if not stop.is_set():
+                        from error_log import record_error_async
+                        record_error_async('navigation.alert', exc)
 
 
 alert_sound = SoundPlayer()

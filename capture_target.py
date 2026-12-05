@@ -2,11 +2,13 @@
 import ctypes
 from ctypes import wintypes as wt
 from dataclasses import dataclass, field
-import logging
+import ntpath
 import os
 from queue import Empty, Queue
 import threading
 import time
+
+import error_log
 
 FIXED = 'fixed'
 FOREGROUND_COMPAT = 'foreground_compat'
@@ -14,10 +16,19 @@ CAPTURE_MODES = (FIXED, FOREGROUND_COMPAT)
 FOREGROUND = 3
 MINIMIZE_START, MINIMIZE_END = 0x16, 0x17
 CREATE, DESTROY, LOCATION = 0x8000, 0x8001, 0x800B
+DISCOVERY_SECONDS = 3.0
 
 
 class TargetLost(ValueError):
     """This selection cannot be proven; only a new explicit selection can recover."""
+
+
+class ObserverFailed(TargetLost):
+    """Lifetime is unproven due to an observation failure, not a stale row."""
+
+    def __init__(self, message, details):
+        super().__init__(message)
+        self.details = details
 
 
 @dataclass(frozen=True)
@@ -57,32 +68,40 @@ class WindowObserver:
     change only revokes arrival evidence; loss of lifetime evidence revokes the pin.
     """
     def __init__(self, api=None, *, native_clock=None):
-        self._api = api if api is not None else _Win32()
+        self._api = api
         self._clock = native_clock or (lambda: time.perf_counter_ns() // 100)
         self._requests = Queue()
         self._ready, self._stop = threading.Event(), threading.Event()
+        self._submission = threading.Lock()
+        self._failure_details = None
         self._lifetime = self._focus = False
         self._instances, self._geometry = {}, {}
         self._epoch = 0
         self._front = None
-        self._lost = threading.Event()
         self._from_native = 0
         self._thread = threading.Thread(target=self._run, daemon=True, name='capture-window-observer')
         self._thread.start()
 
     def _run(self):
+        stage = 'window_observer.setup'
+        started = time.monotonic()
         try:
+            if self._stop.is_set():
+                return
+            if self._api is None:
+                self._api = _Win32()
             self._lifetime, self._focus = self._api.install(self._event)
             if not self._lifetime:
-                return
+                raise TargetLost('已暂停 · 无法监测指定窗口寿命，请重新选择')
             if self._focus:
                 try:
                     self._front = self._api.foreground()
                     self._from_native = self._clock()
-                except (OSError, ValueError):
-                    self._focus = False
+                except Exception as exc:
+                    self._disable_foreground(exc)
             self._checkpoint()
             self._ready.set()
+            stage = 'window_observer.pump'
             while self._lifetime and not self._stop.is_set():
                 try:
                     fn, result = self._requests.get(timeout=.01)
@@ -90,19 +109,30 @@ class WindowObserver:
                     self._checkpoint()
                     continue
                 try:
-                    result.put((self._checked(fn), None))
-                except (OSError, ValueError) as exc:
+                    self._checkpoint()
+                    result.put((fn(), None))
+                except Exception as exc:
+                    # A pump fault carries its already-sanitized diagnostic;
+                    # an operation fault still goes to the actual request owner.
                     result.put((None, exc))
-        except TargetLost:
-            self._lost.set()
-            self._ready.set()
-            self._requests_close()
-        except Exception:
-            logging.getLogger(__name__).warning('Window event observer stopped', exc_info=True)
+                    if not self._lifetime:
+                        break
+        except ObserverFailed:
+            pass  # _checkpoint recorded the original cause once.
+        except Exception as exc:
+            if not self._stop.is_set():
+                self._failure_details = error_log.record_error_async(stage, exc, elapsed_ms=(time.monotonic() - started) * 1000
+                                                                      if stage == 'window_observer.setup' else None)
         finally:
-            self._lifetime = self._focus = False
-            self._ready.set()
-            self._api.uninstall()
+            with self._submission:
+                self._lifetime = self._focus = False
+                self._ready.set()
+                self._requests_close()
+            try:
+                if self._api is not None:
+                    self._api.uninstall()
+            except Exception as exc:
+                error_log.record_error_async('window_observer.cleanup', exc)
 
     def _requests_close(self):
         while True:
@@ -110,68 +140,141 @@ class WindowObserver:
                 _, result = self._requests.get_nowait()
             except Empty:
                 return
-            result.put((None, TargetLost('已暂停 · 窗口事件监测中断，请重新选择')))
+            result.put((None, self._unavailable_error()))
+
+    def _unavailable_error(self):
+        return ObserverFailed('已暂停 · 无法监测指定窗口寿命，请重新选择', self._failure_details)
 
     def _event(self, event, hwnd):
         if event == FOREGROUND:
-            self._epoch += 1
-            self._front = hwnd
-            # Stamp delivery, not the event's lower precision Win32 time. Frames
-            # from before this checkpoint are not proof of the new episode.
-            self._from_native = self._clock()
+            if self._focus:
+                self._epoch += 1
+                self._front = hwnd
+                # Stamp delivery, not the event's lower precision Win32 time.
+                # Earlier frames do not prove the new episode.
+                try:
+                    self._from_native = self._clock()
+                except Exception as exc:
+                    self._disable_foreground(exc)
         elif event in (CREATE, DESTROY):
             self._instances[hwnd] = self._instances.get(hwnd, 0) + 1
         elif event in (LOCATION, MINIMIZE_START, MINIMIZE_END):
             self._geometry[hwnd] = self._geometry.get(hwnd, 0) + 1
 
+    def _disable_foreground(self, exc):
+        self._focus = False
+        error_log.record_error_async('window_observer.foreground', exc)
+
     def _checkpoint(self):
-        if not self._api.drain():
+        if self._stop.is_set():
+            raise self._unavailable_error()
+        try:
+            if not self._api.drain():
+                raise TargetLost('窗口事件监测中断')
+        except Exception as exc:
+            self._failure_details = error_log.record_error_async('window_observer.pump', exc)
             self._lifetime = self._focus = False
-        if not self._lifetime or self._stop.is_set():
-            raise TargetLost('已暂停 · 无法监测指定窗口寿命，请重新选择')
+            raise self._unavailable_error() from exc
+        if self._stop.is_set():
+            raise self._unavailable_error()
         if self._focus:
             try:
                 current = self._api.foreground()
-            except (OSError, ValueError):
-                self._focus = False
-                return
-            if current != self._front:
-                # A native read may see a transition before its event is delivered.
-                # Do not synthesize a trustworthy episode from that poll.
-                self._epoch += 1
-                self._from_native = self._clock()
+                if current != self._front:
+                    # A native read may see a transition before its event is delivered.
+                    # Do not synthesize a trustworthy episode from that poll.
+                    self._epoch += 1
+                    self._from_native = self._clock()
+            except Exception as exc:
+                self._disable_foreground(exc)
 
-    def _checked(self, fn):
-        self._checkpoint()
-        return fn()
+    @property
+    def unavailable(self):
+        return self._stop.is_set() or (self._ready.is_set() and not self._lifetime)
 
-    def _call(self, fn):
-        if not self._ready.wait(.5) or not self._lifetime or self._stop.is_set() or self._lost.is_set():
-            raise TargetLost('已暂停 · 无法监测指定窗口寿命，请重新选择')
+    @property
+    def running(self):
+        return self._thread.is_alive()
+
+    def _discovery_wait(self, deadline):
+        if self._stop.is_set():
+            raise TargetLost('窗口发现已取消')
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            self.close()
+            raise TimeoutError('窗口发现超时')
+        return min(remaining, .05)
+
+    def _call(self, fn, *, discovery=False):
+        # Discovery runs before handoff, and can legitimately take longer than
+        # checking a pinned HWND. It is always off the Tk thread in the chooser.
+        if discovery:
+            deadline = time.monotonic() + DISCOVERY_SECONDS
+            while not self._ready.wait(self._discovery_wait(deadline)):
+                pass
+        elif not self._ready.wait(.5):
+            raise self._unavailable_error()
         result = Queue(1)
-        self._requests.put((fn, result))
-        try:
-            value, error = result.get(timeout=.25)
-        except Empty as exc:
-            self._stop.set()
-            raise TargetLost('已暂停 · 窗口寿命监测无响应，请重新选择') from exc
+        with self._submission:
+            if self.unavailable:
+                raise self._unavailable_error()
+            self._requests.put((fn, result))
+        if discovery:
+            while True:
+                try:
+                    value, error = result.get(timeout=self._discovery_wait(deadline))
+                    self._discovery_wait(deadline)
+                    break
+                except Empty:
+                    continue
+        else:
+            started = time.monotonic()
+            try:
+                value, error = result.get(timeout=.25)
+            except Empty as exc:
+                self._stop.set()
+                self._failure_details = error_log.record_error_async('window_observer.live_timeout', exc,
+                                                                     elapsed_ms=(time.monotonic() - started) * 1000)
+                raise ObserverFailed('已暂停 · 窗口寿命监测无响应，请重新选择', self._failure_details) from exc
         if error is not None:
             raise error
+        if self.unavailable:
+            raise self._unavailable_error()
         return value
 
-    def candidates(self, hints):
+    def _discover(self, hints, process_names):
         def enumerate_targets():
             before = self._instances.copy()
-            rows = []
+            rows, names = [], {}
             for hwnd, title in self._api.windows():
-                if any(hint in title.casefold() for hint in hints):
-                    identity = self._api.identity(hwnd)
-                    if identity is not None:
-                        rows.append((WindowTarget(hwnd, *identity, self, before.get(hwnd, 0)), title))
+                if self._stop.is_set():
+                    raise TargetLost('窗口发现已取消')
+                if hints is not None and not any(hint in title.casefold() for hint in hints):
+                    continue
+                identity = self._api.identity(hwnd)
+                if identity is None:
+                    continue
+                pid, _, start = identity
+                target = WindowTarget(hwnd, *identity, self, before.get(hwnd, 0))
+                if process_names:
+                    key = (pid, start)
+                    if key not in names:
+                        exe = self._api.process_executable(pid, start)
+                        names[key] = ntpath.basename(exe) if exe else None
+                    if not names[key]:
+                        continue
+                    rows.append((target, title, names[key]))
+                else:
+                    rows.append((target, title))
             self._checkpoint()
-            return [(target, title) for target, title in rows
-                    if target.instance == self._instances.get(target.hwnd, 0)]
-        return self._call(enumerate_targets)
+            return [row for row in rows if row[0].instance == self._instances.get(row[0].hwnd, 0)]
+        return self._call(enumerate_targets, discovery=True)
+
+    def candidates(self, hints):
+        return self._discover(hints, False)
+
+    def process_candidates(self):
+        return self._discover(None, True)
 
     def validate(self, target):
         def current_geometry_epoch():
@@ -184,8 +287,11 @@ class WindowObserver:
             return self._geometry.get(target.hwnd, 0)
         try:
             return self._call(current_geometry_epoch)
-        except OSError as exc:
-            raise TargetLost('已暂停 · 无法验证指定窗口，请重新选择') from exc
+        except TargetLost:
+            raise
+        except Exception as exc:
+            details = error_log.record_error_async('window_observer.live_identity', exc)
+            raise ObserverFailed('已暂停 · 无法验证指定窗口，请重新选择', details) from exc
 
     def foreground_epoch(self, hwnd=None, native_time=None):
         def episode():
@@ -193,15 +299,17 @@ class WindowObserver:
                 return None
             if hwnd is None:
                 return self._epoch
-            if (hwnd == self._front == self._api.foreground()
-                    and (native_time is None or native_time > self._from_native)):
-                return self._epoch
+            try:
+                if (hwnd == self._front == self._api.foreground()
+                        and (native_time is None or native_time > self._from_native)):
+                    return self._epoch
+            except Exception as exc:
+                self._disable_foreground(exc)
             return None
         try:
             return self._call(episode)
-        except (OSError, ValueError):
-            self._focus = False
-            return None  # No arrival vote; position may still have valid lifetime evidence.
+        except TargetLost:
+            return None  # No arrival vote; lifetime evidence may also be lost.
 
     def close(self):
         self._stop.set()
@@ -239,20 +347,56 @@ class _Win32:
         self._close = bind(kernel, 'CloseHandle', wt.BOOL, wt.HANDLE)
         self._times = bind(kernel, 'GetProcessTimes', wt.BOOL, wt.HANDLE, *([ref(wt.FILETIME)]*4))
         self._wait = bind(kernel, 'WaitForSingleObject', wt.DWORD, wt.HANDLE, wt.DWORD)
+        self._process_image = bind(kernel, 'QueryFullProcessImageNameW', wt.BOOL, wt.HANDLE, wt.DWORD,
+                                   wt.LPWSTR, ref(wt.DWORD))
 
     def windows(self):
         rows = []
+        callback_error = None
+        own_pid = os.getpid()
 
         @self._enumerator
         def collect(hwnd, _):
-            buf = ctypes.create_unicode_buffer(512)
-            if self._visible(hwnd) and self._title(hwnd, buf, len(buf)):
-                rows.append((hwnd, buf.value))
-            return True
+            nonlocal callback_error
+            try:
+                # GetWindowTextW can send a synchronous message for a window
+                # owned by this process; the chooser must not read its own Tk titles.
+                pid = wt.DWORD()
+                if (self._visible(hwnd) and self._owner(hwnd, ctypes.byref(pid))
+                        and pid.value not in (0, own_pid)):
+                    buf = ctypes.create_unicode_buffer(512)
+                    self._title(hwnd, buf, len(buf))
+                    rows.append((hwnd, buf.value))
+                return True
+            except Exception as exc:
+                # Exceptions must not cross the ctypes callback boundary.
+                callback_error = exc
+                return False
 
-        if not self._enum(collect, 0):
+        ok = self._enum(collect, 0)
+        if callback_error is not None:
+            raise callback_error
+        if not ok:
             raise OSError('无法列出可选窗口')
         return rows
+
+    def process_executable(self, pid, process_start):
+        handle = self._open(0x101000, False, pid)
+        if not handle:
+            return None
+        try:
+            times = [wt.FILETIME() for _ in range(4)]
+            if not self._times(handle, *map(ctypes.byref, times)):
+                return None
+            if ((times[0].dwHighDateTime << 32) | times[0].dwLowDateTime) != process_start:
+                return None
+            buf = ctypes.create_unicode_buffer(32768)
+            size = wt.DWORD(len(buf))
+            if self._process_image(handle, 0, buf, ctypes.byref(size)) and self._wait(handle, 0) == 258:
+                return ntpath.basename(buf.value)
+            return None
+        finally:
+            self._close(handle)
 
     def identity(self, hwnd):
         pid, final_pid = wt.DWORD(), wt.DWORD()
@@ -276,10 +420,17 @@ class _Win32:
         msg = wt.MSG()
         self._peek(ctypes.byref(msg), None, 0, 0, 0)
 
+        self._callback_error = None
+
         @self._win_event
         def received(_hook, event, hwnd, object_id, child_id, _thread, _ms):
-            if event == FOREGROUND or (hwnd and object_id == 0 and child_id == 0):
-                callback(event, hwnd)
+            if self._callback_error is None and (event == FOREGROUND or (hwnd and object_id == 0 and child_id == 0)):
+                try:
+                    callback(event, hwnd)
+                except Exception as exc:
+                    # ctypes cannot propagate Python exceptions through Win32.
+                    # A missing event breaks evidence; the next drain must fail.
+                    self._callback_error = exc
 
         self._callback = received  # retain until all hooks are unregistered
         for start, end in ((CREATE, DESTROY), (LOCATION, LOCATION), (MINIMIZE_START, MINIMIZE_END),
@@ -290,11 +441,16 @@ class _Win32:
     def drain(self):
         msg = wt.MSG()
         for _ in range(256):
-            if not self._peek(ctypes.byref(msg), None, 0, 0, 1):
+            pending = self._peek(ctypes.byref(msg), None, 0, 0, 1)
+            if self._callback_error is not None:
+                raise self._callback_error
+            if not pending:
                 return True
             if msg.message == 0x12:  # WM_QUIT
                 return False
             self._dispatch(ctypes.byref(msg))
+            if self._callback_error is not None:
+                raise self._callback_error
         return False  # backlog: continuity cannot be assumed
 
     def uninstall(self):

@@ -1,22 +1,35 @@
 """Windows exploration route planner. All map coordinates are native map pixels."""
-import json
-import math
-import os
-from collections import ChainMap
-from pathlib import Path
-import tkinter as tk
-from tkinter import ttk, messagebox, filedialog
-from uuid import uuid4
-from PIL import Image, ImageTk
-from capture_target import FIXED, FOREGROUND_COMPAT
-from routes import Library, MODE_LABELS, ROUTE_FOLLOWING
-from susu_ui import RouteModeControl, planner_surface
-from point_editor import edit_point, preview
-from theme import HomeGlass, theme_manager
+import error_log
+
+DATA = error_log.data_root()
+if __name__ == '__main__':
+    # Before tkinter, Pillow and application dependencies can fail.
+    error_log.initialize(DATA)
+    error_log.install_hooks()
+
+try:
+    import json
+    import math
+    import os
+    from collections import ChainMap
+    from pathlib import Path
+    import tkinter as tk
+    from tkinter import ttk, messagebox, filedialog
+    from uuid import uuid4
+    from PIL import Image, ImageTk
+    from capture_target import FIXED, FOREGROUND_COMPAT, ObserverFailed, TargetLost
+    from routes import Library, MODE_LABELS, ROUTE_FOLLOWING
+    from susu_ui import RouteModeControl, planner_surface
+    from point_editor import edit_point, preview
+    from theme import HomeGlass, theme_manager
+except Exception as exc:
+    if __name__ != '__main__':
+        raise
+    error_log.record_error('startup.import', exc)
+    raise SystemExit(1) from None
 
 BASE = Path(__file__).resolve().parent
 ASSETS = BASE / 'assets'
-DATA = Path(os.environ.get('AZUR_NAV_DATA', Path(os.environ.get('LOCALAPPDATA', Path.home())) / 'AzurPromiliaNavigator'))
 DIAGNOSTICS_DIR = DATA / 'diagnostics'
 VIDEO = os.environ.get('AZUR_REPLAY_VIDEO')
 KEYS = dict(done='F6', skip='F7', undo='F8', interact='F9', view='F10', hide='F11', close='Ctrl+Shift+Q')
@@ -65,7 +78,10 @@ class App:
             self.lib.save(self.items[0])
         try:
             self.settings=json.loads(self.config_path.read_text('utf-8'))
-        except (OSError,ValueError):
+        except FileNotFoundError:
+            self.settings={}
+        except (OSError, ValueError) as exc:
+            error_log.record_error('app.settings', exc)
             self.settings={}
         if not isinstance(self.settings, dict):
             self.settings={}
@@ -284,12 +300,13 @@ class App:
         try:
             view = self._prepare_route_view(successor)
         except (OSError, ValueError, RuntimeError, SyntaxError, Image.DecompressionBombError) as exc:
-            messagebox.showerror('路线归档失败', f'无法打开相邻路线；当前路线未归档。\n{exc}', parent=self.root)
+            error_log.show_error(self.root, 'app.archive.preview', exc, title='路线归档失败',
+                                 message='无法打开相邻路线；当前路线未归档。')
             return
         try:
             backup = self.lib.archive_route(route_id)
         except (OSError, ValueError, RuntimeError) as exc:
-            messagebox.showerror('路线归档失败', str(exc), parent=self.root)
+            error_log.show_error(self.root, 'app.archive.write', exc, title='路线归档失败')
             return
 
         self.items.pop(index)
@@ -303,9 +320,8 @@ class App:
             try:
                 self.save_settings()
             except OSError as exc:
-                messagebox.showwarning('无法保存路线选择',
-                                       f'「{route["name"]}」已归档，但无法保存当前路线选择到设置。\n{exc}',
-                                       parent=self.root)
+                error_log.show_error(self.root, 'app.settings', exc, title='无法保存路线选择',
+                                     message='路线已归档，但无法保存当前路线选择到设置。', warning=True)
 
     def refresh(self,idx=None):
         if self.route is None:
@@ -358,7 +374,7 @@ class App:
             self.lib.save(dict(self.route, mode=mode))
         except (OSError, ValueError) as exc:
             self.route_mode.mode.set(self.route['mode'])
-            messagebox.showerror('路线模式保存失败', str(exc), parent=self.root)
+            error_log.show_error(self.root, 'app.route_mode', exc, title='路线模式保存失败')
             return
         self.route['mode'] = mode
         self.draw()
@@ -540,7 +556,7 @@ class App:
         try:
             removed = self.exploration.clear_manual_many(area_id, unique)
         except (OSError, sqlite3.Error) as exc:
-            messagebox.showerror('探索标记保存失败', str(exc), parent=parent)
+            error_log.show_error(parent, 'app.exploration', exc, title='探索标记保存失败')
             return 0
         if getattr(self, 'home', None) and self.home.winfo_exists():
             self.home.refresh_explored()
@@ -564,7 +580,7 @@ class App:
         try:
             added = self.exploration.mark_many(area['id'], unique)
         except (OSError, sqlite3.Error) as exc:
-            messagebox.showerror('探索标记保存失败', str(exc), parent=parent)
+            error_log.show_error(parent, 'app.exploration', exc, title='探索标记保存失败')
             return
         if getattr(self, 'home', None) and self.home.winfo_exists():
             self.home.refresh_explored()
@@ -586,7 +602,7 @@ class App:
         try:
             return choose_target(parent, self.settings.get('game_title'))
         except (OSError, ValueError) as exc:
-            messagebox.showerror('无法选择游戏窗口', str(exc), parent=parent)
+            error_log.show_error(parent, 'app.select_target', exc, title='无法选择游戏窗口')
             return None
 
     def navigate_home(self,area,name,selected,mode=ROUTE_FOLLOWING):
@@ -756,14 +772,19 @@ class App:
                     self.lib.save(dict(self.route, progress=updated))
                     saved = True
         except (OSError, ValueError, sqlite3.Error) as exc:
-            feedback = f'保存失败：{exc}'
+            entry = error_log.record_error('app.progress', exc)
+            feedback = '保存失败；可在本机错误日志中查看安全详情。'
             if saved:  # SQLite commit failed after the route file was replaced.
                 try:
                     self.lib.save(self.route)
                 except (OSError, ValueError, sqlite3.Error) as rollback_exc:
-                    feedback = (f'路线进度与探索记录可能不一致；已暂停手动推进，请先备份并核对路线与探索库。'
-                                f'提交失败：{exc}；恢复路线失败：{rollback_exc}')
+                    entry = error_log.record_error('app.progress.rollback', rollback_exc)
+                    feedback = '路线进度与探索记录可能不一致；已暂停手动推进，请先备份并核对路线与探索库。'
                     self.progress_errors[self.route['id']] = feedback
+            if planner:
+                error_log.show_details(self.root, entry, message=feedback)
+            elif self.nav is not None:
+                self.nav.pending_error_details = entry
             self.status.set(feedback)
             return False, feedback, None
         route_id = self.route['id']
@@ -807,7 +828,7 @@ class App:
         try:
             self.lib.export_zip(route, path)
         except (OSError, ValueError) as exc:
-            messagebox.showerror('导出失败', str(exc), parent=parent)
+            error_log.show_error(parent, 'app.export', exc, title='导出失败')
             return
         self.status.set('已导出路线 ZIP。')
 
@@ -828,7 +849,8 @@ class App:
                 return False
             route = self.lib.import_zip(path)
         except (ValueError, OSError) as exc:
-            messagebox.showerror('导入失败', str(exc), parent=parent)
+            error_log.show_error(parent, 'app.import', exc, title='导入失败',
+                                 message='请检查 ZIP 是否完整，且与当前地图版本兼容。')
             return False
         self.items.append(route)
         self.select(len(self.items)-1)
@@ -891,12 +913,24 @@ class App:
             self.nav=Navigator(self.root,self.route,self.img,self.lib.image_path,None,back,cfg,
                                on_indexed_progress=self.navigation_progress, progress_error=self._progress_error,
                                **options)
-        except Exception as exc:
+        except TargetLost as exc:
             if target is not None and not return_home:
                 target.close()
-            if not isinstance(exc, (OSError, ValueError)):
-                raise
-            messagebox.showerror('无法开始导航', str(exc), parent=self.home if return_home else self.root)
+            parent = self.home if return_home else self.root
+            if isinstance(exc, ObserverFailed):
+                error_log.show_details(parent, exc.details, title='无法开始导航',
+                                       message='无法验证所选窗口；请重新选择游戏窗口。')
+            else:
+                messagebox.showinfo('无法开始导航', '所选游戏窗口已失效；请重新选择。', parent=parent)
+            return
+        except Exception as exc:
+            if target is not None and not return_home:
+                try:
+                    target.close()
+                except Exception as cleanup_exc:
+                    error_log.record_error_async('navigation.cleanup', cleanup_exc)
+            error_log.show_error(self.home if return_home else self.root, 'navigation.start', exc,
+                                 title='无法开始导航')
             return
         self.archive_button.state(['disabled'])
         self.root.withdraw()
@@ -908,16 +942,37 @@ class App:
 
 def main():
     import ctypes
+    error_log.initialize(DATA)
+    error_log.install_hooks()
     try: ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
-    except (AttributeError,OSError):pass
-    root=tk.Tk()
-    def error(exc,value,tb):
-        import traceback
-        traceback.print_exception(exc,value,tb);messagebox.showerror('操作未完成',str(value),parent=root)
-    root.report_callback_exception=error
-    root.withdraw()
-    planner=App(root)
-    planner.search_catalog()
-    root.mainloop()
+    except (AttributeError,OSError):pass  # optional compatibility step
+    try:
+        root = tk.Tk()
+    except Exception as exc:
+        error_log.record_error('startup.tk', exc)
+        return 1
 
-if __name__=='__main__':main()
+    def error_parent():
+        nav = getattr(planner, 'nav', None)
+        for win in (getattr(nav, 'hud', None), getattr(planner, 'home', None), root):
+            if win is not None and win.winfo_exists() and win.winfo_viewable():
+                return win
+        return root
+
+    planner = None
+    try:
+        error_log.install_tk_hook(root, error_parent)
+        root.withdraw()
+        planner = App(root)
+        planner.search_catalog()
+        root.mainloop()
+    except Exception as exc:
+        error_log.show_error(root, 'startup.app', exc, title='导航应用启动失败')
+        try:
+            root.destroy()
+        except tk.TclError:
+            pass
+        return 1
+    return 0
+
+if __name__=='__main__':raise SystemExit(main())

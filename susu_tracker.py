@@ -1,5 +1,7 @@
 """Offline north-up minimap localization in the selected Susu image's pixels."""
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import CancelledError, ThreadPoolExecutor
+
+import error_log
 from enum import StrEnum
 import logging
 import math
@@ -234,6 +236,20 @@ class TrackingStage(StrEnum):
     LOCKED = 'locked'
 
 
+def _submit_logged(pool, stage, fn, *args):
+    """Observe actual failures once, even if this proposal has since expired."""
+    future = pool.submit(fn, *args)
+
+    def completed(result):
+        if not result.cancelled():
+            exc = result.exception()
+            if exc is not None and not isinstance(exc, CancelledError):
+                error_log.record_error_async(stage, exc)
+
+    future.add_done_callback(completed)
+    return future
+
+
 class FastSusuTracker:
     """The capture loop owns trust; the single background job only proposes."""
     def __init__(self, local, search, pool=None, *, prepare=None, coarse_search=None):
@@ -252,7 +268,7 @@ class FastSusuTracker:
         self.current_sample = ''
         self.current_generation = None
         self.pool = pool if pool is not None else ThreadPoolExecutor(max_workers=1, thread_name_prefix='map-search')
-        self.warming = self.pool.submit(prepare) if prepare is not None else None
+        self.warming = _submit_logged(self.pool, 'navigation.index', prepare) if prepare is not None else None
         self.position = None
         self.motion = MotionHistory()
         self.job = None
@@ -365,8 +381,10 @@ class FastSusuTracker:
             if epoch == self.epoch and 0 < t - seen <= 2:
                 try:
                     xy, scale, votes = future.result()
+                except CancelledError:
+                    pass  # an invalidated search is not a failed search
                 except Exception:
-                    logging.getLogger(__name__).exception('Background map search failed')
+                    logging.getLogger(__name__).error('Background map search failed; see local error details')
                     outcome = outcome or TrackingStage.SEARCH_FAILED
                     self._diagnose('search_failed', source=source, sample=origin[0], generation=origin[1], captured_at=seen)
                 else:
@@ -382,7 +400,8 @@ class FastSusuTracker:
                             self.coarse_query_time = t
                             self._diagnose('search_started', source='coarse', sample=self.coarse_sample,
                                            generation=generation, captured_at=t)
-                            self.job = self.pool.submit(self.coarse_search, frame.copy()), epoch, t, 'coarse'
+                            future = _submit_logged(self.pool, 'navigation.search', self.coarse_search, frame.copy())
+                            self.job = future, epoch, t, 'coarse'
                     else:
                         self.last_proposal_source = source
                         if source == 'coarse':
@@ -409,8 +428,10 @@ class FastSusuTracker:
             try:
                 if self.warming.result() is False:
                     outcome = outcome or TrackingStage.SEARCH_FAILED
+            except CancelledError:
+                pass
             except Exception:
-                logging.getLogger(__name__).exception('Map index preparation failed')
+                logging.getLogger(__name__).error('Map index preparation failed; see local error details')
                 outcome = outcome or TrackingStage.SEARCH_FAILED
             self.warming = None
         if (self.job is None and t >= self.next_search
@@ -418,7 +439,8 @@ class FastSusuTracker:
             self.origin_sample, self.origin_generation = str(diagnostic_sample), generation
             self._diagnose('search_started', source='standard', sample=self.origin_sample,
                            generation=generation, captured_at=t)
-            self.job = self.pool.submit(self.search, frame.copy()), self.epoch, t, 'standard'
+            future = _submit_logged(self.pool, 'navigation.search', self.search, frame.copy())
+            self.job = future, self.epoch, t, 'standard'
             self.next_search = t + .5
         searching = self.job is not None and self.job[1] == self.epoch
         self.last_stage = outcome or (TrackingStage.SEARCHING if searching else TrackingStage.WAITING)

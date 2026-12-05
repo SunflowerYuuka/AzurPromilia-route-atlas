@@ -257,6 +257,9 @@ class WindowFrameSource:
             except Exception as exc:  # optional wheel/import/native startup failure
                 self.close()
                 self._retry_at = self._clock() + 2.
+                if not self._stopped():
+                    from error_log import record_error_async
+                    record_error_async('navigation.window_start', exc)
                 raise ValueError('窗口取景暂不可用') from exc
         with self._lock:
             token, healthy = self._token, self._healthy

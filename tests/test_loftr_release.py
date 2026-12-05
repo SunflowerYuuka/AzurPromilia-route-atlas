@@ -13,10 +13,10 @@ from tools import build_windows as release
 from tracking_diagnostics import DIAGNOSTIC_VERSION
 
 
-V025_VERSION = '0.2.5-local3'
+V025_VERSION = '0.2.5-local4'
 V025_THEMES = tuple(f'assets/themes/{key}.webp' for key in 'abcd')
 V025_MODULES = (
-    'app', 'capture_target', 'dense_verify', 'experimental_minimap', 'exploration',
+    'app', 'capture_target', 'dense_verify', 'error_log', 'experimental_minimap', 'exploration',
     'loftr_preflight', 'loftr_startup', 'marker_style', 'minimap_evidence', 'minimap_symbols',
     'navigation_session', 'overlay', 'point_editor', 'rare_kibo', 'route_symbols', 'routes',
     'settings_ui', 'sift_candidates', 'susu_data', 'susu_tracker', 'susu_ui', 'theme',

@@ -94,7 +94,9 @@ def edit_point(parent, point, library, commit):
             for path in paths:
                 files.append(library.add_image(path))
         except (OSError,ValueError) as exc:
-            messagebox.showerror('图片读取失败',str(exc),parent=win)
+            from error_log import show_error
+            show_error(win, 'app.reference_image', exc, title='图片读取失败',
+                       message='请确认参考图为可读取的 PNG 或 JPEG 文件。')
         refresh()
     def change(op):
         if not box.curselection():

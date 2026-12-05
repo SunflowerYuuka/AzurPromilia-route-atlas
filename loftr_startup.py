@@ -213,8 +213,8 @@ def choose_compute_device(cuda_probe, prompt):
     try:
         if cuda_probe() is False:
             raise RuntimeError('此设备不支持 CUDA')
-    except RuntimeError as exc:
-        if prompt(f'CUDA 模型自检未通过：{exc}\n\n切换到 CPU 实验模式？速度较慢，不能实时导航。取消将退出。'):
+    except RuntimeError:
+        if prompt('CUDA 模型自检未通过。\n\n切换到 CPU 实验模式？速度较慢，不能实时导航。取消将退出。'):
             return 'cpu'
         raise StartupCancelled from None
     return 'cuda'
@@ -286,13 +286,25 @@ def probe_runtime(runtime, app, prompt, *, run=subprocess.run):
     return device
 
 
+class LaunchError(RuntimeError):
+    """Distinguish probe failure from launching/running the real app."""
+    def __init__(self, stage, message):
+        super().__init__(message)
+        self.stage = stage
+
+
 def launch(runtime, app, prompt, *, run=subprocess.run):
     """Probe in a disposable process. A failed/cancelled probe never starts the UI."""
     try:
         device = probe_runtime(runtime, app, prompt, run=run)
     except StartupCancelled:
         return 0
-    result = _invoke(runtime, app, device, run, stderr=subprocess.DEVNULL)
-    if result.returncode:
-        raise RuntimeError(f'LoFTR 导航已退出（错误代码 {result.returncode}）。{INSTALL}')
+    except Exception as exc:
+        raise LaunchError('loftr.probe', str(exc)) from exc
+    try:
+        result = _invoke(runtime, app, device, run, stderr=subprocess.DEVNULL)
+        if result.returncode:
+            raise RuntimeError(f'LoFTR 导航已退出（错误代码 {result.returncode}）。{INSTALL}')
+    except Exception as exc:
+        raise LaunchError('loftr.child', 'LoFTR 导航无法启动或意外退出。') from exc
     return 0

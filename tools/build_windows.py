@@ -1,4 +1,4 @@
-"""Build a local v0.2.5-local3 Windows x64 package from the Git worktree with CPython 3.14.3.
+"""Build a local v0.2.5-local4 Windows x64 package from the Git worktree with CPython 3.14.3.
 Provide the vetted --capture-wheel, --notice-cache, --python-runtime-license-root,
 and a separate --release-output directory. Only the pinned WGC module and its
 license are bundled; the installer downloads its other private dependencies.
@@ -19,7 +19,7 @@ ROOT = Path(__file__).resolve().parents[1]
 NAME = 'AzurPromilia-Route-Atlas-Windows-x64'
 TRIAL = 'AzurPromilia-LoFTR-Trial'
 # Bump only for a reviewed, non-updater release; match tracking_diagnostics.DIAGNOSTIC_VERSION.
-VERSION = '0.2.5-local3'
+VERSION = '0.2.5-local4'
 WGC_WHEEL = 'windows_capture-2.0.1-cp39-abi3-win_amd64.whl'
 WGC_WHEEL_SHA256 = '209c2318e2168802b9afd1005e99499639e8835e71a1e188a3ddc77c7ccc3f04'
 WGC_RUNTIME = ('windows_capture/__init__.py', 'windows_capture/windows_capture.pyd')
@@ -29,7 +29,7 @@ WGC_NOTICE = 'windows-capture-2.0.1-LICENCE.txt'
 LOCK = 'requirements-loftr-win.txt'
 CPU_LOCK = 'requirements-loftr-cpu-win.txt'
 THEME_ASSETS = tuple(f'assets/themes/{key}.webp' for key in 'abcd')
-MODULES = ('app', 'routes', 'route_symbols', 'exploration', 'point_editor', 'settings_ui',
+MODULES = ('app', 'error_log', 'routes', 'route_symbols', 'exploration', 'point_editor', 'settings_ui',
            'susu_ui', 'susu_data', 'overlay', 'navigation_session', 'theme', 'marker_style', 'susu_tracker',
            'vision', 'minimap_evidence', 'minimap_symbols', 'rare_kibo', 'sift_candidates', 'dense_verify',
            'loftr_preflight', 'loftr_startup', 'window_capture', 'capture_target', 'window_picker',
@@ -305,7 +305,7 @@ def build(work, caches, python_runtime_root, *, capture_wheel, output):
     for rel in application_assets(ROOT):
         (data / rel).parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(ROOT / rel, data / rel)
-    args = [sys.executable, '-B', '-I', '-m', 'PyInstaller', '--onefile', '--windowed',
+    args = [sys.executable, '-B', '-I', '-m', 'PyInstaller', '--onefile', '--windowed', '--disable-windowed-traceback',
             '--noupx', '--name', NAME, '--specpath', str(work), '--distpath', str(work / 'dist'),
             '--workpath', str(work / 'build'), '--add-data', f'{notices}:NOTICES',
             '--paths', str(capture), '--hidden-import', 'windows_capture.windows_capture']
@@ -313,7 +313,7 @@ def build(work, caches, python_runtime_root, *, capture_wheel, output):
     create_windows_icon(ROOT / 'assets/app-icon.png', icon_path)
     args.extend(['--icon', str(icon_path), '--add-data', f'{data / "assets"}:assets'])
     subprocess.run(args + [str(ROOT / 'app.py')], cwd=work, check=True)
-    subprocess.run([sys.executable, '-B', '-I', '-m', 'PyInstaller', '--onefile', '--windowed', '--noupx',
+    subprocess.run([sys.executable, '-B', '-I', '-m', 'PyInstaller', '--onefile', '--windowed', '--disable-windowed-traceback', '--noupx',
                     '--name', TRIAL, '--icon', str(icon_path), '--specpath', str(work),
                     '--distpath', str(work / 'dist'), '--workpath', str(work / 'build'),
                     str(ROOT / 'loftr_launcher.pyw')], cwd=work, check=True)

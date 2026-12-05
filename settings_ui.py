@@ -21,6 +21,41 @@ ACTIONS = dict(done='完成', skip='跳过', undo='撤销', interact='切换穿�
                close='返回规划器（F12 / Ctrl+Shift+Q 始终有效）')
 
 
+_EXIT_CHORDS = frozenset(map(parse_key, EXIT_KEYS))
+_EXIT_HINT = 'F12 和 Ctrl+Shift+Q 已保留用于停止导航'
+_RECORD_HINT = '可直接编辑，或点按「录制」后输入快捷键。'
+_WINDOWS_RESERVATION_HINT = 'Windows 系统保留的组合键可能无法录制或使用。'
+_MODIFIER_KEYS = {'Control_L', 'Control_R', 'Shift_L', 'Shift_R', 'Alt_L', 'Alt_R',
+                  'Meta_L', 'Meta_R', 'Super_L', 'Super_R', 'Win_L', 'Win_R', 'ISO_Level3_Shift'}
+_WIN_KEYS = {'Super_L', 'Super_R', 'Win_L', 'Win_R'}
+
+
+def _recorded_key(event, win_held):
+    # Tk Win32 uses 0x20000 for Alt (not Mod1, which represents Num Lock).
+    # Its keycode is a virtual key, so Shift+1 still records the digit, not '!'.
+    state = event.state
+    alt_mask = 0x20000 if WINDOWS else 0x0008
+    mods = [name for mask, name in ((0x4, 'Ctrl'), (alt_mask, 'Alt'), (0x1, 'Shift')) if state & mask]
+    if win_held or (not WINDOWS and state & 0x0040):
+        mods.append('Win')
+    if not WINDOWS:
+        key = event.keysym.upper()
+    elif 0x30 <= event.keycode <= 0x39 or 0x41 <= event.keycode <= 0x5a:
+        key = chr(event.keycode)
+    elif 0x70 <= event.keycode <= 0x87:  # VK_F1 through VK_F24
+        key = f'F{event.keycode - 0x70 + 1}'
+    else:
+        # Never convert an unsupported VK via its keysym (e.g. numpad '1').
+        raise ValueError('Unsupported virtual key')
+    return '+'.join([*mods, key])
+
+
+def _win_key(event):
+    if WINDOWS and event.keycode in (0x5b, 0x5c):
+        return event.keycode
+    return event.keysym if event.keysym in _WIN_KEYS else None
+
+
 def _format_diagnostics_error(error):
     text = ' '.join(str(error).split())
     limit = 160
@@ -61,9 +96,8 @@ def validate_draft(data):
         raise InvalidSetting(SHORTCUTS, str(exc)) from exc
     if len(set(chords.values())) != len(ACTIONS):
         raise InvalidSetting(SHORTCUTS, '快捷键不能重复')
-    reserved = {parse_key(key) for key in EXIT_KEYS}
-    if any(chord in reserved for action, chord in chords.items() if action != 'close'):
-        raise InvalidSetting(SHORTCUTS, 'F12 和 Ctrl+Shift+Q 已保留用于停止导航')
+    if any(chord in _EXIT_CHORDS for action, chord in chords.items() if action != 'close'):
+        raise InvalidSetting(SHORTCUTS, _EXIT_HINT)
 
     mode = data.get('capture_mode', FIXED)
     if mode not in CAPTURE_MODES:
@@ -171,9 +205,95 @@ def configure(parent, settings, save) -> tk.Toplevel:
                                       '若无法可靠监测前台切换，自动到达确认会停用；稀有奇波提示音仅在兼容模式提供。'),
               style='Muted.TLabel', wraplength=430).grid(row=7, columnspan=2, sticky='w')
 
+    shortcuts = pages[SHORTCUTS]
     keys = settings.get('keys', {})
+    record_buttons = {}
+    recording = None
+    win_held = set()
+    escape_held = False
+    record_status = ttk.Label(shortcuts, text=_RECORD_HINT, style='Muted.TLabel', wraplength=430)
+    record_status.grid(row=len(ACTIONS), columnspan=3, sticky='w', pady=(8, 0))
+    if WINDOWS:
+        ttk.Label(shortcuts, text=_WINDOWS_RESERVATION_HINT, style='Muted.TLabel', wraplength=430).grid(
+            row=len(ACTIONS) + 1, columnspan=3, sticky='w', pady=(4, 0))
+
+    def finish_recording(message=_RECORD_HINT):
+        nonlocal recording
+        if recording is not None:
+            record_buttons[recording].configure(text='录制')
+            recording = None
+        win_held.clear()
+        record_status.configure(text=message)
+
+    def start_recording(action):
+        nonlocal recording
+        finish_recording()
+        button = record_buttons[action]
+        button.focus_set()
+        if win.focus_get() is not button:
+            return
+        recording = action
+        button.configure(text='等待按键')
+        record_status.configure(text=f'录制「{ACTIONS[action]}」：按下快捷键，Esc 取消。')
+
+    def capture_key(event, action):
+        nonlocal escape_held
+        if recording != action or win.focus_get() is not event.widget:
+            return None
+        if event.keysym == 'Escape':
+            escape_held = True
+            finish_recording('已取消录制。')
+            return 'break'
+        win_key = _win_key(event)
+        if win_key is not None:
+            win_held.add(win_key)
+        elif event.keysym not in _MODIFIER_KEYS:
+            try:
+                candidate = _recorded_key(event, win_held)
+                chord = parse_key(candidate)
+            except ValueError:
+                record_status.configure(text='不支持此按键。请使用 F1–F24、字母或主键盘数字，可搭配修饰键。')
+                return 'break'
+            if action != 'close' and chord in _EXIT_CHORDS:
+                record_status.configure(text=_EXIT_HINT + '，请改按其他组合。')
+                return 'break'
+            for other in ACTIONS:
+                if other == action:
+                    continue
+                try:
+                    other_chord = parse_key(values[other].get())
+                except ValueError:
+                    continue  # Do not overwrite an unrelated manual edit; Save still validates it.
+                if chord == other_chord:
+                    record_status.configure(text=f'与「{ACTIONS[other]}」的快捷键冲突，请改按其他组合。')
+                    return 'break'
+            values[action].set(candidate)
+            finish_recording('快捷键已录制，保存后生效。')
+        return 'break'
+
+    def release_key(event, action):
+        nonlocal escape_held
+        if event.keysym == 'Escape':
+            escape_held = False
+        if recording == action:
+            win_held.discard(_win_key(event))
+
+    def lose_record_focus(action):
+        nonlocal escape_held
+        escape_held = False
+        if recording == action:
+            finish_recording('焦点已离开，录制已取消。')
+
     for row, (action, label) in enumerate(ACTIONS.items()):
-        field(pages[SHORTCUTS], row, action, label, keys.get(action, DEFAULT_KEYS[action]))
+        field(shortcuts, row, action, label, keys.get(action, DEFAULT_KEYS[action]))
+        button = record_buttons[action] = ttk.Button(
+            shortcuts, text='录制', width=10, command=lambda action=action: start_recording(action))
+        button.grid(row=row, column=2, sticky='w', padx=(8, 0))
+        # Capture only on the focused recording button, before widget class
+        # shortcuts run. No application-wide or OS keyboard listener is needed.
+        button.bind('<KeyPress>', lambda event, action=action: capture_key(event, action))
+        button.bind('<KeyRelease>', lambda event, action=action: release_key(event, action))
+        button.bind('<FocusOut>', lambda event, action=action: lose_record_focus(action))
 
     sounds = pages[SOUNDS]
     rare_enabled = flag('rare_kibo_enabled', settings.get('rare_kibo_enabled') is True)
@@ -242,9 +362,11 @@ def configure(parent, settings, save) -> tk.Toplevel:
                 pass
             status_after_id[0] = None
 
-    def on_diagnostics_tab_changed(_event=None):
+    def on_tab_changed(_event=None):
         selected = notebook.select()
-        if selected == pages[DIAGNOSTICS] or selected == str(pages[DIAGNOSTICS]):
+        if recording is not None and selected not in (shortcuts, str(shortcuts)):
+            finish_recording('已取消录制。')
+        if selected in (pages[DIAGNOSTICS], str(pages[DIAGNOSTICS])):
             refresh_diagnostics_status()
 
     def open_log_directory():
@@ -255,7 +377,7 @@ def configure(parent, settings, save) -> tk.Toplevel:
         else:
             messagebox.showinfo('日志目录', '日志仅在用户点击此按钮时打开；Windows 系统资源管理器可用。', parent=win)
 
-    notebook.bind('<<NotebookTabChanged>>', on_diagnostics_tab_changed)
+    notebook.bind('<<NotebookTabChanged>>', on_tab_changed)
     status_after_id[0] = win.after(0, poll_diagnostics_status)
     for row, key, label, available in (
             (6, 'experimental_boss', '实验：Boss 遮罩（缺少参考模板，当前不可用）', False),
@@ -274,6 +396,8 @@ def configure(parent, settings, save) -> tk.Toplevel:
         win.destroy()
 
     def commit():
+        if recording is not None:
+            finish_recording('已取消录制。')
         data = {key: var.get() for key, var in values.items()}
         data = {key: value.strip() if isinstance(value, str) else value for key, value in data.items()}
         try:
@@ -283,15 +407,22 @@ def configure(parent, settings, save) -> tk.Toplevel:
             notebook.select(pages[exc.page])
             messagebox.showerror('设置未保存', str(exc), parent=win)
         except (OSError, ValueError) as exc:
-            messagebox.showerror('设置未保存', str(exc), parent=win)
+            from error_log import show_error
+            show_error(win, 'app.settings', exc, title='设置未保存',
+                       message='请检查本机数据目录是否可写。更改未保存。')
         else:
             stop_status_poll()
             win.destroy()
 
+    def on_escape(_event):
+        if not escape_held:
+            cancel()
+        return 'break'
+
     ttk.Button(footer, text='保存', style='Accent.TButton', command=commit).pack(side='right')
     ttk.Button(footer, text='取消', command=cancel).pack(side='right', padx=(0, 8))
     win.protocol('WM_DELETE_WINDOW', cancel)
-    win.bind('<Escape>', lambda event: cancel())
+    win.bind('<Escape>', on_escape)
     win.bind('<Destroy>', lambda event: stop_status_poll() if event.widget is win else None, add='+')
     win.grab_set()
     return win
