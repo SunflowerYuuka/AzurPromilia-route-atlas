@@ -748,6 +748,27 @@ _TRACKING_LABELS = {
 }
 
 
+class MinimapPreview(NamedTuple):
+    width: int
+    height: int
+    rgb: bytes
+    context: CaptureContext
+    captured_at: float
+
+
+def _minimap_preview_current(preview, excluded, target=None):
+    if preview is None or not 0 <= time.monotonic()-preview.captured_at < .5:
+        return False
+    try:
+        context = preview.context
+        if target is not None and context.target is not target:
+            return False
+        _validate_capture(context, excluded)
+        return context.backend != 'window' or _window_frame_current(preview.captured_at)
+    except (OSError, ValueError):
+        return False
+
+
 class TrackingResult(NamedTuple):
     position: tuple | None
     status: str
@@ -766,6 +787,7 @@ class TrackingResult(NamedTuple):
     diagnostic_generation: int | None = None
     diagnostic_source: str = ''
     estimated_position: tuple | None = None  # presentation only, never an arrival vote
+    minimap_preview: MinimapPreview | None = None
 
 
 def _open_tracking_diagnostics(settings):
@@ -857,7 +879,7 @@ def _tracking_worker(settings, shared, stop, results, map_size, *, target=None, 
 
     def publish(pos, status, votes, trusted=False, *, independent=True, context=None,
                 heading=None, arrival_epoch=None, stage='unavailable', diagnostic_context=None, diagnostic_source='',
-                estimated_position=None):
+                estimated_position=None, minimap_preview=None):
         nonlocal sequence
         if stop.is_set():
             return
@@ -875,7 +897,7 @@ def _tracking_worker(settings, shared, stop, results, map_size, *, target=None, 
         result = TrackingResult(pos, status, votes, sample_start, trusted, captured_at, sequence,
                                 independent, context, heading, arrival_epoch,
                                 TrackingDiagnostic(stage, capture_ms, update_ms), diagnostic_crop, capture_sample_id,
-                                sample_generation, diagnostic_source, estimated_position)
+                                sample_generation, diagnostic_source, estimated_position, minimap_preview)
         shared['capture_idle'] = None
         try:
             results.get_nowait()
@@ -1033,6 +1055,13 @@ def _tracking_worker(settings, shared, stop, results, map_size, *, target=None, 
                     except (OSError, ValueError):
                         diagnostic_pixels = None
                         report_capture_veto = True
+                preview = None
+                if settings.get('show_minimap_preview', True) is True and context is not None and not report_capture_veto:
+                    # No second grab; preserve native orientation and scale the display only.
+                    edge = min(96, *rgb.shape[:2])
+                    if edge > 0 and rgb.ndim == 3 and rgb.shape[2] == 3 and rgb.dtype == np.uint8:
+                        y, x = ((n-edge)//2 for n in rgb.shape[:2])
+                        preview = MinimapPreview(edge, edge, rgb[y:y+edge, x:x+edge].tobytes(), context, captured_at)
                 valid = trusted and pos is not None and 0 <= pos[0] < map_size[0] and 0 <= pos[1] < map_size[1]
                 if valid:
                     # Tracker verifies two consistent samples before restoring confidence.
@@ -1043,7 +1072,7 @@ def _tracking_worker(settings, shared, stop, results, map_size, *, target=None, 
                             independent=independent, context=context,
                             arrival_epoch=source.arrival_epoch if context is not None else None,
                             stage='locked' if independent else 'duplicate',
-                            diagnostic_source=source_name)
+                            diagnostic_source=source_name, minimap_preview=preview)
                 else:
                     lost = start if lost is None else lost
                     stage = getattr(tracker, 'last_stage', 'searching') if fast else 'searching'
@@ -1059,7 +1088,8 @@ def _tracking_worker(settings, shared, stop, results, map_size, *, target=None, 
                         estimate = None
                     publish(None, '定位中 · 请重新校准' if start-lost >= 3 else '定位中', votes,
                             independent=independent, context=context if estimate is not None else None,
-                            diagnostic_context=context, stage=stage, estimated_position=estimate)
+                            diagnostic_context=context, stage=stage, estimated_position=estimate,
+                            minimap_preview=preview)
                 if tracking_report is not None and not stop.is_set():
                     if (report_capture_veto or context is not None and context.backend == 'window'
                             and not _window_frame_current(captured_at)):
@@ -1290,6 +1320,7 @@ class Navigator:
         self.closed = self.interactive = self.hidden = False
         self.status, self.warning, self.position, self.votes = '定位中', '', None, 0
         self.diagnostic = self.capture_idle = None
+        self.minimap_preview = self.minimap_preview_photo = None
         self.heading = self.heading_expires = None
         self.feedback, self.feedback_until = '', 0
         self.viewer = self.after_id = self.cached_map = None
@@ -1646,6 +1677,16 @@ class Navigator:
                 self.estimated_display = None
                 self.status = '定位中'
                 dirty = True
+        previous_preview = getattr(self, 'minimap_preview', None)
+        preview = result.minimap_preview if result is not None else previous_preview
+        if (self.settings.get('show_minimap_preview', True) is not True or
+                not _minimap_preview_current(preview, self.shared['excluded'], self.shared.get('capture_target'))):
+            preview = None
+        if preview != previous_preview:
+            self.minimap_preview = preview
+            if (preview is None or previous_preview is None or preview[:3] != previous_preview[:3]):
+                self.minimap_preview_photo = None
+                dirty = True
         capture_idle = self.shared.get('capture_idle')
         if capture_idle != self.capture_idle:
             # Repeated short poll misses don't force full map redraws.
@@ -1874,6 +1915,19 @@ class Navigator:
                 caption = '查看参考图'
             _hud_text(c, 12, h-39, f'{caption}（{len(target["images"])}）',
                       label_right-12, fill=palette.accent_text, tags=view_tag)
+        preview = getattr(self, 'minimap_preview', None)
+        edge = min(74, w//4, h//4)
+        if preview is not None and edge >= 24 and h >= edge+123:
+            photo, old_edge = getattr(self, 'minimap_preview_photo', None) or (None, None)
+            if photo is None or old_edge != edge:
+                image = Image.frombytes('RGB', (preview.width, preview.height), preview.rgb)
+                photo = ImageTk.PhotoImage(image.resize((edge, edge), Image.Resampling.BILINEAR), master=c)
+                self.minimap_preview_photo = photo, edge
+            right, bottom = w-8, h-(61 if arrived else 32)
+            left, top = right-edge, bottom-edge
+            c.create_rectangle(left-2, top-17, right+2, bottom+2, fill=palette.heading, outline=palette.line)
+            _hud_text(c, right-2, top-9, '游戏小地图', edge-4, anchor='e', fill=palette.heading_text)
+            c.create_image(left, top, anchor='nw', image=photo, tags=('hud:minimap-preview',))
         c.create_rectangle(0, h-24, w, h, fill=palette.heading, outline=palette.line)
         _hud_action(c, (3, h-22, w-3, h-2), palette, 'interact')
         feedback = self.feedback if now < self.feedback_until else ''

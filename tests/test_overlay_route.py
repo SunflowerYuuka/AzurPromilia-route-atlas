@@ -136,6 +136,27 @@ class RouteHudTest(unittest.TestCase):
         self.assertNotEqual(nav.status, '已定位')
         self.assertEqual(nav.session.index, 1)
 
+    def test_native_preview_displays_while_unlocked_and_clears_on_capture_veto(self):
+        nav = self.nav
+        self.start_tick()
+        nav.position = None
+        nav.canvas.winfo_height.return_value = 240
+        ctx = overlay.CaptureContext(10, (800,450), (20,20,60,60), (0,0))
+        preview = overlay.MinimapPreview(2, 2, bytes((240, 32, 11))*4, ctx, 9.9)
+        idx = nav.session.index
+        with patch.object(overlay.time, 'monotonic', return_value=10.), patch.object(overlay, '_validate_capture'):
+            nav.results.put(overlay.TrackingResult(None, '定位中', 0, 9.8, False, 9.9, 1, minimap_preview=preview))
+            nav._tick()
+        self.assertEqual(nav.session.index, idx)
+        self.assertIsNone(nav.position)
+        self.assertTrue(any(c.kwargs.get('tags') == ('hud:minimap-preview',) for c in nav.canvas.create_image.call_args_list))
+        nav.canvas.reset_mock()
+        with patch.object(overlay.time, 'monotonic', return_value=10.05), \
+             patch.object(overlay, '_validate_capture', side_effect=ValueError('focus')):
+            nav._tick()
+        self.assertIsNone(nav.minimap_preview)
+        self.assertFalse(any(c.kwargs.get('tags') == ('hud:minimap-preview',) for c in nav.canvas.create_image.call_args_list))
+
     def test_estimate_draws_without_advancing_arrival_or_replacing_trusted_anchor(self):
         nav = self.nav
         self.start_tick()

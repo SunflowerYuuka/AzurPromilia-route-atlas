@@ -143,6 +143,7 @@ def validate_draft(data):
     return dict(theme=theme_for(data['theme']).id, opacity=opacity, geometry=geometry,
                 roi=roi, roi_auto=data['roi_auto'], game_title=data['game_title'], capture_mode=mode,
                 show_character_heading=data['show_character_heading'], keys=keys,
+                show_minimap_preview=data.get('show_minimap_preview', True) is True,
                 rare_kibo_enabled=data['rare_kibo_enabled'], rare_kibo_wav=data['rare_kibo_wav'],
                 record_diagnostics=data.get('record_diagnostics', False),
                 diagnostic_screenshots=data.get('diagnostic_screenshots', True),
@@ -243,6 +244,10 @@ def configure(parent, settings, save) -> tk.Toplevel:
     ttk.Label(positioning, text=('每次导航需确认同一个窗口。兼容模式要求指定窗口在前台且小地图无遮挡；不会自动切换。'
                                       '若无法可靠监测前台切换，自动到达确认会停用；稀有奇波提示音仅在兼容模式提供。'),
               style='Muted.TLabel', wraplength=430).grid(row=7, columnspan=2, sticky='w')
+
+    preview = flag('show_minimap_preview', settings.get('show_minimap_preview', True) is True)
+    ttk.Checkbutton(positioning, text='显示游戏小地图中心预览', variable=preview).grid(
+        row=8, columnspan=2, sticky='w', pady=(6, 0))
 
     shortcuts = pages[SHORTCUTS]
     keys = settings.get('keys', {})

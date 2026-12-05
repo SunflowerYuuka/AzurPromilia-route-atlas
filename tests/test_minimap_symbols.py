@@ -194,6 +194,20 @@ class SymbolsTest(unittest.TestCase):
             overlay._tracking_worker(settings, {'excluded': ()}, stop, results, (20, 20))
         return published
 
+    def test_worker_preview_reuses_native_rgb_while_unlocked_and_never_uses_replay(self):
+        frame = self.gold_mark([(0,-8),(5,4),(0,6),(-5,4)])
+        for opts, expected in (({}, True), ({'show_minimap_preview': False}, False),
+                               ({'video': 'fixture'}, False)):
+            with self.subTest(opts=opts):
+                result = self.run_heading_worker(opts, [(frame, 9.9)], [False])[0]
+                self.assertFalse(result.trusted)
+                self.assertIsNone(result.position)
+                self.assertIsNone(result.diagnostic_crop)
+                if expected:
+                    self.assertEqual(result.minimap_preview.rgb, frame[42:138,42:138].tobytes())
+                else:
+                    self.assertIsNone(result.minimap_preview)
+
     def test_worker_does_not_read_character_angle_for_fixed_marker(self):
         self.load()
         frame = self.gold_mark([(0, -8), (5, 4), (0, 6), (-5, 4)])
