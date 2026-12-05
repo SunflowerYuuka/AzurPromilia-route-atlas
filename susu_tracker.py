@@ -324,6 +324,7 @@ class FastSusuTracker:
         self.next_search = -math.inf
         self.last_method = 'none'
         self.recovery_pending = None
+        self.recovery_followup = None
         self.previous_generation = None
         self.last_stage = TrackingStage.INDEXING if self.warming is not None else TrackingStage.SEARCHING
 
@@ -361,8 +362,16 @@ class FastSusuTracker:
         self.position, self.scale, self.last_good = xy, scale, t
         self.last_method = method
         self.last_stage = TrackingStage.LOCKED
-        self.pending = self.recovery_pending = None
+        self.pending = self.recovery_pending = self.recovery_followup = None
         return xy, True, votes
+
+    def _recovery_agrees(self, anchor, scale, previous, previous_mask, current, current_mask, xy):
+        evidence = self.recovery_motion(previous, current, previous_mask, current_mask)
+        if evidence is None:
+            return 'insufficient_evidence'
+        predicted = (anchor[0]-scale*evidence.dx, anchor[1]-scale*evidence.dy)
+        return ('correlation_succeeded' if math.dist(predicted, xy) <= min(6., scale*(4.+2.*evidence.residual))
+                else 'motion_conflict')
 
     def update(self, rgb, captured_at, *, validate=None, terrain_mask=None, allow_raw_fallback=False, diagnostic_sample='', generation=None):
         frame, t = np.asarray(rgb), float(captured_at)
@@ -395,10 +404,12 @@ class FastSusuTracker:
             self.motion.reset()
             self.last_good = None
         self.motion.advance(canonical, frame.shape, mask)
+        raw_matched = False
         if self.last_good is not None and t - self.last_good <= .8:
             radius = min(32., 8 + 40 * (t - self.last_good))
             xy = self.local.match(canonical, self.position, self.scale, radius, mask)
             if xy is not None:
+                raw_matched = True
                 result = self._accept(xy, t, self.scale, 0, validate, 'local')
                 if result[1]:
                     if self.job is not None and self.job[1] == self.epoch:
@@ -406,6 +417,22 @@ class FastSusuTracker:
                         self.job[0].cancel()
                     return result
         outcome = None  # A completed attempt takes precedence over its newly queued retry.
+        if self.recovery_followup is not None:
+            until, old_frame, old_mask, old_generation = self.recovery_followup
+            self.recovery_followup = None  # One broken link ends the chain.
+            if not raw_matched and self.recovery_enabled and generation == old_generation and t <= until:
+                match = self.local.recovery_match(canonical, self.position, self.scale, 16, mask)
+                if match is not None:
+                    xy, new_mask = match
+                    reason = self._recovery_agrees(self.position, self.scale, old_frame, old_mask, canonical, new_mask, xy)
+                    if reason == 'correlation_succeeded':
+                        result = self._accept(xy, t, self.scale, 0, validate, 'recovery_local')
+                        if result[1]:
+                            self.recovery_followup = until, canonical, new_mask, generation
+                            return result
+                    elif reason == 'motion_conflict':
+                        self._diagnose('motion_veto', reason, 'recovery_local', sample=self.current_sample,
+                                       generation=generation, captured_at=t)
         if self.recovery_pending is not None:
             anchor, scale, votes, seen, old_frame, old_mask, old_generation = self.recovery_pending
             self.recovery_pending = None
@@ -415,19 +442,15 @@ class FastSusuTracker:
                 reason = 'correlation_failed'
                 if match is not None:
                     xy, new_mask = match
-                    evidence = self.recovery_motion(old_frame, canonical, old_mask, new_mask)
-                    reason = 'insufficient_evidence'
-                    if evidence is not None:
-                        predicted = (anchor[0]-scale*evidence.dx, anchor[1]-scale*evidence.dy)
-                        reason = 'motion_conflict'
-                        if math.dist(predicted, xy) <= min(6., scale*(4.+2.*evidence.residual)):
-                            result = self._accept(xy, t, scale, votes, validate, 'relock')
-                            reason = 'correlation_succeeded'
-                            if result[1]:
-                                self._diagnose('verify_second', reason, 'recovery', votes,
-                                               sample=self.current_sample, generation=generation, captured_at=t)
-                                self.last_proposal_source = 'recovery'
-                                return result
+                    reason = self._recovery_agrees(anchor, scale, old_frame, old_mask, canonical, new_mask, xy)
+                    if reason == 'correlation_succeeded':
+                        result = self._accept(xy, t, scale, votes, validate, 'relock')
+                        if result[1]:
+                            self._diagnose('verify_second', reason, 'recovery', votes,
+                                           sample=self.current_sample, generation=generation, captured_at=t)
+                            self.last_proposal_source = 'recovery'
+                            self.recovery_followup = t + .8, canonical, new_mask, generation
+                            return result
                 self._diagnose('verify_second', reason, 'recovery', votes,
                                sample=self.current_sample, generation=generation, captured_at=t)
         if self.pending is not None:

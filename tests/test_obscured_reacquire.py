@@ -122,6 +122,45 @@ class ObscuredRecovery(unittest.TestCase):
         job.set_result(((160.,160.), scale, 8))
         self.assertFalse(t.update(p, 1.2, generation=1)[1])
         self.assertEqual(t.update(q, 1.4, generation=1)[:2], ((162.,160.), True))
+        r = frame(164)
+        self.assertIsNone(local.match(r, (162,160), scale, 16, None))
+        self.assertEqual(t.update(r, 1.6, generation=1)[:2], ((164.,160.), True))
+        self.assertEqual(t.update(frame(166), 1.8, generation=1)[:2], ((166.,160.), True))
+        self.assertFalse(t.update(frame(168), 2.21, generation=1)[1], 'assisted frames must not renew the window')
+
+    def test_interrupted_followup_cannot_resume_using_older_evidence(self):
+        for interrupt in ('motion_missing', 'motion_conflict', 'reset', 'generation'):
+            with self.subTest(interrupt=interrupt):
+                t, m, frame = self.fixture()
+                t.recovery_motion = Mock(return_value=MotionEvidence(0., 0., 20, .1))
+                self.assertFalse(t.update(frame+1, 1.2, generation=1)[1])
+                self.assertTrue(t.update(frame+2, 1.4, generation=1)[1])
+                self.assertFalse(t.update(frame+2, 1.45, generation=1)[1])
+                if interrupt == 'reset':
+                    t.reset_tracking()
+                elif interrupt == 'motion_missing':
+                    t.recovery_motion.return_value = None
+                elif interrupt == 'motion_conflict':
+                    t.recovery_motion.return_value = MotionEvidence(24., 0., 20, .1)
+                generation = 2 if interrupt == 'generation' else 1
+                self.assertFalse(t.update(frame+3, 1.6, generation=generation)[1])
+                t.recovery_motion.return_value = MotionEvidence(0., 0., 20, .1)
+                self.assertFalse(t.update(frame+4, 1.8, generation=generation)[1])
+
+    def test_raw_result_preempts_and_retires_assisted_followup(self):
+        for raw_position, trusted in (((100., 100.), True), ((300., 300.), False)):
+            with self.subTest(raw_position=raw_position):
+                t, local, frame = self.fixture()
+                t.recovery_motion = Mock(return_value=MotionEvidence(0., 0., 20, .1))
+                self.assertFalse(t.update(frame+1, 1.2, generation=1)[1])
+                self.assertTrue(t.update(frame+2, 1.4, generation=1)[1])
+                # Seed an existing gate comparison so the large raw jump is vetoed.
+                t.motion.advance = Mock()
+                t.motion.evidence = MotionEvidence(0., 0., 20, .1)
+                local.match.return_value = raw_position
+                self.assertEqual(t.update(frame+3, 1.6, generation=1)[1], trusted)
+                local.match.return_value = None
+                self.assertFalse(t.update(frame+4, 1.8, generation=1)[1])
 
     def test_recovery_rejects_noisy_wrong_region_and_flat_cover(self):
         rng = np.random.default_rng(73)
