@@ -10,7 +10,18 @@ import zipfile
 from pathlib import Path
 
 from tools import build_windows as release
+from tracking_diagnostics import DIAGNOSTIC_VERSION
 
+
+V025_VERSION = '0.2.5-local1'
+V025_THEMES = tuple(f'assets/themes/{key}.webp' for key in 'abcd')
+V025_MODULES = (
+    'app', 'capture_target', 'dense_verify', 'experimental_minimap', 'exploration',
+    'loftr_preflight', 'loftr_startup', 'marker_style', 'minimap_evidence', 'minimap_symbols',
+    'navigation_session', 'overlay', 'point_editor', 'rare_kibo', 'route_symbols', 'routes',
+    'settings_ui', 'sift_candidates', 'susu_data', 'susu_tracker', 'susu_ui', 'theme',
+    'tracking_diagnostics', 'vision', 'window_capture', 'window_picker',
+)
 
 WGC_WHEEL = 'windows_capture-2.0.1-cp39-abi3-win_amd64.whl'
 WGC_FILES = {
@@ -198,15 +209,30 @@ class InstallerRelease(unittest.TestCase):
             subprocess.run(['git', 'init', '-q', str(root)], check=True)
             for rel in ['assets/map.png', 'assets/map-source.json', 'assets/app-icon.ico',
                         'assets/app-icon.png', 'assets/susu/catalog.json.gz', 'assets/susu/NOTICE.md',
-                        'assets/susu/indexed.webp', 'assets/susu/route.db',
+                        *V025_THEMES, 'assets/themes/e.webp', 'assets/theme-source/a.png',
+                        'assets/susu/indexed.webp', 'assets/susu/private.webp', 'assets/susu/route.db',
                         'assets/susu/recording.mp4', 'assets/susu/model.ckpt']:
                 path = root / rel; path.parent.mkdir(parents=True, exist_ok=True); path.touch()
-            subprocess.run(['git', '-C', str(root), 'add', 'assets/susu/indexed.webp'], check=True)
+            subprocess.run(['git', '-C', str(root), 'add', 'assets/susu/indexed.webp',
+                            'assets/themes', 'assets/theme-source'], check=True)
             self.assertTrue(hasattr(release, 'application_assets'), 'Missing source inventory contract')
             self.assertCountEqual([p.as_posix() for p in release.application_assets(root)],
                                   ['assets/map.png', 'assets/map-source.json', 'assets/app-icon.ico',
                                    'assets/app-icon.png', 'assets/susu/catalog.json.gz',
-                                   'assets/susu/NOTICE.md', 'assets/susu/indexed.webp'])
+                                   'assets/susu/NOTICE.md', 'assets/susu/indexed.webp', *V025_THEMES])
+
+    def test_v025_dry_run_release_version(self):
+        self.assertEqual(release.VERSION, V025_VERSION)
+        self.assertEqual(release.VERSION, DIAGNOSTIC_VERSION)
+
+    def test_v025_dry_run_runtime_inventory(self):
+        root = Path(release.__file__).resolve().parents[1]
+        self.assertCountEqual(release.THEME_ASSETS, V025_THEMES)
+        for relative in (*V025_THEMES, *(f'{module}.py' for module in V025_MODULES)):
+            self.assertTrue((root / relative).is_file(), relative)
+        self.assertCountEqual(release.MODULES, V025_MODULES)
+        self.assertEqual(release.NAME, 'AzurPromilia-Route-Atlas-Windows-x64')
+        self.assertEqual(release.TRIAL, 'AzurPromilia-LoFTR-Trial')
 
     def test_only_application_files_and_both_launchers_are_packaged(self):
         # A tiny git-backed source tree makes unrelated files tempting to package.
@@ -214,19 +240,20 @@ class InstallerRelease(unittest.TestCase):
             base = Path(temp)
             src, work, out = (base / part for part in ('source', 'work', 'release'))
             src.mkdir(); work.mkdir(); out.mkdir()
-            modules = ('app dense_verify exploration marker_style minimap_evidence minimap_symbols navigation_session overlay point_editor rare_kibo routes window_capture '
-                       'route_symbols settings_ui sift_candidates susu_data susu_tracker '
-                       'susu_ui theme vision loftr_preflight loftr_startup').split()
+            modules = [f'{module}.py' for module in V025_MODULES]
             public = ['README.md', 'LICENSE', 'docs/tutorial.md', 'Install-LoFTR.cmd', 'Install-LoFTR.ps1',
                       'tools/loftr_env_probe.py',
                       'tools/powershell_installer.py', 'tools/loftr_requirements_lock.py']
             assets = ['assets/map.png', 'assets/map-source.json', 'assets/app-icon.ico',
                       'assets/app-icon.png', 'assets/susu/catalog.json.gz', 'assets/susu/NOTICE.md',
-                      'assets/susu/100000-a07a3df7b411.webp', 'assets/susu/markers/030f6239f5c3148a4854.webp']
+                      'assets/susu/100000-a07a3df7b411.webp', 'assets/susu/markers/030f6239f5c3148a4854.webp',
+                      *V025_THEMES]
             lock = 'requirements-loftr-win.txt'
-            for rel in public + assets + [m+'.py' for m in modules] + [lock]:
+            for rel in public + assets + modules + [lock, 'assets/themes/e.webp',
+                                                     'assets/theme-source/a.png']:
                 path = src / rel; path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text(rel)
+            (src / 'Install-LoFTR.ps1').write_text('# Synthetic parser-only fixture\n', encoding='ascii')
             lock_bytes = (Path(release.__file__).resolve().parents[1] / lock).read_bytes()
             (src / lock).write_bytes(lock_bytes)
             cpu_lock = 'requirements-loftr-cpu-win.txt'
@@ -246,7 +273,9 @@ class InstallerRelease(unittest.TestCase):
                 (dist / exe).write_bytes(exe.encode())
             (work / 'NOTICES').mkdir(); (work / 'NOTICES' / 'Release.txt').write_text('notice')
             previous = {'SHA256SUMS.txt': b'old', 'SHA256SUMS-v0.2.1.txt': b'021 sums',
-                        'AzurPromilia-LoFTR-Installer-0.2.1.zip': b'021 archive'}
+                        'AzurPromilia-LoFTR-Installer-0.2.1.zip': b'021 archive',
+                        'SHA256SUMS-v0.2.4c.txt': b'024c sums',
+                        'AzurPromilia-LoFTR-Installer-0.2.4c.zip': b'024c archive'}
             for name, body in previous.items():
                 (out / name).write_bytes(body)
             runtime = work / 'capture-wheel'
@@ -255,29 +284,33 @@ class InstallerRelease(unittest.TestCase):
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_bytes(data)
             (work / 'NOTICES' / WGC_NOTICE).write_bytes(WGC_FILES['windows_capture-2.0.1.dist-info/licenses/LICENCE'])
-            release.package_release(src, work, out)
-            archive = out / 'AzurPromilia-LoFTR-Installer-0.2.4c.zip'
-            self.assertTrue(archive.is_file(), 'Missing distinct v0.2.4c release')
+            try:
+                release.package_release(src, work, out)
+            finally:
+                for name, body in previous.items():
+                    self.assertEqual((out / name).read_bytes(), body)
+            archive = out / f'AzurPromilia-LoFTR-Installer-{V025_VERSION}.zip'
+            self.assertTrue(archive.is_file(), f'Missing distinct v{V025_VERSION} release')
             with zipfile.ZipFile(archive) as z:
                 self.assertIsNone(z.testzip())
                 expected = (public + exes + [lock, cpu_lock, 'NOTICES/Release.txt', 'NOTICES/' + WGC_NOTICE]
-                            + ['loftr-runtime/'+rel for rel in assets + [m+'.py' for m in modules]])
+                            + ['loftr-runtime/' + rel for rel in assets + modules])
                 expected += ['loftr-runtime/' + p for p in WGC_FILES if p.startswith('windows_capture/')]
                 self.assertCountEqual(z.namelist(), expected)
+                for exe in exes:
+                    self.assertEqual(z.read(exe), exe.encode())
                 self.assertEqual(z.read('loftr-runtime/windows_capture/windows_capture.pyd'), b'fixture extension')
                 self.assertEqual(z.read('NOTICES/' + WGC_NOTICE), b'fixture MIT licence')
                 self.assertEqual(z.read(lock), lock_bytes)
-            sums = (out / 'SHA256SUMS-v0.2.4c.txt').read_text('ascii')
+            sums_path = out / f'SHA256SUMS-v{V025_VERSION}.txt'
+            sums = sums_path.read_text('ascii')
             self.assertIn(hashlib.sha256(archive.read_bytes()).hexdigest()+'  '+archive.name, sums.splitlines())
             for artifact in json.loads(lock_bytes)['artifacts'] + json.loads(cpu_bytes)['artifacts']:
                 self.assertEqual(1, sum(artifact['sha256'] in line and str(artifact['size']) in line
                                         for line in sums.splitlines() if line.startswith('#')))
             with zipfile.ZipFile(archive) as z:
                 self.assertEqual(z.read(cpu_lock), cpu_bytes)
-            for name, body in previous.items():
-                self.assertEqual((out / name).read_bytes(), body)
-            self.assertCountEqual([p.name for p in out.iterdir()], [archive.name, 'SHA256SUMS-v0.2.4c.txt', *previous])
-            sums_path = out / 'SHA256SUMS-v0.2.4c.txt'
+            self.assertCountEqual([p.name for p in out.iterdir()], [archive.name, sums_path.name, *previous])
             prior_archive, prior_sums = archive.read_bytes(), sums_path.read_bytes()
             with self.assertRaisesRegex(FileExistsError, 'already exists'):
                 release.package_release(src, work, out)

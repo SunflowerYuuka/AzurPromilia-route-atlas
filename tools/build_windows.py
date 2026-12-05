@@ -1,4 +1,4 @@
-"""Build a local v0.2.4c Windows x64 package from the Git worktree with CPython 3.14.3.
+"""Build a local v0.2.5-local1 Windows x64 package from the Git worktree with CPython 3.14.3.
 Provide the vetted --capture-wheel, --notice-cache, --python-runtime-license-root,
 and a separate --release-output directory. Only the pinned WGC module and its
 license are bundled; the installer downloads its other private dependencies.
@@ -18,8 +18,8 @@ from urllib.parse import unquote, urlsplit
 ROOT = Path(__file__).resolve().parents[1]
 NAME = 'AzurPromilia-Route-Atlas-Windows-x64'
 TRIAL = 'AzurPromilia-LoFTR-Trial'
-# Bump only for a reviewed, non-updater release.
-VERSION = '0.2.4c'
+# Bump only for a reviewed, non-updater release; match tracking_diagnostics.DIAGNOSTIC_VERSION.
+VERSION = '0.2.5-local1'
 WGC_WHEEL = 'windows_capture-2.0.1-cp39-abi3-win_amd64.whl'
 WGC_WHEEL_SHA256 = '209c2318e2168802b9afd1005e99499639e8835e71a1e188a3ddc77c7ccc3f04'
 WGC_RUNTIME = ('windows_capture/__init__.py', 'windows_capture/windows_capture.pyd')
@@ -32,7 +32,8 @@ THEME_ASSETS = tuple(f'assets/themes/{key}.webp' for key in 'abcd')
 MODULES = ('app', 'routes', 'route_symbols', 'exploration', 'point_editor', 'settings_ui',
            'susu_ui', 'susu_data', 'overlay', 'navigation_session', 'theme', 'marker_style', 'susu_tracker',
            'vision', 'minimap_evidence', 'minimap_symbols', 'rare_kibo', 'sift_candidates', 'dense_verify',
-           'loftr_preflight', 'loftr_startup', 'window_capture')
+           'loftr_preflight', 'loftr_startup', 'window_capture', 'capture_target', 'window_picker',
+           'experimental_minimap', 'tracking_diagnostics')
 INSTALL_FILES = ('README.md', 'LICENSE', 'docs/tutorial.md', LOCK, CPU_LOCK,
                  'Install-LoFTR.ps1', 'Install-LoFTR.cmd', 'tools/loftr_env_probe.py',
                  'tools/powershell_installer.py', 'tools/loftr_requirements_lock.py')
