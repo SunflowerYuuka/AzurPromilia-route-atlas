@@ -164,20 +164,12 @@ class SymbolsTest(unittest.TestCase):
         self.assertTrue(result.trusted)
         self.assertIsNone(result.heading)
 
-    def test_worker_never_publishes_replay_heading_even_when_opted_in(self):
-        self.load(heading=self.heading_entry)
-        self.frame[12:19, 86:93] = self.north
-        self.frame[86:95, 86:95] = self.head
-        result = self.run_heading_worker({'video': 'fixture', 'show_character_heading': True},
-                                         [(self.frame, 0.)], [True])[0]
-        self.assertTrue(result.trusted)
-        self.assertIsNone(result.heading)
-
     def run_heading_worker(self, settings, frames, trusted, *, context=True):
         results, published = queue.Queue(maxsize=1), []
         source, stop = Mock(), Mock()
         source.capture_context = (overlay.CaptureContext(10, (1920, 1080), (55, 33, 235, 213), (0, 0))
                                   if context else None)
+        source.arrival_epoch = None
         source.read.side_effect = frames
         stop.is_set.side_effect = lambda: stop.wait.call_count >= len(frames)
         stop.wait.side_effect = lambda _: published.append(results.get_nowait())
@@ -188,25 +180,19 @@ class SymbolsTest(unittest.TestCase):
         decisions = iter(trusted)
         modules = {'vision': SimpleNamespace(Tracker=lambda: SimpleNamespace(update=update), ROI=(55, 33, 180, 180))}
         with patch.dict(sys.modules, modules), patch.object(overlay, 'LiveSource', return_value=source), \
-             patch.object(overlay, 'ReplaySource', return_value=source), patch.object(overlay, '_validate_capture'), \
+             patch.object(overlay, '_validate_capture'), \
              patch.object(overlay.time, 'monotonic', return_value=10.), \
              patch.dict(overlay.os.environ, AZUR_MINIMAP_SYMBOLS=str(self.path)):
             overlay._tracking_worker(settings, {'excluded': ()}, stop, results, (20, 20))
         return published
 
-    def test_worker_preview_reuses_native_rgb_while_unlocked_and_never_uses_replay(self):
+    def test_worker_does_not_publish_retired_game_minimap_preview(self):
         frame = self.gold_mark([(0,-8),(5,4),(0,6),(-5,4)])
-        for opts, expected in (({}, True), ({'show_minimap_preview': False}, False),
-                               ({'video': 'fixture'}, False)):
-            with self.subTest(opts=opts):
-                result = self.run_heading_worker(opts, [(frame, 9.9)], [False])[0]
-                self.assertFalse(result.trusted)
-                self.assertIsNone(result.position)
-                self.assertIsNone(result.diagnostic_crop)
-                if expected:
-                    self.assertEqual(result.minimap_preview.rgb, frame[42:138,42:138].tobytes())
-                else:
-                    self.assertIsNone(result.minimap_preview)
+        result = self.run_heading_worker({'show_minimap_preview': True}, [(frame, 9.9)], [False])[0]
+        self.assertFalse(result.trusted)
+        self.assertIsNone(result.position)
+        self.assertIsNone(result.diagnostic_crop)
+        self.assertFalse(hasattr(result, 'minimap_preview'))
 
     def test_worker_does_not_read_character_angle_for_fixed_marker(self):
         self.load()
@@ -245,14 +231,16 @@ class SymbolsTest(unittest.TestCase):
         self.path.write_text('not JSON', encoding='utf-8')
         results = queue.Queue(maxsize=1)
         source = Mock()
+        source.capture_context = None
+        source.arrival_epoch = None
         source.read.return_value = self.frame, 0
         stop = Mock()
         stop.is_set.side_effect = lambda: stop.wait.call_count >= 1
         modules = {'vision': SimpleNamespace(Tracker=lambda: SimpleNamespace(update=lambda *_: ((8, 9), True, 4)),
                                              ROI=(0, 0, 180, 180))}
-        with patch.dict(sys.modules, modules), patch.object(overlay, 'ReplaySource', return_value=source), \
+        with patch.dict(sys.modules, modules), patch.object(overlay, 'LiveSource', return_value=source), \
              patch.dict(overlay.os.environ, AZUR_MINIMAP_SYMBOLS=str(self.path)):
-            overlay._tracking_worker({'video': 'fixture'}, {'excluded': ()}, stop, results, (20, 20))
+            overlay._tracking_worker({}, {'excluded': ()}, stop, results, (20, 20), target=Mock())
         result = results.get_nowait()
         self.assertTrue(result.trusted)
         self.assertIsNone(result.heading)
@@ -262,6 +250,8 @@ class SymbolsTest(unittest.TestCase):
             with self.subTest(value=value):
                 results = queue.Queue(maxsize=1)
                 source = Mock()
+                source.capture_context = None
+                source.arrival_epoch = None
                 source.read.return_value = self.frame, 0
                 stop = Mock()
                 stop.is_set.side_effect = lambda: stop.wait.call_count >= 1
@@ -270,9 +260,9 @@ class SymbolsTest(unittest.TestCase):
                     return (8, 9), True, 4
                 modules = {'vision': SimpleNamespace(Tracker=lambda: SimpleNamespace(update=update),
                                                      ROI=(0, 0, 180, 180))}
-                with patch.dict(sys.modules, modules), patch.object(overlay, 'ReplaySource', return_value=source):
-                    overlay._tracking_worker({'video': 'fixture', 'minimap_symbols': value}, {'excluded': ()},
-                                             stop, results, (20, 20))
+                with patch.dict(sys.modules, modules), patch.object(overlay, 'LiveSource', return_value=source):
+                    overlay._tracking_worker({'minimap_symbols': value}, {'excluded': ()},
+                                             stop, results, (20, 20), target=Mock())
                 result = results.get_nowait()
                 self.assertEqual((result.position, result.trusted, result.heading), ((8., 9.), True, None))
 

@@ -11,7 +11,6 @@ class ObscuredPolicy(unittest.TestCase):
         for settings, fast, expected in (
             ({}, True, False), ({'experimental_recovery': 1}, True, False),
             ({'experimental_recovery': True}, False, False),
-            ({'experimental_recovery': True, 'video': 'mock.mp4'}, True, False),
             ({'experimental_recovery': True}, True, True),
         ):
             self.assertEqual(getattr(runtime_experiment_flags(settings, fast=fast), 'recovery', False), expected)
@@ -21,7 +20,7 @@ class ObscuredPolicy(unittest.TestCase):
         flags = runtime_experiment_flags(settings, fast=True)
         self.assertIs(flags.continuous, True)
         self.assertIs(flags.recovery, False)
-        for options, fast in (({}, True), (settings, False), ({**settings, 'video': 'mock.mp4'}, True)):
+        for options, fast in (({}, True), (settings, False)):
             self.assertIs(runtime_experiment_flags(options, fast=fast).continuous, False)
         with patch('tracking_diagnostics.DiagnosticSession') as session:
             overlay._open_tracking_diagnostics(settings)
@@ -42,3 +41,12 @@ class ObscuredPolicy(unittest.TestCase):
             overlay._open_tracking_diagnostics({'experimental_recovery': True})
             self.assertIs(session.call_args.kwargs['flags'].get('experimental_recovery'), False)
         self.assertIn('experimental_recovery', EXPERIMENT_KEYS)
+        self.assertNotIn('experimental_boss', EXPERIMENT_KEYS)
+        self.assertNotIn('experimental_egg', EXPERIMENT_KEYS)
+
+    def test_boss_and_egg_flags_are_not_exposed(self):
+        with patch('tracking_diagnostics.DiagnosticSession') as session:
+            overlay._open_tracking_diagnostics({'susu_area': {'id': 'valley'}, 'record_diagnostics': True})
+            flags = session.call_args.kwargs['flags']
+        self.assertNotIn('experimental_boss', flags)
+        self.assertNotIn('experimental_egg', flags)

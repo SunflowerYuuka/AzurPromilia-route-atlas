@@ -304,15 +304,6 @@ class Pinning(unittest.TestCase):
             source.read(())
         self.screen.assert_not_called()
 
-    def test_replay_worker_does_not_require_a_window_target(self):
-        stop = threading.Event()
-        stop.set()
-        tracker = Mock()
-        with patch.dict(sys.modules, vision=SimpleNamespace(Tracker=lambda: tracker, ROI=(0, 0, 40, 40))), \
-             patch.object(overlay, 'ReplaySource'):
-            overlay._tracking_worker({'video': 'recording'}, {'excluded': ()}, stop, Queue(1), (100, 100))
-        tracker.update.assert_not_called()
-
     def test_fixed_mode_does_not_start_legacy_alert_capture(self):
         stop = threading.Event()
         with patch('rare_kibo.load_profile', side_effect=forbidden) as load:

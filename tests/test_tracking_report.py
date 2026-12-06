@@ -189,37 +189,30 @@ def test_worker_counts_independent_outcomes_with_full_diagnostics_off(weights, m
     assert len(snapshot.loss_episodes) == 1
 
 
-@pytest.mark.parametrize('video', [None, 'not-opened.mp4'])
-def test_navigator_ends_only_live_session_and_publishes_before_returning_to_planner(video):
+def test_navigator_ends_only_live_session_and_publishes_before_returning_to_planner():
     from PIL import Image
 
     root, target = Mock(), Mock()
     root.state.return_value = 'normal'
     before = report.TrackingReport().finish()
     published = []
-    with patch.object(overlay.tk, 'Canvas'), patch.object(overlay.tk, 'Button'), \
+    with patch.object(overlay.tk, 'Canvas'), patch.object(overlay.tk, 'Button'), patch.object(overlay.tk, 'Label'), \
          patch.object(overlay.Navigator, '_window', side_effect=lambda _: Mock()), \
          patch.object(overlay.Navigator, '_show'), patch.object(overlay.Navigator, '_bounds'), \
          patch.object(overlay.Navigator, '_tick'), patch.object(overlay, 'theme_manager'), \
          patch.object(overlay, '_keys_worker'), patch.object(overlay, '_tracking_worker'):
         nav = overlay.Navigator(root, {'points': []}, Image.new('RGB', (4, 4)), None, None,
                                 lambda: published.append(report.latest_ended_report()),
-                                {'video': video, 'record_diagnostics': False,
+                                {'record_diagnostics': False,
                                  'capture_mode': overlay.FOREGROUND_COMPAT}, target=target)
         assert report.latest_ended_report() is before
         live = nav.shared.get('tracking_report')
-        if video is None:
-            live.observe(report.Observation.WORKER_LOCK)
-        else:
-            assert live is None
+        live.observe(report.Observation.WORKER_LOCK)
         nav.close()
-    if video is None:
-        assert published[0] is not before
-        assert published[0].worker_locks == 1
-        assert published[0].capture_mode == 'foreground_compat'
-        assert published[0].tracker_profile == 'unknown'
-    else:
-        assert published == [before]
+    assert published[0] is not before
+    assert published[0].worker_locks == 1
+    assert published[0].capture_mode == 'foreground_compat'
+    assert published[0].tracker_profile == 'unknown'
 
 
 def test_ongoing_no_frame_run_is_visible_when_its_start_ages_out():

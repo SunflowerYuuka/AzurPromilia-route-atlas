@@ -131,12 +131,101 @@ def _matches_size(rgb, size):
     return rgb.dtype == np.uint8 and rgb.shape == (size[1], size[0], 3)
 
 
+def _glyph_pixels(rgb):
+    """Near-white or gold HUD glyph pixels; no size or sufficiency judgement."""
+    r, g, b = cv2.split(rgb)
+    return ((r > 210) & (g > 210) & (b > 210)) | ((r > 215) & (g > 160) & (b < 140))
+
+
+def _faded_icon_bodies(rgb):
+    """Faded marker ink with a dark rim, as a compact icon-body mask.
+
+    The observed world POI markers are line-art painted over terrain: after
+    capture and upsampling much of their near-white ink sits at 185-210, below
+    the high-confidence glyph threshold, so the bright rule sees only a few tiny
+    fragments and the 540-1036 px marker bodies still enter the correlation.
+    Lowering the threshold alone would eat pale and brown terrain, so a component
+    only counts when it is compact (same area/extent bounds), is not a long thin
+    strip (pale roads, shore glints), and is enclosed by a dark rim (the marker
+    outline). Returns an undilated uint8 mask of accepted components, or None.
+
+    Excluding these pixels can only remove icon evidence; the caller keeps the
+    support floor and every acceptance threshold unchanged.
+    """
+    r, g, b = cv2.split(rgb)
+    ink = np.minimum(np.minimum(r, g), b)
+    glyphs = (ink > 185).astype(np.uint8)
+    if not glyphs.any():
+        return None
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(glyphs, connectivity=8)
+    # A terrain crop holds a bounded number of faint blobs (observed 14-44 on a
+    # 180 px crop); high-frequency terrain or an unknown overlay produces orders
+    # of magnitude more. Do not explain such a frame as world markers.
+    if count - 1 > 96:
+        return None
+    dark = ink < 105
+    outer = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
+    inner = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+    accepted = np.zeros(count, np.uint8)
+    for index in range(1, count):
+        x, y, w, h, area = stats[index]
+        if not (6 <= area <= 900 and max(w, h) <= 48):
+            continue
+        if min(w, h) <= 0 or max(w, h) > 4 * min(w, h):
+            continue
+        component = (labels == index).astype(np.uint8)
+        rim = cv2.dilate(component, outer) & ~cv2.dilate(component, inner)
+        values = dark[rim > 0]
+        if values.size and values.mean() >= .2:
+            accepted[index] = 1
+    if not accepted.any():
+        return None
+    return accepted[labels]
+
+
+def glyph_holes(rgb, *, min_area=20, max_area=900, max_extent=48):
+    """Icon-sized bright/gold and faded marker holes that never wait for the
+    terrain-sufficiency gate.
+
+    A minimap icon is a compact glyph (or a tight cluster). Only blobs bounded in
+    both area and extent become holes, so a bright snowfield keeps its pixels and
+    a lone bright speck is not an icon: this function can only remove icon
+    evidence, never invent or admit terrain. Faded multi-part markers whose ink
+    fell below the bright threshold are covered by a stricter dark-rim rule.
+    Returns None when the crop holds no icon-sized glyph.
+    """
+    if not _matches_size(rgb, (180, 180)):
+        rgb = cv2.resize(np.asarray(rgb), (180, 180))
+    rgb = np.asarray(rgb)
+    glyphs = _glyph_pixels(rgb).astype(np.uint8)
+    holes = np.zeros((180, 180), np.uint8)
+    if glyphs.any():
+        count, labels, stats, _ = cv2.connectedComponentsWithStats(glyphs, connectivity=8)
+        accepted = np.zeros(count, np.uint8)
+        for index in range(1, count):
+            if (min_area <= stats[index, cv2.CC_STAT_AREA] <= max_area
+                    and max(stats[index, cv2.CC_STAT_WIDTH], stats[index, cv2.CC_STAT_HEIGHT]) <= max_extent):
+                accepted[index] = 1
+        holes |= cv2.dilate(accepted[labels], np.ones((7, 7), np.uint8))
+    faded = _faded_icon_bodies(rgb)
+    if faded is not None:
+        faded = cv2.dilate(faded, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (19, 19)))
+        # A few world markers cover a small part of the crop (<10% observed).
+        # If the faint rule claims a large share, the pixels are high-frequency
+        # terrain or an unknown overlay rather than markers: keep the
+        # conservative status quo instead of painting terrain away.
+        if faded.mean() <= .20:
+            holes |= faded
+    if not holes.any():
+        return None
+    return np.uint8((holes == 0) * 255)
+
+
 def color_terrain_mask(rgb):
     """Cheap optional HUD holes; do not paint over the source pixels."""
     if not _matches_size(rgb, (180, 180)):
         return None
-    r, g, b = cv2.split(rgb)
-    glyphs = ((r > 210) & (g > 210) & (b > 210)) | ((r > 215) & (g > 160) & (b < 140))
+    glyphs = _glyph_pixels(rgb)
     if not glyphs.any():
         return None
     mask = 1 - cv2.dilate(glyphs.astype(np.uint8), np.ones((7, 7), np.uint8))

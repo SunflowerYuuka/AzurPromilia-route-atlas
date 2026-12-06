@@ -27,6 +27,11 @@ DEFAULT_KEYS = dict(done='F6', skip='F7', undo='F8', interact='F9', view='F10', 
 PROGRESS_ACTIONS = ('done', 'skip', 'undo')
 EXIT_KEYS = ('F12', 'Ctrl+Shift+Q')
 MODS = {'ALT': 1, 'CTRL': 2, 'SHIFT': 4, 'WIN': 8}
+# Mouse side buttons are virtual keys Win32 exposes through GetAsyncKeyState
+# but RegisterHotKey does not handle, so the worker polls them instead.
+MOUSE_VKS = {'MOUSEBUTTON4': 0x05, 'XBUTTON1': 0x05,
+             'MOUSEBUTTON5': 0x06, 'XBUTTON2': 0x06}
+MOUSE_POLL_VKS = frozenset(MOUSE_VKS.values())
 WINDOWS = os.name == 'nt'
 
 
@@ -38,6 +43,8 @@ def parse_key(text):
             raise ValueError(f'无效组合键 {text}')
         mods |= MODS[part]
     key = parts[-1]
+    if key in MOUSE_VKS:
+        return mods, MOUSE_VKS[key]
     if key.startswith('F') and key[1:].isdigit() and 1 <= int(key[1:]) <= 24:
         return mods, 111 + int(key[1:])
     if len(key) == 1 and key in 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789':
@@ -220,8 +227,9 @@ def _keys_worker(keys, stop, actions, enqueue=None):
                         raise ValueError(f'{key} 与其他导航快捷键重复')
                     continue
                 seen[chord] = action
-                # Windows reserves F12 for debuggers even without a debugger attached.
-                if vk != 0x7B:
+                # Windows reserves F12 for debuggers even without a debugger
+                # attached. RegisterHotKey ignores mouse buttons, so poll them.
+                if vk not in MOUSE_POLL_VKS and vk != 0x7B:
                     if register(None, number, mods | 0x4000, vk):  # MOD_NOREPEAT
                         bindings[number] = action
                         continue
@@ -254,21 +262,6 @@ def _keys_worker(keys, stop, actions, enqueue=None):
 
 def _intersection(a, b):
     return max(a[0], b[0]) < min(a[2], b[2]) and max(a[1], b[1]) < min(a[3], b[3])
-
-
-def combine_terrain_masks(strict_mask, optional_mask, *, color_allow_raw=False):
-    """Combine masks conservatively; strict exclusions always win."""
-    if strict_mask is None:
-        return optional_mask, bool(color_allow_raw)
-    if optional_mask is None:
-        return strict_mask, False
-    if np.asarray(strict_mask).shape != np.asarray(optional_mask).shape:
-        raise ValueError('terrain masks must share native crop shape')
-    strict = np.asarray(strict_mask) > 0
-    optional = np.asarray(optional_mask) > 0
-    if strict.shape != optional.shape:
-        raise ValueError('terrain masks must share native crop shape')
-    return np.uint8(strict & optional) * 255, False
 
 
 def client_roi(roi, size, auto_scale=True):
@@ -659,13 +652,15 @@ class RareGameSource:
 
 def _rare_worker(settings, shared, stop, *, target=None):
     # The optional GDI alert path must never introduce a second source in fixed mode.
-    if (not WINDOWS or settings.get('video') or settings.get('rare_kibo_enabled') is not True
+    if (not WINDOWS or settings.get('rare_kibo_enabled') is not True
             or settings.get('capture_mode') != FOREGROUND_COMPAT or target is None):
         return
     from rare_kibo import alert_sound, load_profile, monitor
     from vision import ROI
     try:
-        profile = load_profile(os.environ.get('AZUR_RARE_KIBO_CALIBRATION'))
+        # Only the main game image participates in live alerts. Ignore even
+        # malformed legacy minimap entries without loading their images.
+        profile = load_profile(os.environ.get('AZUR_RARE_KIBO_CALIBRATION'), viewport_only=True)
         if profile is None or stop.is_set():
             return
         roi = tuple(map(int, settings.get('roi') or ROI))
@@ -682,50 +677,13 @@ def _rare_worker(settings, shared, stop, *, target=None):
             error_log.record_error_async('navigation.alert', exc)
 
 
-class ReplaySource:
-    def __init__(self, path, roi):
-        import cv2
-        self.cv = cv2
-        self.video = cv2.VideoCapture(os.fspath(path))
-        if not self.video.isOpened():
-            self.video.release()
-            raise ValueError('无法打开录像，请检查路径和编码')
-        self.fps = self.video.get(cv2.CAP_PROP_FPS)
-        if not math.isfinite(self.fps) or self.fps <= 0:
-            self.fps = 30
-        self.index, self.started, self.roi = -1, None, roi
-
-    def read(self, excluded):
-        now = time.monotonic()
-        if self.started is None:
-            self.started = now
-        index = max(self.index + 1, int((now-self.started)*self.fps))
-        if index-self.index > self.fps*2:
-            self.video.set(self.cv.CAP_PROP_POS_FRAMES, index)
-        else:
-            for _ in range(self.index+1, index):
-                if not self.video.grab():
-                    raise EOFError
-        ok, frame = self.video.read()
-        if not ok:
-            raise EOFError
-        self.index = index
-        x,y,w,h = self.roi
-        if x+w > frame.shape[1] or y+h > frame.shape[0]:
-            raise ValueError('小地图取景超出录像画面，请重新设置')
-        return self.cv.cvtColor(frame[y:y+h, x:x+w], self.cv.COLOR_BGR2RGB), index/self.fps
-
-    def close(self):
-        self.video.release()
+def _fast_tracking(area, env):
+    return bool(area and env.get('AZUR_FAST_TRACKING', '1') == '1')
 
 
-def _fast_tracking(area, env, replay):
-    return bool(area and not replay and env.get('AZUR_FAST_TRACKING', '1') == '1')
-
-
-def tracking_profile(area, env, *, replay=False):
+def tracking_profile(area, env):
     """Describe the selected tracker without loading its optional runtime."""
-    if _fast_tracking(area, env, replay):
+    if _fast_tracking(area, env):
         device = 'CUDA' if env.get('AZUR_LOFTR_DEVICE') == 'cuda' else 'CPU'
         engine = f'LoFTR {device}' if env.get('AZUR_LOFTR_WEIGHTS') else 'SIFT'
         return f'局部跟随 · {engine} 后台重定位', .16
@@ -748,34 +706,13 @@ _TRACKING_LABELS = {
 }
 
 
-class MinimapPreview(NamedTuple):
-    width: int
-    height: int
-    rgb: bytes
-    context: CaptureContext
-    captured_at: float
-
-
-def _minimap_preview_current(preview, excluded, target=None):
-    if preview is None or not 0 <= time.monotonic()-preview.captured_at < .5:
-        return False
-    try:
-        context = preview.context
-        if target is not None and context.target is not target:
-            return False
-        _validate_capture(context, excluded)
-        return context.backend != 'window' or _window_frame_current(preview.captured_at)
-    except (OSError, ValueError):
-        return False
-
-
 class TrackingResult(NamedTuple):
     position: tuple | None
     status: str
     votes: int
     sample_start: float | None  # local monotonic clock, for latency and in-flight samples
     trusted: bool
-    captured_at: float | None   # source clock: native capture time or replay frame time
+    captured_at: float | None   # native capture time
     sequence: int               # each published result, including suspensions
     independent: bool = True
     context: CaptureContext | None = None
@@ -787,25 +724,32 @@ class TrackingResult(NamedTuple):
     diagnostic_generation: int | None = None
     diagnostic_source: str = ''
     estimated_position: tuple | None = None  # presentation only, never an arrival vote
-    minimap_preview: MinimapPreview | None = None
 
 
 def _open_tracking_diagnostics(settings):
     from experimental_minimap import runtime_experiment_flags
     from tracking_diagnostics import DiagnosticSession
-    flags = runtime_experiment_flags(settings, fast=_fast_tracking(settings.get('susu_area'), os.environ,
-                                                                    bool(settings.get('video'))))
-    effective = {**settings, 'experimental_boss': flags.boss, 'experimental_egg': flags.egg,
-                 'experimental_coarse': flags.coarse, 'experimental_recovery': flags.recovery,
+    flags = runtime_experiment_flags(settings, fast=_fast_tracking(settings.get('susu_area'), os.environ))
+    effective = {**settings, 'experimental_coarse': flags.coarse, 'experimental_recovery': flags.recovery,
                  'experimental_continuous': flags.continuous}
     if (flags.continuous or flags.recovery and not flags.coarse) and not settings.get('record_diagnostics'):
         effective['diagnostic_screenshots'] = effective['diagnostic_coordinates'] = False
+    metadata = {}
+    area = settings.get('susu_area')
+    if isinstance(area, dict):
+        area_id = area.get('id')
+        if isinstance(area_id, (str, int)) and not isinstance(area_id, bool):
+            metadata['area_id'] = str(area_id)
+        width, height = area.get('width'), area.get('height')
+        if isinstance(width, int) and isinstance(height, int) and width > 0 and height > 0:
+            metadata['map_size'] = [width, height]
     return DiagnosticSession(settings.get('_diagnostics_root', 'diagnostics'), flags=effective,
-                             capture_mode='replay' if settings.get('video') else settings.get('capture_mode', FIXED))
+                             capture_mode=settings.get('capture_mode', FIXED),
+                             session_metadata=metadata or None)
 
 
 _NOTE_EVENTS = {
-    'mask_hit': 'mask_hit', 'mask_ignored': 'rejected', 'search_started': 'proposal',
+    'search_started': 'proposal',
     'coarse_candidate': 'coarse_candidate', 'verify_current': 'verification',
     'verify_second': 'verification', 'continuous_verify': 'verification', 'duplicate': 'verification', 'rejected': 'rejected',
     'search_failed': 'search_failed', 'no_candidate': 'no_candidate', 'timeout': 'timeout',
@@ -813,18 +757,44 @@ _NOTE_EVENTS = {
 }
 
 
-def _record_experiment_notes(session, notes, sample_id, captured_at, backend, generation, capture_ms, crop):
+ORIGIN_TTL = 2.0   # equals the fast tracker's asynchronous proposal validity
+ORIGIN_LIMIT = 3   # only search-origin frames are retained; never the consumer
+
+
+def _prune_origins(origins, now):
+    """Keep at most a few recent search-origin crops inside the search TTL."""
+    return [crop for crop in origins if now - crop.captured_at <= ORIGIN_TTL][-ORIGIN_LIMIT:]
+
+
+def _origin_crop(origins, note, backend):
+    """The retained frame the search actually saw, or None; never the consumer frame."""
+    for crop in reversed(origins):
+        if (crop.sample_id == note.sample and crop.captured_at == note.captured_at
+                and crop.generation == note.generation and crop.backend == backend):
+            return crop
+    return None
+
+
+def _record_experiment_notes(session, notes, sample_id, captured_at, backend, generation, capture_ms, crop,
+                             origins=()):
     from tracking_diagnostics import DiagnosticEvent
     for note in notes:
         event = _NOTE_EVENTS.get(note.phase)
         if event is None:
             continue
         paired = (note.sample, note.captured_at, note.generation) == (sample_id, captured_at, generation)
+        if note.phase == 'no_candidate':
+            # Only the retained origin frame may back an asynchronous search
+            # verdict. A same-id consumer frame is never attached.
+            crop_for_note = _origin_crop(origins, note, backend)
+        else:
+            crop_for_note = crop if paired else None
         session.emit(DiagnosticEvent(event=event, elapsed_ms=0., sample_id=note.sample,
             stage=note.phase, reason=note.reason, backend=backend, generation=note.generation,
             source=note.source, candidate_count=note.candidate_count, candidate_xy=note.candidate,
-            captured_at=note.captured_at, capture_ms=capture_ms if paired else None),
-            crop=crop if paired else None)
+            captured_at=note.captured_at, capture_ms=capture_ms if paired else None,
+            scores=note.scores, candidate_scale=note.scale, proposal_backend=note.backend),
+            crop=crop_for_note)
 
 
 def _record_tracking_summary(session, result, *, trusted, fresh):
@@ -839,7 +809,7 @@ def _record_tracking_summary(session, result, *, trusted, fresh):
     context = result.context
     session.emit(DiagnosticEvent(event=event, elapsed_ms=0., sample_id=result.capture_sample_id or '0',
         stage=event, reason=('stale' if trusted else 'invalid') if event == 'rejected' else '',
-        backend=context.backend if context else 'replay' if result.capture_sample_id else '',
+        backend=context.backend if context else '',
         generation=result.diagnostic_generation, capture_ms=result.diagnostic.capture_ms,
         source=result.diagnostic_source,
         timings_ms=(result.diagnostic.update_ms,) if result.diagnostic.update_ms is not None else None,
@@ -876,28 +846,30 @@ def _tracking_worker(settings, shared, stop, results, map_size, *, target=None, 
     sample_generation = None
     diagnostic_session = shared.get('diagnostic_session')
     tracking_report = shared.get('tracking_report')
+    retained_origins = []  # bounded raw search-origin crops; cleared on continuity breaks
 
     def publish(pos, status, votes, trusted=False, *, independent=True, context=None,
                 heading=None, arrival_epoch=None, stage='unavailable', diagnostic_context=None, diagnostic_source='',
-                estimated_position=None, minimap_preview=None):
+                estimated_position=None):
         nonlocal sequence
         if stop.is_set():
             return
         sequence += 1
         diagnostic_crop = None
         sample_context = diagnostic_context or context
-        backend = sample_context.backend if sample_context is not None else 'replay'
+        backend = sample_context.backend if sample_context is not None else ''
         if diagnostic_pixels is not None and capture_sample_id and captured_at is not None:
             from tracking_diagnostics import DiagnosticCrop
             diagnostic_crop = DiagnosticCrop(capture_sample_id, float(captured_at), backend, sample_generation, True,
                                              *diagnostic_pixels)
         if diagnostic_session is not None and diagnostic_session.enabled:
             _record_experiment_notes(diagnostic_session, experiment_notes, capture_sample_id, captured_at,
-                                     backend, sample_generation, capture_ms, diagnostic_crop)
+                                     backend, sample_generation, capture_ms, diagnostic_crop,
+                                     origins=tuple(retained_origins))
         result = TrackingResult(pos, status, votes, sample_start, trusted, captured_at, sequence,
                                 independent, context, heading, arrival_epoch,
                                 TrackingDiagnostic(stage, capture_ms, update_ms), diagnostic_crop, capture_sample_id,
-                                sample_generation, diagnostic_source, estimated_position, minimap_preview)
+                                sample_generation, diagnostic_source, estimated_position)
         shared['capture_idle'] = None
         try:
             results.get_nowait()
@@ -908,33 +880,28 @@ def _tracking_worker(settings, shared, stop, results, map_size, *, target=None, 
         from vision import Tracker, ROI
         from minimap_evidence import canonical_mask, enough_terrain
         from minimap_symbols import color_terrain_mask
-        from experimental_minimap import ExperimentalMasker, ExperimentDiagnostic, runtime_experiment_flags
-        experiment_flags = runtime_experiment_flags(settings, fast=_fast_tracking(settings.get('susu_area'), os.environ,
-                                                                                 bool(settings.get('video'))))
-        masker = ExperimentalMasker(experiment_flags)
+        from experimental_minimap import ExperimentDiagnostic, runtime_experiment_flags
+        experiment_flags = runtime_experiment_flags(settings, fast=_fast_tracking(settings.get('susu_area'), os.environ))
         diagnostic_sample = 0
+        session_described = False
 
         roi = tuple(map(int, settings.get('roi') or ROI))
         if len(roi) != 4 or min(roi[:2]) < 0 or min(roi[2:]) <= 0:
             raise ValueError('无效的小地图取景范围')
-        video = settings.get('video')
-        # Only apply the color mask to the native HUD, not a manual crop or replay.
+        # Only apply the color mask to the native HUD, not a manual crop.
         native_roi = (55, 33, 180, 180)
-        native_mask = not video and roi == native_roi
+        native_mask = roi == native_roi
         error_stage = 'navigation.source'
-        if video:
-            source = ReplaySource(video, roi)
-        else:
-            source = LiveSource(roi, auto_scale=settings.get('roi_auto', roi == tuple(ROI)), target=target,
-                                capture_mode=settings.get('capture_mode', FIXED), stop=stop)
+        source = LiveSource(roi, auto_scale=settings.get('roi_auto', roi == tuple(ROI)), target=target,
+                            capture_mode=settings.get('capture_mode', FIXED), stop=stop)
         error_stage = 'navigation.tracker'
         area = settings.get('susu_area')
-        _, sample_interval = tracking_profile(area, os.environ, replay=bool(video))
+        _, sample_interval = tracking_profile(area, os.environ)
         profile = 'reference_tracker'
         if area:
             from susu_tracker import tracker_for
             weights = os.environ.get('AZUR_LOFTR_WEIGHTS')
-            fast = _fast_tracking(area, os.environ, bool(video))
+            fast = _fast_tracking(area, os.environ)
             options = {'fast': True} if fast else {}
             if weights:
                 options.update(loftr_weights=weights, device=os.environ.get('AZUR_LOFTR_DEVICE', 'cpu'))
@@ -975,7 +942,7 @@ def _tracking_worker(settings, shared, stop, results, map_size, *, target=None, 
                 error_stage = 'navigation.update'
                 diagnostic_sample += 1
                 capture_sample_id = str(diagnostic_sample)
-                context = None if video else source.capture_context
+                context = source.capture_context
                 token = context.generation if context is not None else None
                 if token is not None:
                     if token is not active_token:
@@ -985,47 +952,48 @@ def _tracking_worker(settings, shared, stop, results, map_size, *, target=None, 
                 if previous_context is not None and context != previous_context:
                     tracker.reset_tracking()
                     previous_pixels = None
+                    retained_origins.clear()
                 previous_context = context
-                # Live and replay both require independent raw image content.
-                # Capture clock/index differences alone cannot confirm arrival.
+                # Live capture requires independent raw image content.
+                # Capture clock differences alone cannot confirm arrival.
                 pixels = (rgb.shape, rgb.tobytes())
                 independent = pixels != previous_pixels
                 previous_pixels = pixels
                 if diagnostic_session is not None and diagnostic_session.enabled and diagnostic_session.screenshots:
                     diagnostic_pixels = (rgb.shape[1], rgb.shape[0], pixels[1])
                 mask_kwargs = {}
-                # Running motion evidence is not bound to the exact bright/current pair.
-                mask_observation = masker.update(rgb, sample_id=capture_sample_id, captured_at=float(captured_at),
-                                                 generation=sample_generation, terrain_shift=None)
-                if mask_observation.mask is not None:
-                    mask_kwargs['terrain_mask'] = mask_observation.mask
-                    mask_kwargs['allow_raw_fallback'] = False  # SIFT/LoFTR never see a masked raw crop.
-                if diagnostic_session is not None and diagnostic_session.enabled:
-                    experiment_notes = tuple(ExperimentDiagnostic(
-                        'mask_hit' if mask_observation.mask is not None and outcome in {'hit', 'bright', 'held'} else 'mask_ignored',
-                        '' if mask_observation.mask is not None and outcome in {'hit', 'bright', 'held'} else 'insufficient_evidence',
-                        semantic, capture_sample_id, sample_generation, float(captured_at))
-                        for semantic, outcome in mask_observation.outcomes)
                 if terrain_mask_for is not None:
                     mask = terrain_mask_for(rgb, captured_at)
                     if mask is not None:
-                        if mask_observation.mask is not None:
-                            mask, _ = combine_terrain_masks(mask_observation.mask, mask)
-                            mask_kwargs.update(terrain_mask=mask, allow_raw_fallback=False)
-                        else:
-                            mask_kwargs['terrain_mask'] = mask
+                        mask_kwargs['terrain_mask'] = mask
                 elif native_mask and context is not None and context.size == (1920, 1080):
                     x, y, w, h = native_roi
                     ox, oy = context.origin
                     if context.box == (ox+x, oy+y, ox+x+w, oy+y+h):
                         mask = color_terrain_mask(rgb)
                         if mask is not None and enough_terrain(canonical_mask(mask, rgb.shape)):
-                            optional_mask = mask
-                            if mask_observation.mask is not None:
-                                combined, _ = combine_terrain_masks(mask_observation.mask, optional_mask, color_allow_raw=False)
-                                mask_kwargs.update(terrain_mask=combined, allow_raw_fallback=False)
-                            else:
-                                mask_kwargs.update(terrain_mask=optional_mask, allow_raw_fallback=True)
+                            mask_kwargs.update(terrain_mask=mask, allow_raw_fallback=True)
+                if diagnostic_session is not None and not session_described:
+                    # First sample the tracker consumes. roi_effective is client-
+                    # relative (box minus client origin); the screen origin is never
+                    # recorded, and a scalar canonical scale is kept only for a
+                    # square crop, where it is meaningful.
+                    describe = getattr(diagnostic_session, 'describe_capture', None)
+                    if describe is not None:
+                        crop_h, crop_w = rgb.shape[:2]
+                        effective = None
+                        if context is not None:
+                            left, top, right, bottom = context.box
+                            ox, oy = context.origin
+                            effective = (left - ox, top - oy, right - left, bottom - top)
+                        describe(
+                            roi_requested=roi,
+                            roi_effective=effective,
+                            client_size=context.size if context is not None else None,
+                            crop_size=(int(crop_w), int(crop_h)),
+                            canonical_scale=(180.0 / crop_w) if crop_w == crop_h and crop_w else None,
+                            terrain_mask='terrain_mask' in mask_kwargs)
+                    session_described = True
                 if context is not None:
                     def validate():
                         nonlocal capture_veto
@@ -1046,6 +1014,20 @@ def _tracking_worker(settings, shared, stop, results, map_size, *, target=None, 
                         experiment_notes += tracker.pop_diagnostics()
                 finally:
                     update_ms = (time.monotonic() - update_start) * 1000
+                # Retain only the frame a search actually consumed. The note
+                # carries the origin sample/time identity; a later no_candidate
+                # may attach it only when all identities still match.
+                if context is not None and diagnostic_pixels is not None:
+                    for note in experiment_notes:
+                        if (note.phase == 'search_started' and note.sample == capture_sample_id
+                                and note.captured_at == captured_at):
+                            from tracking_diagnostics import DiagnosticCrop
+                            retained_origins[:] = _prune_origins(
+                                [*retained_origins, DiagnosticCrop(
+                                    capture_sample_id, float(captured_at), context.backend,
+                                    sample_generation, True, *diagnostic_pixels)],
+                                float(captured_at))
+                            break
                 if context is not None and not trusted:
                     validate()
                 report_capture_veto = False
@@ -1055,13 +1037,8 @@ def _tracking_worker(settings, shared, stop, results, map_size, *, target=None, 
                     except (OSError, ValueError):
                         diagnostic_pixels = None
                         report_capture_veto = True
-                preview = None
-                if settings.get('show_minimap_preview', True) is True and context is not None and not report_capture_veto:
-                    # No second grab; preserve native orientation and scale the display only.
-                    edge = min(96, *rgb.shape[:2])
-                    if edge > 0 and rgb.ndim == 3 and rgb.shape[2] == 3 and rgb.dtype == np.uint8:
-                        y, x = ((n-edge)//2 for n in rgb.shape[:2])
-                        preview = MinimapPreview(edge, edge, rgb[y:y+edge, x:x+edge].tobytes(), context, captured_at)
+                if report_capture_veto:
+                    retained_origins.clear()  # A broken capture cannot vouch for an old frame.
                 valid = trusted and pos is not None and 0 <= pos[0] < map_size[0] and 0 <= pos[1] < map_size[1]
                 if valid:
                     # Tracker verifies two consistent samples before restoring confidence.
@@ -1072,7 +1049,7 @@ def _tracking_worker(settings, shared, stop, results, map_size, *, target=None, 
                             independent=independent, context=context,
                             arrival_epoch=source.arrival_epoch if context is not None else None,
                             stage='locked' if independent else 'duplicate',
-                            diagnostic_source=source_name, minimap_preview=preview)
+                            diagnostic_source=source_name)
                 else:
                     lost = start if lost is None else lost
                     stage = getattr(tracker, 'last_stage', 'searching') if fast else 'searching'
@@ -1088,8 +1065,7 @@ def _tracking_worker(settings, shared, stop, results, map_size, *, target=None, 
                         estimate = None
                     publish(None, '定位中 · 请重新校准' if start-lost >= 3 else '定位中', votes,
                             independent=independent, context=context if estimate is not None else None,
-                            diagnostic_context=context, stage=stage, estimated_position=estimate,
-                            minimap_preview=preview)
+                            diagnostic_context=context, stage=stage, estimated_position=estimate)
                 if tracking_report is not None and not stop.is_set():
                     if (report_capture_veto or context is not None and context.backend == 'window'
                             and not _window_frame_current(captured_at)):
@@ -1101,6 +1077,7 @@ def _tracking_worker(settings, shared, stop, results, map_size, *, target=None, 
             except NoNewWindowFrame as exc:
                 # A short, healthy poll miss is telemetry. Minimize retires the
                 # generation and must clear all evidence, even before restoration.
+                retained_origins.clear()  # A capture gap breaks the search-frame continuity.
                 if not stop.is_set():
                     minimized = isinstance(exc, WindowMinimized)
                     if tracking_report is not None:
@@ -1120,6 +1097,7 @@ def _tracking_worker(settings, shared, stop, results, map_size, *, target=None, 
                     else:
                         shared['capture_idle'] = TrackingDiagnostic('no_frame', capture_ms, None)
             except TargetLost as exc:
+                retained_origins.clear()
                 if not stop.is_set():
                     if tracking_report is not None:
                         tracking_report.observe(Observation.NO_FRAME, breaks_lock=True)
@@ -1129,10 +1107,8 @@ def _tracking_worker(settings, shared, stop, results, map_size, *, target=None, 
                     tracker.reset_tracking()
                 publish(None, str(exc), 0)
                 break
-            except EOFError:
-                publish(None, '回放结束', 0)
-                break
             except (OSError, ValueError) as exc:
+                retained_origins.clear()
                 if stop.is_set():
                     break
                 if tracking_report is not None:
@@ -1151,7 +1127,7 @@ def _tracking_worker(settings, shared, stop, results, map_size, *, target=None, 
                 if previous_context is not None and previous_context.backend == 'window':
                     tracker.reset_tracking()
                 else:
-                    # Keep the historical invalid-sample path for screen and replay.
+                    # Keep the historical invalid-sample path for screen capture.
                     tracker.update(np.empty((0, 0, 3), dtype=np.uint8), start)
                 previous_context = previous_pixels = None
                 lost = None
@@ -1163,6 +1139,7 @@ def _tracking_worker(settings, shared, stop, results, map_size, *, target=None, 
             shared['tracking_error_details'] = exc.details
         publish(None, str(exc), 0)
     except Exception as exc:
+        retained_origins.clear()
         if not stop.is_set():
             diagnostic_pixels, experiment_notes = None, ()
             entry = error_log.record_error(error_stage, exc, elapsed_ms=(time.monotonic() - worker_start)*1000)
@@ -1177,18 +1154,8 @@ def _tracking_worker(settings, shared, stop, results, map_size, *, target=None, 
                     error_log.record_error_async('navigation.cleanup', exc)
 
 
-# Heading is more perishable than a frozen map position. Also expire it
-# if capture stalls or a slow result arrives after this local-clock limit.
-HEADING_MAX_AGE = 1.0
-
-
 def _window_frame_current(captured_at):
     return captured_at is not None and 0 <= time.monotonic()-captured_at < MAX_FRAME_AGE
-
-
-def _heading_is_current(captured_at):
-    # Call only with native context: replay timestamps use a different clock.
-    return captured_at is not None and 0 <= time.monotonic()-captured_at < HEADING_MAX_AGE
 
 
 HUD_BAR = '#122641'
@@ -1199,15 +1166,11 @@ HUD_TITLE = ('Microsoft YaHei UI', -15, 'bold')
 HUD_LAMPS = {'locked': '#69d99e', 'searching': '#ffd07c', 'paused': '#ff9c91'}
 
 
-def hud_tracking_display(status: str, heading_enabled: bool, heading: float | None,
-                         heading_expires: float | None, now: float) -> tuple[str, str, bool]:
-    """Choose HUD presentation without promoting or mutating tracking state."""
-    if status != '已定位':
-        searching = status.startswith('定位中') or status == '取景已更新 · 正在重新定位'
-        return ('searching' if searching else 'paused'), status, False
-    arrow = (heading_enabled and heading is not None and math.isfinite(heading)
-             and heading_expires is not None and now < heading_expires)
-    return 'locked', '已定位 · 朝向未识别' if heading_enabled and not arrow else '已定位', arrow
+def hud_tracking_display(status: str) -> tuple[str, str]:
+    if status == '已定位':
+        return 'locked', status
+    searching = status.startswith('定位中') or status == '取景已更新 · 正在重新定位'
+    return ('searching' if searching else 'paused'), status
 
 
 def _hud_shortcut(key):
@@ -1240,6 +1203,131 @@ def _hud_action(canvas, box, theme, action, *, primary=False):
 _STOP_SIZE = (155, 42)
 _STOP_KEY = '#fa01fa'
 _STOP_DRAG_SLOP = 5
+_STOP_DEFAULT_GEOMETRY = f'{_STOP_SIZE[0]}x{_STOP_SIZE[1]}-12+12'
+_HUD_DEFAULT_GEOMETRY = '360x300+350+70'
+_TK_ERRORS = (AttributeError, TypeError, ValueError, tk.TclError)
+
+
+def _desktop_bounds(win):
+    """Return the virtual desktop as (left, top, right, bottom).
+
+    Tk's virtual root covers secondary monitors on the platforms where it is
+    populated. Windows exposes the complete virtual screen through metrics,
+    including monitors left of or above the primary one.
+    """
+    if WINDOWS:
+        try:
+            metrics = ctypes.windll.user32.GetSystemMetrics
+            left, top = int(metrics(76)), int(metrics(77))
+            width, height = int(metrics(78)), int(metrics(79))
+            if width > 0 and height > 0:
+                return left, top, left + width, top + height
+        except (AttributeError, OSError, ValueError):
+            pass
+    try:
+        left, top = int(win.winfo_vrootx()), int(win.winfo_vrooty())
+        width, height = int(win.winfo_vrootwidth()), int(win.winfo_vrootheight())
+        if width > 0 and height > 0:
+            return left, top, left + width, top + height
+    except _TK_ERRORS:
+        pass
+    try:
+        return 0, 0, int(win.winfo_screenwidth()), int(win.winfo_screenheight())
+    except _TK_ERRORS:
+        return 0, 0, 0, 0
+
+
+def _primary_screen(win):
+    """Return the primary screen size Tk uses for right/bottom offsets."""
+    try:
+        return int(win.winfo_screenwidth()), int(win.winfo_screenheight())
+    except _TK_ERRORS:
+        return 0, 0
+
+
+def _parse_geometry(geometry, bounds, screen=None):
+    """Resolve a saved Tk geometry to an absolute (w, h, x, y) or None."""
+    if not isinstance(geometry, str):
+        return None
+    text = geometry.strip()
+    position = 0
+
+    def digits():
+        nonlocal position
+        start = position
+        while position < len(text) and text[position].isascii() and text[position].isdigit():
+            position += 1
+        return text[start:position]
+
+    width_text = digits()
+    if position >= len(text) or text[position] != 'x':
+        return None
+    position += 1
+    height_text = digits()
+    if not width_text or not height_text:
+        return None
+    coords = []
+    while position < len(text):
+        sign = text[position]
+        if sign not in '+-':
+            return None
+        position += 1
+        negative = position < len(text) and text[position] == '-'
+        if negative:
+            position += 1
+        value_text = digits()
+        if not value_text:
+            return None
+        coords.append((sign, -int(value_text) if negative else int(value_text)))
+    if len(coords) != 2:
+        return None
+    width, height = int(width_text), int(height_text)
+    if not (0 < width <= 32768 and 0 < height <= 32768):
+        return None
+    _, _, right, bottom = bounds
+    screen_width, screen_height = screen if screen is not None else (right, bottom)
+    def axis(sign, value, extent, high):
+        # A leading '+' stores an absolute coordinate; a lone '-' means the
+        # distance from the primary screen's right/bottom edge, as Tk itself
+        # interprets it. A secondary monitor right of the primary monitor must
+        # not move a primary-relative placement onto its own right edge.
+        if sign == '+':
+            return value
+        if value < 0:
+            return None
+        return high - value - extent
+
+    x = axis(coords[0][0], coords[0][1], width, screen_width)
+    y = axis(coords[1][0], coords[1][1], height, screen_height)
+    if x is None or y is None:
+        return None
+    return width, height, x, y
+
+
+def _visible_position(x, y, width, height, bounds):
+    left, top, right, bottom = bounds
+    return x < right and y < bottom and x + width > left and y + height > top
+
+
+def _remembered_geometry(geometry, default, bounds, screen=None):
+    """Restore a saved HUD placement, or its default when it is not visible."""
+    parsed = _parse_geometry(geometry, bounds, screen)
+    if parsed is None:
+        return default
+    width, height, x, y = parsed
+    if not _visible_position(x, y, width, height, bounds):
+        return default
+    return f'{width}x{height}+{x}+{y}'
+
+
+def _remembered_stop_position(value, default, bounds):
+    """Restore the stop button independently; offscreen values use default."""
+    if (isinstance(value, (list, tuple)) and len(value) == 2
+            and all(type(n) is int and abs(n) <= 32768 for n in value)):
+        x, y = value
+        if _visible_position(x, y, *_STOP_SIZE, bounds):
+            return f'{_STOP_SIZE[0]}x{_STOP_SIZE[1]}+{x}+{y}'
+    return default
 
 
 def _stop_face(palette, fill):
@@ -1291,10 +1379,9 @@ class Navigator:
     def __init__(self, root, route, map_image, image_path, on_progress, on_close, settings, *,
                  target=None, on_indexed_progress=None, progress_error=None):
         self.target = target
-        if not settings.get('video'):
-            if target is None:
-                raise ValueError('请先选择本次导航的游戏窗口')
-            target.validate()
+        if target is None:
+            raise ValueError('请先选择本次导航的游戏窗口')
+        target.validate()
         self.root, self.route, self.map = root, route, map_image
         self.image_path, self.on_progress, self.on_close = image_path, on_progress, on_close
         self.on_indexed_progress = on_indexed_progress
@@ -1317,15 +1404,17 @@ class Navigator:
         self.closed = self.interactive = self.hidden = False
         self.status, self.warning, self.position, self.votes = '定位中', '', None, 0
         self.diagnostic = self.capture_idle = None
-        self.minimap_preview = self.minimap_preview_photo = None
-        self.heading = self.heading_expires = None
         self.feedback, self.feedback_until = '', 0
         self.viewer = self.after_id = self.cached_map = None
         self.drag = None
         self.metrics = {'frames': 0, 'hz': 0., 'p95_ms': 0.}
         self.timings = []
         self.root_state = root.state()
-        geometry = settings.get('geometry') or '360x300+350+70'
+        self._hud_moved = self._stop_moved = False
+        self.screen_bounds = _desktop_bounds(root)
+        self.screen_size = _primary_screen(root)
+        geometry = _remembered_geometry(settings.get('geometry'), _HUD_DEFAULT_GEOMETRY,
+                                        self.screen_bounds, self.screen_size)
         self.geometry = geometry
         self._startup_windows = []
         self.diagnostic_session = self.rare_monitor_stop = None
@@ -1342,7 +1431,7 @@ class Navigator:
     def _initialize_windows_and_workers(self, geometry, target):
         root, settings, map_image = self.root, self.settings, self.map
         self.background = self._window(geometry)
-        self.background.attributes('-alpha', min(1, max(.08, float(settings.get('opacity', .66)))))
+        self.background.attributes('-alpha', min(1, max(.08, float(settings.get('opacity', .45)))))
         self.base = tk.Canvas(self.background, bg=HUD_BAR, highlightthickness=0)
         self.base.pack(fill='both', expand=True)
         self.hud = self._window(geometry)
@@ -1356,8 +1445,9 @@ class Navigator:
         self.canvas.bind('<ButtonRelease-1>', lambda _: setattr(self, 'drag', None))
         self.hud.bind('<Escape>', lambda _: self.close())
         manager = theme_manager(root)
-        width, height = _STOP_SIZE
-        self.stop_window = self._window(f'{width}x{height}-12+12')
+        stop_geometry = _remembered_stop_position(
+            settings.get('stop_position'), _STOP_DEFAULT_GEOMETRY, self.screen_bounds)
+        self.stop_window = self._window(stop_geometry)
         if WINDOWS:
             self.stop_window.attributes('-transparentcolor', _STOP_KEY)
         self.stop_button = tk.Label(self.stop_window, text='■   停止导航   F12',
@@ -1375,15 +1465,14 @@ class Navigator:
                        'capture_focus': target.witness if target is not None else None}
         self.diagnostic_session = _open_tracking_diagnostics(settings)
         self.shared['diagnostic_session'] = self.diagnostic_session
-        if not settings.get('video'):
-            self.shared['tracking_report'] = TrackingReport(capture_mode=settings.get('capture_mode', FIXED))
+        self.shared['tracking_report'] = TrackingReport(capture_mode=settings.get('capture_mode', FIXED))
         self._show()
         self._bounds()
         self.threads = [threading.Thread(target=_tracking_worker, args=(dict(settings), self.shared, self.stop, self.results, map_image.size),
                                          kwargs={'target': target}, daemon=True)]
         self.rare_monitor_stop = None
         if WINDOWS:
-            if settings.get('rare_kibo_enabled') is True and not settings.get('video'):
+            if settings.get('rare_kibo_enabled') is True:
                 if settings.get('capture_mode') == FOREGROUND_COMPAT:
                     from rare_kibo import alert_monitor
                     frozen_settings = dict(settings)
@@ -1396,6 +1485,9 @@ class Navigator:
         else:
             self.interactive = True
             for action in DEFAULT_KEYS:
+                # Mouse side buttons have no Tk keysym sequence here.
+                if parse_key(self.keys[action])[1] in MOUSE_POLL_VKS:
+                    continue
                 seq = self.keys[action].replace('Ctrl+', 'Control-').replace('+', '-')
                 self.hud.bind(f'<{seq}>', lambda _, a=action: self._act(a))
         for thread in self.threads:
@@ -1458,11 +1550,18 @@ class Navigator:
                 self._stop_armed = False
             if kind == 'motion':
                 if not self._stop_armed:
+                    session = getattr(self, 'session', None)
+                    if session is not None:
+                        session.reset_arrival()
                     self.stop_window.geometry(f'+{wx+dx}+{wy+dy}')
+                    self.settings['stop_position'] = [wx+dx, wy+dy]
+                    self._stop_moved = True
                     self.stop_window.update_idletasks()
                     self._bounds()
             else:
                 click = self._stop_armed and 0 <= event.x < _STOP_SIZE[0] and 0 <= event.y < _STOP_SIZE[1]
+                if not self._stop_armed and not click:
+                    self.target_changed_at = time.monotonic()  # Do not count a frame already in flight.
                 self._stop_drag, self._stop_armed = None, False
                 if click:
                     self.close()
@@ -1537,6 +1636,26 @@ class Navigator:
             for win in (self.background, self.hud):
                 win.geometry(geo)
             self.settings['geometry'] = self.geometry = geo
+            self._hud_moved = True
+
+    def _remember_window_positions(self):
+        """Capture user-moved positions before the windows are destroyed."""
+        if getattr(self, '_hud_moved', False):
+            try:
+                x, y = self.hud.winfo_x(), self.hud.winfo_y()
+                width, height = self.hud.winfo_width(), self.hud.winfo_height()
+            except (AttributeError, tk.TclError):
+                pass
+            else:
+                if width > 0 and height > 0:
+                    self.settings['geometry'] = self.geometry = f'{width}x{height}+{x}+{y}'
+        if getattr(self, '_stop_moved', False):
+            try:
+                x, y = self.stop_window.winfo_x(), self.stop_window.winfo_y()
+            except (AttributeError, tk.TclError):
+                pass
+            else:
+                self.settings['stop_position'] = [int(x), int(y)]
 
     def _queue_action(self, action):
         if action in ('done', 'skip'):
@@ -1592,6 +1711,11 @@ class Navigator:
             fresh = self.session.is_fresh(result.captured_at)
             trusted = result.trusted and result.position is not None
             status, votes = result.status, result.votes
+            stop_drag = getattr(self, '_stop_drag', None) is not None
+            if stop_drag and status == '无法确认前台连续性，已停用自动到达确认':
+                # The stop control may briefly take foreground during a drag.
+                # Report a neutral pause; trust and arrival checks remain disabled.
+                status = '已暂停 · 正在移动停止导航按钮'
             estimate = result.estimated_position if not trusted and result.independent else None
             now = time.monotonic()
             if (estimate is not None and (result.context is None or result.captured_at is None
@@ -1629,25 +1753,22 @@ class Navigator:
                 self.last_window_stamp = result.captured_at if window else None
             elif not trusted:
                 self.last_window_stamp = None
-            self.heading = None
-            if (self.settings.get('show_character_heading') is True and trusted and fresh and result.independent
-                    and result.context is not None and result.heading is not None
-                    and _heading_is_current(result.captured_at)):
-                self.heading = result.heading
-            self.heading_expires = result.captured_at + HEADING_MAX_AGE if self.heading is not None else None
             if fresh or not trusted:
                 self.status, self.votes = ('估计位置 · 未确认' if estimate is not None else status), votes
             sample_boundary = result.captured_at if window else sample_start
             in_flight = (sample_boundary is not None and self.target_changed_at is not None and
                          sample_boundary <= self.target_changed_at)
             arrival_allowed = not window and (result.context is None or result.context.target is None)
+            if stop_drag:
+                arrival_allowed = False
             if observe_focus is not None and result.context is not None:
                 # Position trust and permission to vote for arrival are separate.
                 try:
                     current = observe_focus(result.context.handle if result.context.target is not None else None)
                 except (OSError, ValueError):
                     current = None
-                arrival_allowed = current is not None and current == result.arrival_epoch
+                arrival_allowed = (not stop_drag and current is not None
+                                   and current == result.arrival_epoch)
                 if current != self.last_focus_epoch:
                     self.session.reset_arrival()
                     if current is not None:
@@ -1668,19 +1789,7 @@ class Navigator:
             except (OSError, ValueError) as exc:
                 self.last_window_stamp = None
                 self.status, self.votes = str(exc), 0
-                self.heading = self.heading_expires = None
                 self.session.observe(None, False, None)
-                dirty = True
-        if self.heading_expires is not None:
-            expire_heading = (self.settings.get('show_character_heading') is not True
-                              or time.monotonic() >= self.heading_expires)
-            if result is None and not expire_heading and self.last_context is not None:
-                try:
-                    _validate_capture(self.last_context, self.shared['excluded'])
-                except (OSError, ValueError):
-                    expire_heading = True
-            if expire_heading:
-                self.heading = self.heading_expires = None
                 dirty = True
         shown = getattr(self, 'estimated_display', None)
         if shown is not None and result is None:
@@ -1691,16 +1800,6 @@ class Navigator:
             except (OSError, ValueError):
                 self.estimated_display = None
                 self.status = '定位中'
-                dirty = True
-        previous_preview = getattr(self, 'minimap_preview', None)
-        preview = result.minimap_preview if result is not None else previous_preview
-        if (self.settings.get('show_minimap_preview', True) is not True or
-                not _minimap_preview_current(preview, self.shared['excluded'], self.shared.get('capture_target'))):
-            preview = None
-        if preview != previous_preview:
-            self.minimap_preview = preview
-            if (preview is None or previous_preview is None or preview[:3] != previous_preview[:3]):
-                self.minimap_preview_photo = None
                 dirty = True
         capture_idle = self.shared.get('capture_idle')
         if capture_idle != self.capture_idle:
@@ -1823,8 +1922,7 @@ class Navigator:
             c.create_line(*path, fill='#533e30', width=4)
             c.create_line(*path, fill=HUD_GOLD, width=2)
         now = time.monotonic()
-        static_marker = self.settings.get('show_character_heading') is True
-        lamp, status, _ = hud_tracking_display(self.status, False, None, None, now)
+        lamp, status = hud_tracking_display(self.status)
         trusted = self.status == '已定位'
         symbols = self.settings.get('route_symbols', {})
         if target and trusted and self.position:
@@ -1850,12 +1948,7 @@ class Navigator:
         if estimate is not None:
             c.create_oval(cx-7, cy-7, cx+7, cy+7, outline='#ffe29a', width=2, dash=(3, 2))
         elif self.position:
-            if static_marker and trusted:
-                # A fixed upright pointer marks position, never character angle.
-                c.create_polygon(cx, cy-10, cx-6, cy+6, cx+6, cy+6,
-                                 fill=HUD_ICE, outline='#16324c', width=2)
-            else:
-                c.create_oval(cx-6, cy-6, cx+6, cy+6, fill=HUD_ICE if trusted else '#a8b1c4', outline='#16324c', width=2)
+            c.create_oval(cx-6, cy-6, cx+6, cy+6, fill=HUD_ICE if trusted else '#a8b1c4', outline='#16324c', width=2)
         palette = theme_manager(self.root).current
         close_width = 62 if self.interactive else 0
         status_width = w-31-close_width
@@ -1885,10 +1978,9 @@ class Navigator:
         c.coords(header, 0, 0, w, title_y+11)
         c.create_rectangle(0, title_y+10, w, title_y+11, fill=palette.line, outline='')
 
-        replay = bool(self.settings.get('video'))
-        engine, _ = tracking_profile(self.settings.get('susu_area'), os.environ, replay=replay)
-        source = '回放' if replay else '实机'
-        if not replay and self.last_context is not None:
+        engine, _ = tracking_profile(self.settings.get('susu_area'), os.environ)
+        source = '实机'
+        if self.last_context is not None:
             source = '窗口取景' if self.last_context.backend == 'window' else '屏幕取景'
         diagnostic = self.capture_idle or self.diagnostic
         details = []
@@ -1930,19 +2022,6 @@ class Navigator:
                 caption = '查看参考图'
             _hud_text(c, 12, h-39, f'{caption}（{len(target["images"])}）',
                       label_right-12, fill=palette.accent_text, tags=view_tag)
-        preview = getattr(self, 'minimap_preview', None)
-        edge = min(74, w//4, h//4)
-        if preview is not None and edge >= 24 and h >= edge+123:
-            photo, old_edge = getattr(self, 'minimap_preview_photo', None) or (None, None)
-            if photo is None or old_edge != edge:
-                image = Image.frombytes('RGB', (preview.width, preview.height), preview.rgb)
-                photo = ImageTk.PhotoImage(image.resize((edge, edge), Image.Resampling.BILINEAR), master=c)
-                self.minimap_preview_photo = photo, edge
-            right, bottom = w-8, h-(61 if arrived else 32)
-            left, top = right-edge, bottom-edge
-            c.create_rectangle(left-2, top-17, right+2, bottom+2, fill=palette.heading, outline=palette.line)
-            _hud_text(c, right-2, top-9, '游戏小地图', edge-4, anchor='e', fill=palette.heading_text)
-            c.create_image(left, top, anchor='nw', image=photo, tags=('hud:minimap-preview',))
         c.create_rectangle(0, h-24, w, h, fill=palette.heading, outline=palette.line)
         _hud_action(c, (3, h-22, w-3, h-2), palette, 'interact')
         feedback = self.feedback if now < self.feedback_until else ''
@@ -1990,8 +2069,10 @@ class Navigator:
                     self.view_photo = ImageTk.PhotoImage(thumb, master=win)
                 image.configure(image=self.view_photo, text='')
             except (OSError, ValueError) as exc:
-                image.configure(image='', text='参考图无法打开。')
-                error_log.show_error(win, 'navigation.reference_image', exc, title='参考图无法打开')
+                image.configure(image='', text='参考图无法打开。请检查路线附图文件。')
+                # This path is user-driven (open/next/previous), and the inline
+                # status already names the failed action. Avoid a modal per retry.
+                error_log.record_error('navigation.reference_image', exc)
             counter.configure(text=f'{self.view_index+1} / {len(files)}')
         ttk.Button(controls, text='上一张', command=lambda: show(-1)).pack(side='left')
         counter.pack(side='left', padx=12)
@@ -2017,6 +2098,7 @@ class Navigator:
         if self.closed:
             return
         self.closed = True
+        self._remember_window_positions()
         self.stop.set()
         tracking_report = getattr(self, 'shared', {}).get('tracking_report')
         if tracking_report is not None:

@@ -37,7 +37,8 @@ class AuxiliaryButtonCornersTest(unittest.TestCase):
         manager.bind.side_effect = lambda widget, paint: (renders.update({widget: paint}), paint(manager.current))
         overlays = [Mock(), Mock(), stop]
         close = Mock()
-        with (patch.object(overlay, 'tk', SimpleNamespace(Canvas=Mock(), Button=Mock(return_value=button))),
+        with (patch.object(overlay, 'tk', SimpleNamespace(Canvas=Mock(), Button=Mock(),
+                                                          Label=Mock(return_value=button))),
               patch.object(overlay, 'WINDOWS', True),  # Exercise the key-color branch on mock windows.
               patch.object(overlay, 'theme_manager', return_value=manager),
               patch.object(overlay, 'threading', SimpleNamespace(Thread=Mock(), Event=Mock())),
@@ -46,15 +47,15 @@ class AuxiliaryButtonCornersTest(unittest.TestCase):
               patch.multiple(overlay.Navigator, _window=Mock(side_effect=overlays), _show=Mock(), _bounds=Mock(),
                              _tick=Mock(), _draw=Mock(), close=close)):
             nav = overlay.Navigator(root, {'points': []}, Image.new('RGB', (40, 40)), None, None, None,
-                                    {'video': 'mock-only'}, target=None)
+                                    {}, target=Mock())
 
-            ctor = overlay.tk.Button.call_args
+            ctor = overlay.tk.Label.call_args
             self.assertEqual(ctor.args, (stop,))
             self.assertFalse(ctor.kwargs['takefocus'])
-            self.assertIs(ctor.kwargs['command'], close)
             self.assertEqual(overlay.Navigator._window.call_args.args, ('155x42-12+12',))
             button.pack.assert_called_once_with(fill='both', expand=True)
-            self.assertFalse(stop.attributes.called, 'painting must not change layered window attributes')
+            self.assertEqual(stop.attributes.call_args.args, ('-transparentcolor', '#fa01fa'))
+            stop.attributes.reset_mock()  # Painting must not change layered window attributes.
             nav.hud.attributes.assert_called_once_with('-transparentcolor', '#fa01fa')
             self.assertEqual(overlay.tk.Canvas.call_args.kwargs['bg'], '#fa01fa')
 
@@ -136,8 +137,10 @@ class AuxiliaryButtonCornersTest(unittest.TestCase):
               patch.object(overlay, 'ttk', SimpleNamespace(Frame=dummy, Label=dummy, Button=dummy)),
               patch.object(overlay, 'theme_manager', return_value=manager),
               patch.object(overlay.Image, 'open', side_effect=OSError('mock-only')),
+              patch.object(overlay.error_log, 'show_error') as show_error,
               patch.object(nav, '_raise_stop')):
             nav._view()
+        show_error.assert_not_called()
         win.configure.assert_any_call(background='#17213a')
         manager.bind.call_args.args[1](theme_for('c'))
         win.configure.assert_any_call(background='#fff2de')

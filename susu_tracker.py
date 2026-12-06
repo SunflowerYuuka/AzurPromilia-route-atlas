@@ -10,7 +10,7 @@ import cv2
 import numpy as np
 
 from minimap_evidence import MotionEvidence, MotionHistory, canonical_mask, enough_terrain, estimate_translation, newly_visible_terrain
-from minimap_symbols import color_terrain_mask
+from minimap_symbols import glyph_holes
 from vision import Tracker, load_gray
 from experimental_minimap import ExperimentDiagnostic, bounded_coarse_proposal
 
@@ -20,6 +20,27 @@ VALLEY_IMAGE = '100000-a07a3df7b411.webp'
 RECORDING_TO_VALLEY = np.array([[.326512, .00013335, 554.3774],
                                 [-.00013335, .326512, 1046.5686]])
 MINIMAP_SCALE = 1.75 * .326512
+
+
+def _match_scores(stats):
+    """Bounded (peak, second, margin, support ratio) for diagnostics only.
+
+    Never an input to acceptance, thresholds or the returned centre; returns None
+    when no score was produced (bounds/window/support/flat rejections).
+    """
+    if not stats or 'peak' not in stats:
+        return None
+    peak = float(stats['peak'])
+    second = float(stats['second'])
+    if not math.isfinite(peak):
+        return None
+    if not math.isfinite(second):
+        second = -1.
+    margin = peak - second
+    ratio = float(stats.get('support_ratio', 0.))
+    if not (math.isfinite(margin) and math.isfinite(ratio)):
+        return None
+    return (round(peak, 4), round(second, 4), round(margin, 4), round(ratio, 4))
 
 
 class LocalTerrain:
@@ -36,9 +57,11 @@ class LocalTerrain:
         r, g, b = canonical.astype(np.int16).transpose(2, 0, 1)
         pigment = (r >= 85) & (r-g >= 23) & (r-b >= 16)
         keep = 1 - cv2.dilate(pigment.astype(np.uint8), np.ones((7,7), np.uint8))
-        glyph = color_terrain_mask(canonical)
-        if glyph is not None:
-            keep &= glyph > 0
+        # Icon holes are icon-sized bright/gold blobs, so they stay excluded even
+        # when the HUD color mask is withheld for lacking enough clean terrain.
+        holes = glyph_holes(canonical)
+        if holes is not None:
+            keep &= holes > 0
         if mask is not None:
             keep &= mask > 0
         return keep
@@ -191,13 +214,31 @@ class LocalTerrain:
             return None
         return xy, 'relaxed' if weak else 'new_terrain' if new_confirmed else 'overlap'
 
-    def match(self, canonical, anchor, scale, radius, mask, *, peak_floor=.68):
+    def match(self, canonical, anchor, scale, radius, mask, *, peak_floor=.68, stats=None):
+        """Return the verified centre; optionally explain the decision in ``stats``.
+
+        ``stats`` is a caller-owned dict (or None). Filling it never changes a
+        threshold, the return value or any acceptance decision; it is read-only
+        diagnostics for the candidate/rejection telemetry.
+        """
+        def report(value, reason, **fields):
+            if stats is not None:
+                stats.clear()
+                stats.update(reason=reason, **fields)
+            return value
+
         if not .3 <= scale <= 1.3 or not 0 < radius <= 64:
-            return None
+            return report(None, 'bounds')
         half = math.ceil(76 * scale)
         size = 2 * half + 1
         gray = cv2.cvtColor(canonical, cv2.COLOR_RGB2GRAY)
-        keep = self.support if mask is None else self.support & (mask > 0)
+        if mask is None:
+            # Without a HUD mask the icons would otherwise enter the correlation
+            # as if they were terrain; remove only icon-sized bright/gold blobs.
+            holes = glyph_holes(canonical)
+            keep = self.support if holes is None else self.support & (holes > 0)
+        else:
+            keep = self.support & (mask > 0)
         # Reserve source support for all interpolation taps. At subpixel
         # scales the area prefilter also needs a fully clean neighborhood.
         footprint = 2 * math.ceil(1 / scale) + 1
@@ -207,28 +248,39 @@ class LocalTerrain:
             gray = cv2.blur(gray, (footprint, footprint))
         transform = np.float32([[scale, 0, half - 90 * scale], [0, scale, half - 90 * scale]])
         mask = cv2.warpAffine(keep, transform, (size, size), flags=cv2.INTER_NEAREST)
-        if np.count_nonzero(mask) < .42 * math.pi * (76 * scale)**2:
-            return None
+        support = int(np.count_nonzero(mask))
+        required = .42 * math.pi * (76 * scale)**2
+        if support < required:
+            return report(None, 'support', support=float(support), required=float(required),
+                          support_ratio=float(support / required) if required else 0.)
         tpl = cv2.warpAffine(gray, transform, (size, size))
-        if float(tpl[mask != 0].std()) < 5:
-            return None
+        deviation = float(tpl[mask != 0].std())
+        if deviation < 5:
+            return report(None, 'flat', std=deviation,
+                          support_ratio=float(support / required) if required else 0.)
         ax, ay = anchor
         pad = math.ceil(radius) + half
         x0, y0 = max(0, math.floor(ax) - pad), max(0, math.floor(ay) - pad)
         x1, y1 = min(self.gray.shape[1], math.ceil(ax) + pad + 1), min(self.gray.shape[0], math.ceil(ay) + pad + 1)
         if min(x1 - x0, y1 - y0) < size:
-            return None
+            return report(None, 'window')
         scores = cv2.matchTemplate(self.gray[y0:y1, x0:x1], tpl, cv2.TM_CCOEFF_NORMED, mask=mask)
         scores[~np.isfinite(scores) | (scores > 1.001)] = -np.inf
         yy, xx = np.ogrid[:scores.shape[0], :scores.shape[1]]
         scores[(xx+x0+half-ax)**2 + (yy+y0+half-ay)**2 > radius**2] = -np.inf
         _, peak, _, (x, y) = cv2.minMaxLoc(scores)
-        if peak < peak_floor:
-            return None
+        ratio = float(support / required) if required else 0.
         scores[(xx-x)**2 + (yy-y)**2 <= max(3, round(10 * scale))**2] = -np.inf
-        if peak - cv2.minMaxLoc(scores)[1] < .09:
-            return None
-        return (float(x0 + x + half), float(y0 + y + half))
+        second = float(cv2.minMaxLoc(scores)[1])
+        if peak < peak_floor:
+            return report(None, 'peak', peak=float(peak), second=second,
+                          margin=float(peak-second), support_ratio=ratio, std=deviation)
+        if peak - second < .09:
+            return report(None, 'ambiguous', peak=float(peak), second=second,
+                          margin=float(peak-second), support_ratio=ratio, std=deviation)
+        return report((float(x0 + x + half), float(y0 + y + half)), 'ok',
+                      peak=float(peak), second=second, margin=float(peak-second),
+                      support_ratio=ratio, std=deviation)
 
 
 class SusuTracker:
@@ -426,6 +478,7 @@ class FastSusuTracker:
         self.origin_generation = None
         self.notes = []  # Only the current update, drained by the capture worker.
         self.last_proposal_source = 'standard'
+        self.last_proposal_backend = ''
         self.current_sample = ''
         self.current_generation = None
         self.pool = pool if pool is not None else ThreadPoolExecutor(max_workers=1, thread_name_prefix='map-search')
@@ -444,6 +497,7 @@ class FastSusuTracker:
         self.last_time = self.last_good = self.scale = self.pending = self.previous_pixels = None
         self.next_search = -math.inf
         self.last_method = 'none'
+        self.last_proposal_backend = ''
         self.recovery_pending = None
         self.recovery_followup = None
         self.continuous_reference = None
@@ -468,9 +522,11 @@ class FastSusuTracker:
         elif self.coarse_enabled and self.coarse_search is None:
             self.coarse_search = CoarseTerrain(self.local)
 
-    def _diagnose(self, phase, reason='', source='none', votes=0, candidate=None, sample='', generation=None, captured_at=None):
+    def _diagnose(self, phase, reason='', source='none', votes=0, candidate=None, sample='', generation=None,
+                  captured_at=None, *, scale=None, scores=None, backend=''):
         self.notes.append(ExperimentDiagnostic(phase, reason, source, str(sample), generation,
-                                               captured_at, candidate, candidate_count=votes))
+                                               captured_at, candidate, candidate_count=votes,
+                                               scale=scale, scores=scores, backend=backend))
 
     def pop_diagnostics(self):
         pending = tuple(self.notes)
@@ -519,13 +575,28 @@ class FastSusuTracker:
         different = (np.any((previous != canonical) & (clean_before & current_clean)[:,:,None].astype(bool))
                      if self.mosaic_enabled else not np.array_equal(previous, canonical))
         motion = self.local.continuous_motion(previous, canonical, clean_before, current_clean) if different else None
+        # A missing estimate has two distinguishable paths: the photometric retry
+        # was never eligible because clean coverage is below the gate that would
+        # enable it, or the retry ran and still found no translation. The former
+        # records the path actually skipped, not coverage as a proved cause.
+        normalization_skipped = False
+        if different and motion is None:
+            minimum = .80 * np.count_nonzero(self.local.support)
+            normalization_skipped = min(np.count_nonzero(clean_before),
+                                        np.count_nonzero(current_clean)) < minimum
         if self.mosaic_enabled and different and motion is None:
             recent = [(xy, frame, valid) for xy,frame,valid,when in self.mosaic_history if t-when <= .8]
             mosaic = self.local.build_mosaic(recent, self.position, self.scale)
             if mosaic is not None:
                 tile, tile_mask = mosaic
+                normalization_skipped = False
                 motion = self.local.continuous_motion(tile, canonical, tile_mask, current_clean)
-        reason = 'insufficient_evidence'
+                if motion is None:
+                    minimum = .80 * np.count_nonzero(self.local.support)
+                    normalization_skipped = min(np.count_nonzero(tile_mask),
+                                                np.count_nonzero(current_clean)) < minimum
+        reason = ('no_comparable_change' if not different else
+                  'normalization_skipped' if normalization_skipped else 'motion_missing')
         if motion is not None and math.hypot(motion.dx, motion.dy) > 40:
             pixels = self.previous_pixels
             self.reset_tracking()
@@ -587,6 +658,10 @@ class FastSusuTracker:
                     if result[1]:
                         self.continuous_reveal = None
                         self._set_continuous_reference(canonical, keep, generation)
+                        # Keep the independently atlas-verified current sample
+                        # as the first member of the next pair. Every accepted
+                        # frame still needs its own match and fresh clean content.
+                        self.mosaic_pending = xy, t, canonical, clean
                     return result
                 if pending is not None and not changed and t-pending[1] <= .5:
                     self.mosaic_pending = pending
@@ -685,24 +760,30 @@ class FastSusuTracker:
                         result = self._accept(xy, t, scale, votes, validate, 'relock')
                         if result[1]:
                             self._diagnose('verify_second', reason, 'recovery', votes,
-                                           sample=self.current_sample, generation=generation, captured_at=t)
+                                           sample=self.current_sample, generation=generation, captured_at=t,
+                                           scale=scale, backend='recovery')
                             self.last_proposal_source = 'recovery'
+                            self.last_proposal_backend = 'recovery'
                             if self.continuous_enabled:
                                 self._set_continuous_reference(canonical, new_mask, generation)
                             else:
                                 self.recovery_followup = t + .8, canonical, new_mask, generation
                             return result
                 self._diagnose('verify_second', reason, 'recovery', votes,
-                               sample=self.current_sample, generation=generation, captured_at=t)
+                               sample=self.current_sample, generation=generation, captured_at=t,
+                               scale=scale, backend='recovery')
         if self.pending is not None:
             anchor, scale, votes, seen, sample, sample_generation = self.pending
             self.pending = None
             if 0 < t - seen <= .8:
                 outcome = TrackingStage.REJECTED
-                xy = self.local.match(canonical, anchor, scale, 16, mask)
+                stats = {}
+                xy = self.local.match(canonical, anchor, scale, 16, mask, stats=stats)
                 reason = 'correlation_failed' if xy is None else 'correlation_succeeded'
                 self._diagnose('verify_second', reason, self.last_proposal_source, votes,
-                               sample=self.current_sample, generation=generation, captured_at=t)
+                               sample=self.current_sample, generation=generation, captured_at=t,
+                               scale=scale, scores=_match_scores(stats),
+                               backend=self.last_proposal_backend)
                 if xy is not None:
                     result = self._accept(xy, t, scale, votes, validate, 'relock')
                     if result[1]:
@@ -742,13 +823,20 @@ class FastSusuTracker:
                             future = _submit_logged(self.pool, 'navigation.search', self.coarse_search, frame.copy())
                             self.job = future, epoch, t, 'coarse'
                     else:
+                        backend = getattr(self.search if source == 'standard' else self.coarse_search,
+                                          'backend', '')
                         self.last_proposal_source = source
+                        self.last_proposal_backend = backend
                         if source == 'coarse':
                             self._diagnose('coarse_candidate', 'proposal', source, votes, xy,
-                                           sample=origin[0], generation=origin[1], captured_at=seen)
+                                           sample=origin[0], generation=origin[1], captured_at=seen,
+                                           scale=scale, backend=backend)
+                        stats = {}
+                        current = self.local.match(canonical, xy, scale, min(64., 12+40*(t-seen)), mask,
+                                                   stats=stats)
                         self._diagnose('verify_current', 'candidate', source, votes, xy,
-                                       sample=self.current_sample, generation=generation, captured_at=t)
-                        current = self.local.match(canonical, xy, scale, min(64., 12+40*(t-seen)), mask)
+                                       sample=self.current_sample, generation=generation, captured_at=t,
+                                       scale=scale, scores=_match_scores(stats), backend=backend)
                         if current is not None:
                             self.pending = current, scale, votes, t, self.current_sample, generation
                             self.last_stage = TrackingStage.SEARCHING
@@ -759,13 +847,15 @@ class FastSusuTracker:
                             if recovery is not None:
                                 center, support = recovery
                                 self._diagnose('verify_current', 'pending_recheck', 'recovery', votes, center,
-                                               sample=self.current_sample, generation=generation, captured_at=t)
+                                               sample=self.current_sample, generation=generation, captured_at=t,
+                                               scale=scale, backend='recovery')
                                 self.recovery_pending = center, scale, votes, t, canonical, support, generation
                                 self.last_stage = TrackingStage.SEARCHING
                                 return self.position, False, votes
                         outcome = TrackingStage.REJECTED
                         self._diagnose('rejected', 'correlation_failed', source, votes, xy,
-                                       sample=self.current_sample, generation=generation, captured_at=t)
+                                       sample=self.current_sample, generation=generation, captured_at=t,
+                                       scale=scale, scores=_match_scores(stats), backend=backend)
             elif epoch == self.epoch:
                 outcome = outcome or TrackingStage.EXPIRED
                 self._diagnose('timeout', 'timeout', source, sample=origin[0],
@@ -801,6 +891,7 @@ class CoarseTerrain:
     def __init__(self, local):
         self.local = local
         self.next_search = -math.inf
+        self.backend = 'coarse'
 
     def __call__(self, frame, previous=None):
         import time
@@ -849,11 +940,15 @@ def tracker_for(area, *, loftr_weights=None, device='cpu', fast=False):
     local = LocalTerrain(load_gray(area['image']))
 
     def search(frame):
+        search.backend = ''
         canonical = cv2.resize(frame, (180, 180))
         xy, votes, scale = tracker._terrain(canonical)
+        if xy is not None:
+            search.backend = 'sift'
         if xy is None and tracker.dense_fallback is not None:
             xy, votes = tracker.dense_fallback(frame, None)
             scale = MINIMAP_SCALE
+            search.backend = 'loftr' if xy is not None else ''
         return xy, scale, votes
 
     return FastSusuTracker(local, search, prepare=lambda: tracker._prepare_index(local.gray))

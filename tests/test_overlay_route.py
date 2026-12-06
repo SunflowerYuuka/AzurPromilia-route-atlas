@@ -8,11 +8,20 @@ from unittest.mock import Mock, patch
 
 from PIL import Image
 
+import minimap_evidence  # preload so patch.dict(sys.modules) cannot strand lazy cv2 modules
+import minimap_symbols
 import overlay
+import vision
 from theme import theme_for
 
 
 class RouteHudTest(unittest.TestCase):
+    def test_app_replay_entry_points_are_removed(self):
+        import tracking_diagnostics
+        self.assertFalse(hasattr(overlay, 'ReplaySource'))
+        self.assertNotIn('replay', tracking_diagnostics.CAPTURE_MODES)
+        self.assertNotIn('replay', tracking_diagnostics.BACKENDS)
+
     def setUp(self):
         nav = self.nav = object.__new__(overlay.Navigator)
         nav.hidden = nav.closed = nav.interactive = False
@@ -154,11 +163,28 @@ class RouteHudTest(unittest.TestCase):
         nav.stop_window.geometry.assert_not_called()
         nav._stop_pointer(mouse(460,72), 'motion')
         nav.stop_window.geometry.assert_called_once_with('+440+57')
-        self.assertEqual(nav._stop_pointer(mouse(460,72), 'release'), 'break')
+        self.assertEqual(nav.settings['stop_position'], [440, 57])
+        with patch.object(overlay.time, 'monotonic', return_value=20.):
+            self.assertEqual(nav._stop_pointer(mouse(460,72), 'release'), 'break')
+        self.assertEqual(nav.target_changed_at, 20.)
         nav.close.assert_not_called()
         nav._stop_pointer(mouse(460,72), 'press')
         nav._stop_pointer(mouse(460,72), 'release')
         nav.close.assert_called_once_with()
+
+    def test_stop_drag_displays_neutral_status_without_enabling_arrival(self):
+        nav = self.nav
+        self.start_tick()
+        warning = '无法确认前台连续性，已停用自动到达确认'
+        nav._stop_drag, nav._stop_armed = (0, 0, 0, 0), False
+        self.track(None, status=warning, trusted=False)
+        self.assertEqual(nav.status, '已暂停 · 正在移动停止导航按钮')
+        for stamp in (1., 1.25, 1.5):
+            self.track((300, 200), captured_at=stamp)
+        self.assertEqual(nav.session.index, 1)
+        nav._stop_drag = None
+        self.track(None, status=warning, trusted=False)
+        self.assertEqual(nav.status, warning)
 
     def test_stop_face_has_no_square_backing(self):
         from theme import theme_for
@@ -168,26 +194,16 @@ class RouteHudTest(unittest.TestCase):
             self.assertEqual(face.getpixel(p)[3], 0)
         self.assertEqual(face.getpixel((78,21)), (23,54,89,255))
 
-    def test_native_preview_displays_while_unlocked_and_clears_on_capture_veto(self):
+    def test_game_minimap_preview_is_not_rendered_with_legacy_setting_enabled(self):
         nav = self.nav
         self.start_tick()
         nav.position = None
+        nav.settings['show_minimap_preview'] = True
         nav.canvas.winfo_height.return_value = 240
-        ctx = overlay.CaptureContext(10, (800,450), (20,20,60,60), (0,0))
-        preview = overlay.MinimapPreview(2, 2, bytes((240, 32, 11))*4, ctx, 9.9)
-        idx = nav.session.index
-        with patch.object(overlay.time, 'monotonic', return_value=10.), patch.object(overlay, '_validate_capture'):
-            nav.results.put(overlay.TrackingResult(None, '定位中', 0, 9.8, False, 9.9, 1, minimap_preview=preview))
-            nav._tick()
-        self.assertEqual(nav.session.index, idx)
+        self.track(None, status='定位中', trusted=False)
         self.assertIsNone(nav.position)
-        self.assertTrue(any(c.kwargs.get('tags') == ('hud:minimap-preview',) for c in nav.canvas.create_image.call_args_list))
-        nav.canvas.reset_mock()
-        with patch.object(overlay.time, 'monotonic', return_value=10.05), \
-             patch.object(overlay, '_validate_capture', side_effect=ValueError('focus')):
-            nav._tick()
-        self.assertIsNone(nav.minimap_preview)
-        self.assertFalse(any(c.kwargs.get('tags') == ('hud:minimap-preview',) for c in nav.canvas.create_image.call_args_list))
+        self.assertFalse(any(c.kwargs.get('tags') == ('hud:minimap-preview',)
+                             for c in nav.canvas.create_image.call_args_list))
 
     def test_estimate_draws_without_advancing_arrival_or_replacing_trusted_anchor(self):
         nav = self.nav
@@ -208,7 +224,7 @@ class RouteHudTest(unittest.TestCase):
         self.assertIsNone(nav.estimated_display)
         self.assertEqual(nav.cached_map[:2], (-45,-35))
 
-    def test_fixed_marker_is_independent_of_goal_or_reported_angle(self):
+    def test_legacy_marker_setting_cannot_replace_position_dot(self):
         nav = self.nav
         nav.route['mode'] = 'target_navigation'
         nav.settings['show_character_heading'] = True
@@ -232,46 +248,12 @@ class RouteHudTest(unittest.TestCase):
                 nav._tick()
             triangles = [p.args for p in nav.canvas.create_polygon.call_args_list if len(p.args) == 6]
             if want:
-                self.assertEqual(triangles, [(50., 30., 44., 46., 56., 46.)])
+                self.assertEqual(triangles, [])
+                self.assertEqual(nav.canvas.create_oval.call_args.args, (44, 34, 56, 46))
                 self.assertIn((50, 40, 100, 40), [p.args for p in nav.canvas.create_line.call_args_list])
             else:
                 self.assertEqual(triangles, [])
                 self.assertEqual(nav.canvas.create_oval.call_args.args, (44, 34, 56, 46))
-
-    def test_fixed_marker_does_not_depend_on_angle_expiry(self):
-        nav = self.nav
-        self.start_tick()
-        nav.settings['show_character_heading'] = True
-        context = overlay.CaptureContext(10, (800, 450), (20, 20, 60, 60), (0, 0))
-        validate = patch.object(overlay, '_validate_capture')
-        validate.start()
-        self.addCleanup(validate.stop)
-        nav.results.put(overlay.TrackingResult((200, 200), '已定位', 4, 10., True, 10.05, 1, True, context, 0.))
-        with patch.object(overlay.time, 'monotonic', return_value=10.1):
-            nav._tick()
-        self.assertTrue(any(len(p.args) == 6 for p in nav.canvas.create_polygon.call_args_list))
-        nav.canvas.reset_mock()
-        with patch.object(overlay.time, 'monotonic', return_value=12.):
-            nav._tick()
-        self.assertTrue(any(len(p.args) == 6 for p in nav.canvas.create_polygon.call_args_list))
-
-    def test_fixed_marker_does_not_use_stale_angle_when_context_changes(self):
-        nav = self.nav
-        self.start_tick()
-        context = overlay.CaptureContext(10, (800, 450), (20, 20, 60, 60), (0, 0))
-        nav.settings['show_character_heading'] = True
-        now = overlay.time.monotonic()
-        nav.results.put(overlay.TrackingResult((200, 200), '已定位', 4, now, True, now, 1, True, context, 0.))
-        with patch.object(overlay, '_validate_capture'):
-            nav._tick()
-        self.assertTrue(any(len(p.args) == 6 for p in nav.canvas.create_polygon.call_args_list))
-        nav.canvas.reset_mock()
-        nav.actions.put(('error', 'unrelated warning'))
-        with patch.object(overlay, '_validate_capture', side_effect=ValueError('focus')):
-            nav._tick()
-        self.assertIsNone(nav.heading)
-        self.assertEqual([p.args for p in nav.canvas.create_polygon.call_args_list if len(p.args) == 6],
-                         [(50, 30, 44, 46, 56, 46)])
 
     def reset_session(self):
         from navigation_session import NavigationSession
@@ -320,10 +302,11 @@ class RouteHudTest(unittest.TestCase):
         root.update()
         # No global hotkeys or game capture are needed to inspect the real windows.
         with patch.object(overlay, '_keys_worker'), patch.object(overlay, '_tracking_worker'):
-            nav = overlay.Navigator(root, self.nav.route, self.nav.map, None, None, lambda: None, {'video': 'fixture'})
+            nav = overlay.Navigator(root, self.nav.route, self.nav.map, None, None, lambda: None, {},
+                                    target=Mock())
             self.addCleanup(nav.close)
             root.update()
-            self.assertAlmostEqual(nav.background.attributes('-alpha'), .66, places=2)
+            self.assertAlmostEqual(nav.background.attributes('-alpha'), .45, places=2)
             for win in (nav.background, nav.hud):
                 self.assertTrue(int(win.attributes('-topmost')))
 
@@ -332,6 +315,8 @@ class RouteHudTest(unittest.TestCase):
         for area, weights in ((None, ''), ({'id': 'area-x'}, ''), ({'id': 'area-x'}, 'fixture')):
             with self.subTest(area=area, weights=weights):
                 source = Mock()
+                source.capture_context = None
+                source.arrival_epoch = None
                 source.read.side_effect = [(rgb, 0), (rgb, .25), ValueError('取景已更新'), (rgb, .75)]
                 stop = Mock()
                 stop.is_set.side_effect = lambda: stop.wait.call_count >= 4
@@ -342,9 +327,10 @@ class RouteHudTest(unittest.TestCase):
                 stop.wait.side_effect = lambda _: published.append(results.get_nowait())
                 modules = {'vision': SimpleNamespace(Tracker=lambda: tracker, ROI=(0, 0, 40, 40)),
                            'susu_tracker': SimpleNamespace(tracker_for=lambda area, **kw: tracker)}
-                with patch.dict(sys.modules, modules), patch.object(overlay, 'ReplaySource', return_value=source), \
-                     patch.dict(overlay.os.environ, AZUR_LOFTR_WEIGHTS=weights):
-                    overlay._tracking_worker({'susu_area': area, 'video': 'fixture'}, {'excluded': ()}, stop, results, (50, 50))
+                with patch.dict(sys.modules, modules), patch.object(overlay, 'LiveSource', return_value=source), \
+                     patch.dict(overlay.os.environ, AZUR_LOFTR_WEIGHTS=weights, AZUR_FAST_TRACKING='0'):
+                    overlay._tracking_worker({'susu_area': area}, {'excluded': ()}, stop, results, (50, 50),
+                                             target=Mock())
                 self.assertEqual([(r.position, r.trusted, r.captured_at, r.sequence) for r in published],
                                  [((8, 9), True, 0, 1), (None, False, .25, 2),
                                   (None, False, None, 3), ((9, 10), True, .75, 4)])
@@ -388,27 +374,31 @@ class RouteHudTest(unittest.TestCase):
         tracker = Mock()
         tracker.update.return_value = (90, 90), True, 8
         modules = {'vision': SimpleNamespace(Tracker=lambda: tracker, ROI=(55, 33, 180, 180))}
-        for settings, context in (({'roi': [61, 35, 180, 180]}, shifted), ({'video': 'fixture'}, native),
+        for settings, context in (({'roi': [61, 35, 180, 180]}, shifted),
                                   ({}, shifted), ({}, resized), ({}, None)):
             with self.subTest(settings=settings, context=context), patch.dict(sys.modules, modules), \
-                 patch.object(overlay, 'LiveSource') as live, patch.object(overlay, 'ReplaySource') as replay, \
+                 patch.object(overlay, 'LiveSource') as live, \
                  patch.object(overlay, '_validate_capture'):
                 source = Mock(capture_context=context)
+                source.arrival_epoch = None
                 source.read.return_value = rgb, 0
-                live.return_value = replay.return_value = source
+                live.return_value = source
                 stop = Mock()
                 stop.is_set.side_effect = lambda: stop.wait.call_count >= 1
                 tracker.reset_mock()
-                overlay._tracking_worker(settings, {'excluded': ()}, stop, queue.Queue(1), (180, 180))
+                overlay._tracking_worker(settings, {'excluded': ()}, stop, queue.Queue(1), (180, 180),
+                                         target=Mock())
                 tracker.update.assert_called_once()
                 self.assertNotIn('terrain_mask', tracker.update.call_args.kwargs)
                 self.assertNotIn('allow_raw_fallback', tracker.update.call_args.kwargs)
 
-    def test_replay_excludes_duplicate_pixels_and_passes_per_frame_mask(self):
+    def test_worker_excludes_duplicate_pixels_and_passes_per_frame_mask(self):
         self.start_tick()
         frames = [overlay.np.full((40, 40, 3), n, dtype='uint8') for n in (1, 1, 1, 2, 3, 4)]
         masks = [overlay.np.full((40, 40), n, dtype='uint8') for n in (1, 2, 3, 4, 5, 6)]
         source = Mock()
+        source.capture_context = None
+        source.arrival_epoch = None
         source.read.side_effect = zip(frames, (0, .25, .5, .75, 1, 1.25))
         stop = Mock()
         stop.is_set.side_effect = lambda: stop.wait.call_count >= 6
@@ -421,9 +411,9 @@ class RouteHudTest(unittest.TestCase):
             indexes.append(self.nav.session.index)
         stop.wait.side_effect = consume
         modules = {'vision': SimpleNamespace(Tracker=lambda: SimpleNamespace(update=update), ROI=(0, 0, 40, 40))}
-        with patch.dict(sys.modules, modules), patch.object(overlay, 'ReplaySource', return_value=source):
-            overlay._tracking_worker({'video': 'fixture'}, {'excluded': ()}, stop, self.nav.results, (400, 400),
-                                     terrain_mask_for=Mock(side_effect=masks))
+        with patch.dict(sys.modules, modules), patch.object(overlay, 'LiveSource', return_value=source):
+            overlay._tracking_worker({}, {'excluded': ()}, stop, self.nav.results, (400, 400),
+                                     target=Mock(), terrain_mask_for=Mock(side_effect=masks))
         self.assertEqual(indexes, [1, 1, 1, 1, 1, 2])
         self.assertTrue(all(a is b for a, b in zip(received, masks)))
         self.assertEqual(len(received), 6)
@@ -574,10 +564,10 @@ class RouteHudTest(unittest.TestCase):
             return (8, 9), True, 4
         tracker.update.side_effect = update
         with patch.dict(sys.modules, vision=SimpleNamespace(Tracker=lambda: tracker, ROI=(0, 0, 40, 40))), \
-             patch.object(overlay, 'ReplaySource', return_value=source), patch.object(overlay, '_validate_capture'), \
+             patch.object(overlay, 'LiveSource', return_value=source), patch.object(overlay, '_validate_capture'), \
              patch.object(overlay.time, 'monotonic', return_value=10.1):
-            overlay._tracking_worker({'video': 'fixture'}, {'excluded': (), 'capture_target': None},
-                                     stop, results, (100, 100), target=None)
+            overlay._tracking_worker({}, {'excluded': (), 'capture_target': None},
+                                     stop, results, (100, 100), target=Mock())
         tracker.update.assert_called_once()
         source.close.assert_called_once_with()
         self.assertTrue(results.empty())
@@ -722,12 +712,12 @@ class RouteHudTest(unittest.TestCase):
                 stop.set()
                 modules = {'vision': SimpleNamespace(Tracker=default, ROI=(0, 0, 20, 20)),
                            'susu_tracker': SimpleNamespace(tracker_for=regional)}
-                with patch.dict(sys.modules, modules), patch.object(overlay, 'ReplaySource'):
+                with patch.dict(sys.modules, modules), patch.object(overlay, 'LiveSource', return_value=Mock()):
                     results = queue.Queue()
-                    overlay._tracking_worker({'susu_area': area, 'video': 'fixture'}, {}, stop, results, (50, 50))
+                    overlay._tracking_worker({'susu_area': area}, {}, stop, results, (50, 50), target=Mock())
                 self.assertTrue(results.empty())
                 if area:
-                    regional.assert_called_once_with(area)
+                    regional.assert_called_once_with(area, fast=True)
                     default.assert_not_called()
                 else:
                     default.assert_called_once_with()

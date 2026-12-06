@@ -11,6 +11,8 @@ try:
     import json
     import math
     import os
+    import sys
+    from tracking_diagnostics import diagnostics_root, import_legacy_sessions
     from collections import ChainMap
     from pathlib import Path
     import tkinter as tk
@@ -30,8 +32,7 @@ except Exception as exc:
 
 BASE = Path(__file__).resolve().parent
 ASSETS = BASE / 'assets'
-DIAGNOSTICS_DIR = DATA / 'diagnostics'
-VIDEO = os.environ.get('AZUR_REPLAY_VIDEO')
+DIAGNOSTICS_DIR = diagnostics_root(__file__, frozen=getattr(sys, 'frozen', False), executable=sys.executable)
 KEYS = dict(done='F6', skip='F7', undo='F8', interact='F9', view='F10', hide='F11', close='Ctrl+Shift+Q')
 
 
@@ -72,9 +73,9 @@ class App:
         self.items = self.lib.all()
         if not self.items and not initialized:
             self.items = [dict(id=uuid4().hex,name='沿岸试走 · 示例路线',map=self.map_info.copy(),mode=ROUTE_FOLLOWING,progress=[],points=[
-                point('示例采集点 · 出发','resource',(560,380),'录屏起点附近。确认采集后手动标记。'),
-                point('示例途经点 · 沿岸','waypoint',(704,345),'沿录屏行进方向向岸边移动。'),
-                point('示例采集点 · 岸边','resource',(883,308),'此处是试走终点。示例标记仅用于验证导航。')])]
+                point('示例采集点 · 出发','resource',(560,380),'示例起点附近。确认采集后手动标记。'),
+                point('示例途经点 · 沿岸','waypoint',(704,345),'沿示例路线向岸边移动。'),
+                point('示例采集点 · 岸边','resource',(883,308),'此处是示例终点。示例标记仅用于验证导航。')])]
             self.lib.save(self.items[0])
         try:
             self.settings=json.loads(self.config_path.read_text('utf-8'))
@@ -87,7 +88,7 @@ class App:
             self.settings={}
         else:
             self.settings = {key: value for key, value in self.settings.items()
-                             if not key.startswith('_diagnostics_')}
+                             if not key.startswith('_diagnostics_') and key != 'show_character_heading'}
         theme_manager(root).set_theme(self.settings.get('theme'))
         self.nav=None
         self.progress_errors = {}
@@ -205,7 +206,7 @@ class App:
         actions = planner_surface(glass, side)
         actions.pack(side='bottom', fill='x', pady=(4, 0))
         route_list.pack(fill='both', expand=True)
-        for buttons in [[('编辑点位',self.edit),('查看附图',self.view),('移除点位',self.remove)], [('上移',lambda:self.reorder(-1)),('下移',lambda:self.reorder(1)),('最近邻排序',self.sort)], [('完成',lambda:self.progress('done')),('跳过',lambda:self.progress('skip')),('撤销',lambda:self.progress('undo')),('重置',self.reset)]]:
+        for buttons in [[('编辑点位',self.edit),('查看附图',self.view),('移除点位',self.remove)], [('上移',lambda:self.reorder(-1)),('下移',lambda:self.reorder(1)),('最近邻排序',self.sort)], [('完成',lambda:self.progress('done')),('跳过',lambda:self.progress('skip')),('撤销',lambda:self.progress('undo')),('重置路线进度',self.reset)]]:
             row = planner_surface(glass, actions)
             row.pack(fill='x', pady=1)
             for title, action in buttons:
@@ -216,14 +217,14 @@ class App:
         self.mark_route_button.pack(fill='x', pady=1)
         self.unmark_route_button = button(actions, needs_route=True, text='整条路线标记未探索', command=self.mark_saved_route_unexplored)
         self.unmark_route_button.pack(fill='x', pady=1)
-        button(actions, needs_route=True, text='用录屏试走', command=lambda: self.navigate(True)).pack(fill='x', pady=(5, 1))
         button(actions, needs_route=True, text='开始游戏导航', style='Accent.TButton',
-               command=lambda: self.navigate(False)).pack(fill='x', pady=1)
+               command=self.navigate).pack(fill='x', pady=(5, 1))
         button(actions, needs_route=True, text='前台兼容导航（屏幕取景）',
-               command=lambda: self.navigate(False, capture_mode=FOREGROUND_COMPAT)).pack(fill='x', pady=1)
+               command=lambda: self.navigate(capture_mode=FOREGROUND_COMPAT)).pack(fill='x', pady=1)
 
     def save_settings(self):
-        persisted = {key: value for key, value in self.settings.items() if not key.startswith('_')}
+        persisted = {key: value for key, value in self.settings.items()
+                     if not key.startswith('_') and key != 'show_character_heading'}
         temp=self.config_path.with_suffix('.tmp');temp.write_text(json.dumps(persisted,ensure_ascii=False,indent=2),'utf-8');temp.replace(self.config_path)
 
     def select(self,i, *, persist=True):
@@ -237,7 +238,7 @@ class App:
 
     def _prepare_route_view(self, route):
         if route is None:
-            return self.default_map, {}, '录屏试用区'
+            return self.default_map, {}, '未选择路线'
         m = route['map']
         area = self.area_by_id.get(m['id'])
         from route_symbols import symbols_for
@@ -247,7 +248,7 @@ class App:
         elif area:
             path, label = area['image'], f"{area['name']} · 素素地图 · CC BY-NC 4.0"
         else:
-            return self.default_map, symbols, '录屏试用区 · 示例点位'
+            return self.default_map, symbols, '随附地图 · 示例点位'
         with Image.open(path) as image:
             return image.convert('RGB'), symbols, label
 
@@ -540,34 +541,32 @@ class App:
         area = self.area_by_id.get(self.route['map']['id'])
         symbols = getattr(self, 'route_symbols', None) or symbols_for(self.route, area)
         entries = [symbols.get(p['id']) for p in self.route['points']]
-        self.unmark_route(area['id'], self.route['name'], entries, self.root)
+        self.unmark_route(self.route['map']['id'], self.route['name'], entries, self.root)
 
     def unmark_route(self, area_id, name, entries, parent):
         import sqlite3
         ids = [str(p['id']) for p in entries if p and p.get('type') != 'waypoint' and p.get('id') is not None]
         unique = set(ids)
-        existing = sum(self.exploration.contains_source(area_id, key, 'manual') for key in unique)
-        other_sources = sum(self.exploration.contains(area_id, key) and
-                            not self.exploration.contains_source(area_id, key, 'manual') for key in unique)
-        summary = (f'将移除 {existing} 个手动标记，保留 {other_sources} 个其他来源标记，'
+        existing = sum(self.exploration.contains(area_id, key) for key in unique)
+        summary = (f'将 {existing} 个资源点重置为未探索（清除所有来源的已探索标记），'
                    f'跳过 {len(entries)-len(ids)} 个自由或未匹配点，重复 {len(ids)-len(unique)} 个。')
         if not existing:
             messagebox.showinfo('整条路线标记未探索', summary, parent=parent)
             return 0
         if not messagebox.askyesno('整条路线标记未探索',
                                    f'将「{name}」中的资源标记为未探索？\n{summary}\n'
-                                   '这是同一区域共享的手动探索状态，其他路线也会更新；路线进度和其他来源标记保留。',
+                                   '这是同一区域共享的探索状态，含同一点的其他路线也会更新；路线进度不变。',
                                    parent=parent):
             return 0
         try:
-            removed = self.exploration.clear_manual_many(area_id, unique)
+            removed = self.exploration.clear_many(area_id, unique)
         except (OSError, sqlite3.Error) as exc:
             error_log.show_error(parent, 'app.exploration', exc, title='探索标记保存失败')
             return 0
         if getattr(self, 'home', None) and self.home.winfo_exists():
             self.home.refresh_explored()
         self.draw()
-        msg = f'已移除 {removed} 个手动探索标记'
+        msg = f'已将 {removed} 个资源点重置为未探索'
         self.status.set(msg)
         return removed
 
@@ -623,7 +622,7 @@ class App:
         try:
             self.create_catalog_route(area,name,selected,mode)
             self.save_settings()
-            self.navigate(False, return_home=True, target=target)
+            self.navigate(return_home=True, target=target)
             if self.nav is not None:
                 self.home.withdraw()
             if self.nav is None:
@@ -812,7 +811,9 @@ class App:
     def reset(self):
         if self._progress_error():
             return
-        if messagebox.askyesno('重置进度','重新开始这条路线的采集？',parent=self.root):self.route['progress']=[];self.save(0)
+        if messagebox.askyesno('重置路线进度', '清除这条路线的完成和跳过记录，下次导航从第 1 点开始。\n地图上的探索标记不会清除。确定重置？', parent=self.root):
+            self.route['progress'] = []
+            self.save(0)
 
     def export(self):
         if self.route is not None:
@@ -876,12 +877,28 @@ class App:
             settings_for_ui = ChainMap(self.settings, {
                 '_diagnostics_directory': str(DIAGNOSTICS_DIR),
                 '_diagnostics_errors': diagnostic_session.errors if diagnostic_session else None,
+                '_diagnostics_migration_failed': bool(getattr(self, 'diagnostics_migration', None)
+                                                      and self.diagnostics_migration.failed),
             })
             win = self._settings_window = configure(
                 self.root if parent is None else parent, settings_for_ui, self.save_settings)
         return win
 
-    def navigate(self,replay,return_home=False, *, target=None, capture_mode=None):
+    def _persist_navigation_positions(self, settings, baseline=None):
+        baseline = self.settings if baseline is None else baseline
+        positions = {key: settings[key] for key in ('geometry', 'stop_position')
+                     if key in settings and settings[key] != baseline.get(key)}
+        if not positions:
+            return False
+        self.settings.update(positions)
+        try:
+            self.save_settings()
+        except OSError as exc:
+            error_log.record_error_async('app.settings', exc)
+            return False
+        return True
+
+    def navigate(self, return_home=False, *, target=None, capture_mode=None):
         if self.nav is not None or self._progress_error():
             return
         from overlay import Navigator
@@ -890,35 +907,31 @@ class App:
         if self.route['map'].get('image') or (area is None and self.route['map']['id']!=self.map_info['id']):
             messagebox.showinfo('导航区域','此自定义地图尚未校准。',parent=self.root);return
         cfg=dict(self.settings)
+        # A path saved by an older replay build is ignored, not forwarded.
+        cfg.pop('video', None)
+        initial_positions = {key: cfg.get(key) for key in ('geometry', 'stop_position')}
         cfg['_diagnostics_root'] = str(DIAGNOSTICS_DIR)
-        if replay:
-            cfg['experimental_boss'] = cfg['experimental_egg'] = cfg['experimental_coarse'] = False
         if area:
             cfg['susu_area']=area
             cfg['route_symbols']=self.route_symbols
-        if replay:
-            path=VIDEO if VIDEO and Path(VIDEO).is_file() else filedialog.askopenfilename(parent=self.root,filetypes=[('录屏','*.mp4')])
-            if not path:return
-            cfg['video']=path
-        else:
-            cfg.pop('video', None)
-            cfg['capture_mode'] = capture_mode or self.settings.get('capture_mode', FIXED)
-            if not area and not messagebox.askokcancel('确认游戏区域','请确认角色位于随附地图的沿岸试用区，游戏为 1920×1080 无边框。',parent=self.root):return
+        cfg['capture_mode'] = capture_mode or self.settings.get('capture_mode', FIXED)
+        if not area and not messagebox.askokcancel('确认游戏区域','请确认角色位于随附地图的沿岸试用区，游戏为 1920×1080 无边框。',parent=self.root):return
+        if target is None:
+            target = self._choose_live_target(self.root)
             if target is None:
-                target = self._choose_live_target(self.root)
-                if target is None:
-                    return
+                return
         def back():
-            self.nav=None;self.refresh()
+            self.nav = None
+            self._persist_navigation_positions(cfg, initial_positions)
+            self.refresh()
             if self.route is not None:
                 self.archive_button.state(['!disabled'])
             if return_home:self.search_catalog()
             else:self.root.deiconify()
         try:
-            options = {} if replay else {'target': target}
             self.nav=Navigator(self.root,self.route,self.img,self.lib.image_path,None,back,cfg,
                                on_indexed_progress=self.navigation_progress, progress_error=self._progress_error,
-                               **options)
+                               target=target)
         except TargetLost as exc:
             if target is not None and not return_home:
                 target.close()
@@ -971,6 +984,12 @@ def main():
         root.withdraw()
         planner = App(root)
         planner.search_catalog()
+        # Import only the current mode's historical diagnostics. Never call
+        # this during module import or redirect a failed write to AppData.
+        # Migration is best-effort; failures remain visible through the local
+        # diagnostics status and must not interrupt normal startup with a modal.
+        if getattr(sys, 'frozen', False) or BASE.name.casefold() == 'loftr-runtime':
+            planner.diagnostics_migration = import_legacy_sessions(DATA/'diagnostics', DIAGNOSTICS_DIR)
         root.mainloop()
     except Exception as exc:
         error_log.show_error(root, 'startup.app', exc, title='导航应用启动失败')

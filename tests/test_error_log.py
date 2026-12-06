@@ -36,12 +36,12 @@ class ErrorLogTests(unittest.TestCase):
         self.log.initialize(self.data)
 
     def entries(self):
-        return json.loads((self.log.log_directory() / 'errors-local12.json').read_text('utf-8'))
+        return json.loads((self.log.log_directory() / 'errors-v026.json').read_text('utf-8'))
 
     def test_records_only_version_timestamp_phase_and_safe_metadata(self):
         entry = logged_failure(self.log)
         self.assertEqual(self.entries(), [entry])
-        self.assertEqual(entry['version'], '0.2.5-local12')
+        self.assertEqual(entry['version'], '0.2.6')
         self.assertTrue(entry['timestamp'].endswith('Z'))
         self.assertEqual(entry['stage'], 'app.import')
         self.assertEqual(entry['exception_type'], 'OSError')
@@ -85,7 +85,7 @@ class ErrorLogTests(unittest.TestCase):
         entries = self.entries()
         self.assertLessEqual(len(entries), 48)
         self.assertEqual(entries[-1]['stack'][-1]['line'], 80)
-        self.assertLess((self.log.log_directory() / 'errors-local12.json').stat().st_size, 131072)
+        self.assertLess((self.log.log_directory() / 'errors-v026.json').stat().st_size, 131072)
 
     def test_writable_fallback_and_sink_loss_do_not_throw(self):
         self.data.write_text('not a directory', 'utf-8')
@@ -130,25 +130,15 @@ class ErrorLogTests(unittest.TestCase):
         self.assertEqual(self.entries()[-1]['stage'], 'gui.callback')
         self.assertFalse(self.log.copy_details(None, entry))
 
-    def test_navigation_source_fault_records_phase_but_replay_eof_does_not(self):
+    def test_navigation_source_fault_records_phase_without_leaking_path(self):
         import overlay
+        from unittest.mock import Mock
 
-        class CompletedReplay:
-            def read(self, _excluded):
-                raise EOFError()
-
-            def close(self):
-                pass
-
-        setting = {'video': 'private-replay-path'}
         results = queue.Queue(1)
-        with patch.object(overlay, 'ReplaySource', return_value=CompletedReplay()):
-            overlay._tracking_worker(setting, {'excluded': ()}, threading.Event(), results, (1, 1))
-        self.assertIsNone(self.log.log_directory())
-        with patch.object(overlay, 'ReplaySource', side_effect=ValueError('private-replay-path')):
-            overlay._tracking_worker(setting, {'excluded': ()}, threading.Event(), results, (1, 1))
+        with patch.object(overlay, 'LiveSource', side_effect=ValueError('private-capture-path')):
+            overlay._tracking_worker({}, {'excluded': ()}, threading.Event(), results, (1, 1), target=Mock())
         self.assertEqual(self.entries()[-1]['stage'], 'navigation.source')
-        self.assertNotIn('private-replay-path', results.get().status)
+        self.assertNotIn('private-capture-path', results.get().status)
 
     def test_completed_search_failure_is_logged_even_if_tracking_is_reset(self):
         from concurrent.futures import Future
@@ -178,7 +168,7 @@ class ErrorLogTests(unittest.TestCase):
         window = Mock()
         window.geometry.side_effect = ValueError('geometry failed')
         with patch.object(overlay.tk, 'Toplevel', return_value=window), self.assertRaises(ValueError):
-            overlay.Navigator(root, {'points': []}, None, None, None, Mock(), {'video': 'fixture'})
+            overlay.Navigator(root, {'points': []}, None, None, None, Mock(), {}, target=Mock())
         self.assertEqual(window.destroy.call_count, 1)
         self.assertEqual(root.deiconify.call_count, 1)
 

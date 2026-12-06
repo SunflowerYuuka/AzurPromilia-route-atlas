@@ -79,6 +79,25 @@ class HotkeyRecordingTests(unittest.TestCase):
     def release(self, keysym):
         return self.key_event('<KeyRelease>', keysym, 0, 0, None)
 
+    def mouse(self, num, state=0, *, target=None):
+        widget = target if target is not None else self.win.focus_get()
+        event = SimpleNamespace(num=num, state=state, widget=widget, keysym='')
+        for owner in (widget, self.win):
+            bindings = getattr(owner, 'bindings', {})
+            for pattern in ('<ButtonPress>', f'<ButtonPress-{num}>'):
+                for callback in bindings.get(pattern, []):
+                    if callback(event) == 'break':
+                        return 'break'
+        return None
+
+    def wheel(self, delta=120):
+        widget = self.win.focus_get()
+        event = SimpleNamespace(delta=delta, state=0, widget=widget, keysym='')
+        for callback in getattr(widget, 'bindings', {}).get('<MouseWheel>', []):
+            if callback(event) == 'break':
+                return 'break'
+        return None
+
     def key_event(self, sequence, keysym, state, keycode, target):
         widget = target if target is not None else self.win.focus_get()
         event = SimpleNamespace(keysym=keysym, state=state, keycode=keycode, widget=widget)
@@ -228,3 +247,51 @@ class HotkeyRecordingTests(unittest.TestCase):
         self.errors.assert_called_once()
         self.footer('取消').invoke()
         self.assertEqual(self.settings, self.original)
+
+    def test_mouse_side_buttons_record_with_modifier_combinations(self):
+        self.begin('done')
+        self.assertEqual(self.mouse(4), 'break')
+        self.assertEqual(self.entries['done'].get(), 'MouseButton4')
+        self.begin('skip')
+        self.mouse(5, state=0x5)  # Ctrl + Shift
+        self.assertEqual(self.entries['skip'].get(), 'Ctrl+Shift+MouseButton5')
+        self.begin('undo')
+        self.mouse(4, state=0x20004)  # Ctrl + Alt
+        self.assertEqual(self.entries['undo'].get(), 'Ctrl+Alt+MouseButton4')
+        self.footer('保存').invoke()
+        self.assertEqual(self.settings['keys']['done'], 'MouseButton4')
+        self.assertEqual(self.settings['keys']['skip'], 'Ctrl+Shift+MouseButton5')
+        self.assertEqual(self.settings['keys']['undo'], 'Ctrl+Alt+MouseButton4')
+        self.save.assert_called_once_with()
+
+    def test_left_right_middle_and_wheel_are_not_recorded(self):
+        self.begin('done')
+        for num in (1, 2, 3):
+            with self.subTest(num=num):
+                self.assertIsNone(self.mouse(num))
+        self.assertIsNone(self.wheel())
+        self.assertEqual(self.entries['done'].get(), 'F6')
+        self.assertEqual(self.mouse(5), 'break', 'ignored buttons must not disarm recording')
+        self.assertEqual(self.entries['done'].get(), 'MouseButton5')
+
+    def test_mouse_side_button_conflict_is_reported_and_retry_works(self):
+        self.entries['skip'].set('MouseButton4')
+        self.begin('done')
+        self.mouse(4)
+        self.assertIn('冲突', self.status())
+        self.assertEqual(self.entries['done'].get(), 'F6')
+        self.mouse(5)
+        self.assertEqual(self.entries['done'].get(), 'MouseButton5')
+
+    def test_mouse_side_button_records_when_pointer_is_outside_the_button(self):
+        self.begin('done')
+        elsewhere = FocusWidget(self.page)
+        self.assertIsNone(self.mouse(1, target=elsewhere))
+        self.assertEqual(self.mouse(4, target=elsewhere), 'break')
+        self.assertEqual(self.entries['done'].get(), 'MouseButton4')
+
+    def test_manual_mouse_xbutton_alias_is_saved(self):
+        self.entries['done'].set('XButton1')
+        self.footer('保存').invoke()
+        self.assertEqual(self.settings['keys']['done'], 'XButton1')
+        self.save.assert_called_once_with()

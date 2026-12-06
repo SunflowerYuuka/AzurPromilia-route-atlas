@@ -12,7 +12,6 @@ class RuntimeProfile(unittest.TestCase):
     def test_fast_profile_labels_local_follow_and_cpu_background_search(self):
         env = {'AZUR_LOFTR_WEIGHTS': 'private', 'AZUR_LOFTR_DEVICE': 'cpu'}
         self.assertEqual(tracking_profile('valley', env), ('局部跟随 · LoFTR CPU 后台重定位', .16))
-        self.assertEqual(tracking_profile('valley', env, replay=True), ('LoFTR CPU 慢速', .8))
         self.assertEqual(tracking_profile(None, env), ('', .16))
 
     def test_cuda_and_regular(self):

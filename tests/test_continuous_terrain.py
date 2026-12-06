@@ -234,7 +234,22 @@ class LocalAtlasEvidence(unittest.TestCase):
         second[30:34, 87:92] ^= 2
         self.assertEqual(tracker.update(second, 1.6, generation=1)[:2], ((200.,210.), True))
         self.assertEqual(tracker.last_method, 'mosaic_atlas')
+        third = second.copy()
+        third[32:36, 90:95] ^= 4
+        self.assertEqual(tracker.update(third, 1.75, generation=1)[:2], ((200.,210.), True))
+        self.assertFalse(tracker.update(third, 1.78, generation=1)[1])
+        fourth = third.copy()
+        fourth[0,0] ^= 9
+        self.assertFalse(tracker.update(fourth, 1.82, generation=1)[1])
+        fifth = fourth.copy()
+        fifth[35:38, 90:95] ^= 3
+        self.assertEqual(tracker.update(fifth, 1.95, generation=1)[:2], ((200.,210.), True))
+        # A nearby but distinct absolute candidate must still form a new pair.
+        self.assertFalse(tracker.update(self.frame(204), 2.10, generation=1)[1])
+        self.assertEqual(tracker.position, (200.,210.))
         self.assertEqual(pool.submit.call_count, 1)
+        self.assertFalse(tracker.update(self.frame(205), 2.25, generation=2)[1])
+        self.assertEqual(pool.submit.call_count, 2)
 
     def test_missing_motion_does_not_promote_an_atlas_hit_or_search_immediately(self):
         tracker, pool = self.tracker()
@@ -245,6 +260,54 @@ class LocalAtlasEvidence(unittest.TestCase):
         self.assertEqual(pool.submit.call_count, 1)
         self.assertFalse(tracker.update(self.frame(202), 2.15, generation=1)[1])
         self.assertEqual(pool.submit.call_count, 2)
+
+    def continuous_reasons(self, tracker):
+        return [note.reason for note in tracker.pop_diagnostics()
+                if note.phase == 'continuous_verify']
+
+    def test_continuous_rejection_without_motion_is_generic_and_never_commits(self):
+        tracker, _ = self.tracker()
+        before = tracker.position, tracker.last_good
+        self.local.continuous_motion = lambda *args: None
+        self.assertFalse(tracker.update(self.frame(202), 1.45, generation=1)[1])
+        self.assertEqual(self.continuous_reasons(tracker), ['motion_missing'])
+        self.assertEqual((tracker.position, tracker.last_good), before)
+
+    def test_continuous_rejection_reports_no_comparable_terrain_change(self):
+        tracker, _ = self.tracker()
+        before = tracker.position, tracker.last_good
+        self.local.continuous_motion = lambda *args: None
+        self.assertFalse(tracker.update(self.frame(204), 1.45, generation=1)[1])
+        # The rejected frame did not replace the reference; returning to it is
+        # a comparable frame with no changed clean overlap.
+        self.assertFalse(tracker.update(self.frame(200), 1.60, generation=1)[1])
+        self.assertEqual(self.continuous_reasons(tracker), ['no_comparable_change'])
+        self.assertEqual((tracker.position, tracker.last_good), before)
+
+    def test_continuous_rejection_marks_only_the_skipped_normalization_retry(self):
+        tracker, _ = self.tracker()
+        before = tracker.position, tracker.last_good
+        self.local.continuous_motion = lambda *args: None
+        # The photometric retry is gated by clean coverage. This is a bounded
+        # observation about the path, not proof that coverage caused a miss.
+        self.local.clean_mask = lambda canonical, mask: np.zeros((180, 180), np.uint8)
+        self.assertFalse(tracker.update(self.frame(202), 1.45, generation=1)[1])
+        self.assertEqual(self.continuous_reasons(tracker), ['normalization_skipped'])
+        self.assertEqual((tracker.position, tracker.last_good), before)
+
+    def test_continuous_atlas_correlation_failure_stays_distinct(self):
+        tracker, _ = self.tracker()
+        before = tracker.position, tracker.last_good
+        self.local.continuous_motion = lambda *args: MotionEvidence(-2., 0., 45, .1)
+        self.local.continuous_anchor = lambda *args, **kwargs: None
+        self.assertFalse(tracker.update(self.frame(202), 1.45, generation=1)[1])
+        self.assertEqual(self.continuous_reasons(tracker), ['correlation_failed'])
+        self.assertEqual((tracker.position, tracker.last_good), before)
+
+    def test_new_continuous_reasons_are_bounded_diagnostic_vocabulary(self):
+        from tracking_diagnostics import REASONS
+        self.assertTrue({'no_comparable_change', 'motion_missing', 'normalization_skipped',
+                         'correlation_failed', 'insufficient_evidence'} <= REASONS)
 
 
 class NewlyVisibleTerrain(unittest.TestCase):

@@ -1,4 +1,4 @@
-"""Build a local v0.2.5-local12 Windows x64 package from the Git worktree with CPython 3.14.3.
+"""Build a local v0.2.6 Windows x64 package from the Git worktree with CPython 3.14.3.
 Provide the vetted --capture-wheel, --notice-cache, --python-runtime-license-root,
 and a separate --release-output directory. Only the pinned WGC module and its
 license are bundled; the installer downloads its other private dependencies.
@@ -19,7 +19,7 @@ ROOT = Path(__file__).resolve().parents[1]
 NAME = 'AzurPromilia-Route-Atlas-Windows-x64'
 TRIAL = 'AzurPromilia-LoFTR-Trial'
 # Bump only for a reviewed, non-updater release; match tracking_diagnostics.DIAGNOSTIC_VERSION.
-VERSION = '0.2.5-local12'
+VERSION = '0.2.6'
 WGC_WHEEL = 'windows_capture-2.0.1-cp39-abi3-win_amd64.whl'
 WGC_WHEEL_SHA256 = '209c2318e2168802b9afd1005e99499639e8835e71a1e188a3ddc77c7ccc3f04'
 WGC_RUNTIME = ('windows_capture/__init__.py', 'windows_capture/windows_capture.pyd')
@@ -306,7 +306,7 @@ def build(work, caches, python_runtime_root, *, capture_wheel, output):
         (data / rel).parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(ROOT / rel, data / rel)
     args = [sys.executable, '-B', '-I', '-m', 'PyInstaller', '--onefile', '--windowed', '--disable-windowed-traceback',
-            '--noupx', '--name', NAME, '--specpath', str(work), '--distpath', str(work / 'dist'),
+            '--noupx', '--uac-admin', '--name', NAME, '--specpath', str(work), '--distpath', str(work / 'dist'),
             '--workpath', str(work / 'build'), '--add-data', f'{notices}:NOTICES',
             '--paths', str(capture), '--hidden-import', 'windows_capture.windows_capture']
     icon_path = work / 'app.ico'
@@ -314,7 +314,7 @@ def build(work, caches, python_runtime_root, *, capture_wheel, output):
     args.extend(['--icon', str(icon_path), '--add-data', f'{data / "assets"}:assets'])
     subprocess.run(args + [str(ROOT / 'app.py')], cwd=work, check=True)
     subprocess.run([sys.executable, '-B', '-I', '-m', 'PyInstaller', '--onefile', '--windowed', '--disable-windowed-traceback', '--noupx',
-                    '--name', TRIAL, '--icon', str(icon_path), '--specpath', str(work),
+                    '--uac-admin', '--name', TRIAL, '--icon', str(icon_path), '--specpath', str(work),
                     '--distpath', str(work / 'dist'), '--workpath', str(work / 'build'),
                     str(ROOT / 'loftr_launcher.pyw')], cwd=work, check=True)
     collect_external_notices(notices / 'install-time', caches, python_runtime_root)

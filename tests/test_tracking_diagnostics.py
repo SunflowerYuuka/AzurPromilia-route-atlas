@@ -10,10 +10,8 @@ from tracking_diagnostics import DiagnosticCrop, DiagnosticEvent, DiagnosticSess
 def _reserve_worker(root, start, results):
     start.wait()
     from tracking_diagnostics import _reserve
-    claim = _reserve(Path(root), str(__import__('uuid').uuid4()))
-    if claim is not None:
-        claim.rename(Path(root) / ('session-test-' + claim.name[7:]))
-    results.put(claim is not None)
+    session = _reserve(Path(root), __import__('uuid').uuid4().hex)
+    results.put(session is not None)
 
 
 class DiagnosticTests(unittest.TestCase):
@@ -120,8 +118,10 @@ class DiagnosticTests(unittest.TestCase):
                     accepted.append(False)
             self.assertEqual([p.exitcode for p in ps], [0] * len(ps))
             self.assertEqual(sum(accepted),1)
-            self.assertEqual(sum(p.name.startswith('session-') for p in root.iterdir()), diagnostics.MAX_SESSIONS)
             self.assertEqual(sum(p.name.startswith('session-old-') for p in root.iterdir()), diagnostics.MAX_SESSIONS-1)
+            claims = [p for p in root.iterdir() if p.name.startswith('.claim-')]
+            self.assertEqual(len(claims), 1)
+            self.assertTrue(claims[0].is_dir())
             self.assertEqual((root / '.session-cap.lock').read_bytes(), b'0')
 
     def test_stale_empty_lock_fails_after_bounded_wait_without_removing_it(self):
@@ -165,6 +165,140 @@ class DiagnosticTests(unittest.TestCase):
             self.assertFalse(session.emit(DiagnosticEvent(event='locked',elapsed_ms=1,sample_id='1')))
             session.close()
             self.assertFalse(root.exists())
+
+class TelemetryTests(unittest.TestCase):
+    @staticmethod
+    def _rows(root):
+        path = next(Path(root).rglob('*.jsonl'))
+        return [json.loads(line) for line in path.read_text('utf-8').splitlines()]
+
+    def test_candidate_scale_and_proposal_backend_are_bounded(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            session = DiagnosticSession(Path(tmp), flags={'record_diagnostics': True})
+            self.assertTrue(session.emit(DiagnosticEvent(
+                event='verification', stage='verify_current', reason='candidate',
+                elapsed_ms=1, sample_id='1', candidate_scale=1.0, proposal_backend='coarse',
+                scores=(.71, .40, .31, 2.1))))
+            self.assertFalse(session.emit(DiagnosticEvent(
+                event='verification', stage='verify_second', reason='correlation_failed',
+                elapsed_ms=1, sample_id='2', candidate_scale=11.0)))
+            self.assertFalse(session.emit(DiagnosticEvent(
+                event='rejected', stage='rejected', reason='correlation_failed',
+                elapsed_ms=1, sample_id='3', candidate_scale=0.0)))
+            self.assertFalse(session.emit(DiagnosticEvent(
+                event='rejected', stage='rejected', reason='correlation_failed',
+                elapsed_ms=1, sample_id='4', proposal_backend='C:/secret')))
+            session.close(timeout=2.0)
+            session.worker.join(2.0)
+            rows = self._rows(tmp)
+            self.assertEqual(len(rows), 2)
+            row = rows[-1]
+            self.assertEqual(row['candidate_scale'], 1.0)
+            self.assertEqual(row['proposal_backend'], 'coarse')
+            self.assertEqual(row['scores'], [.71, .40, .31, 2.1])
+
+    def test_same_frame_failure_crop_keeps_an_independent_budget(self):
+        from unittest.mock import patch
+        clock = [100.0]
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch('tracking_diagnostics.time.monotonic', lambda: clock[0]):
+            session = DiagnosticSession(Path(tmp), flags={'record_diagnostics': True})
+
+            def emit(kind, sample, when, reason='', stage=None):
+                clock[0] = when
+                crop = DiagnosticCrop(sample, when, 'screen', 1, True, 2, 2,
+                                      bytes([7, 8, 9]) * 4)
+                event = DiagnosticEvent(event=kind, stage=stage or kind, reason=reason,
+                                        elapsed_ms=1, sample_id=sample, backend='screen',
+                                        generation=1, captured_at=when)
+                return session.emit(event, crop=crop)
+
+            self.assertTrue(emit('locked', '1', 100.0))
+            self.assertTrue(emit('rejected', '2', 100.2, 'correlation_failed'))
+            self.assertTrue(emit('rejected', '3', 100.4, 'correlation_failed'))
+            self.assertTrue(emit('locked', '4', 100.5))
+            self.assertTrue(emit('locked', '5', 101.3))
+            self.assertTrue(emit('rejected', '6', 101.4, 'correlation_failed'))
+            self.assertTrue(emit('verification', '7', 102.5, 'correlation_failed', 'verify_second'))
+            self.assertTrue(emit('rejected', '7', 102.5, 'correlation_failed'))
+            session.close(timeout=2.0)
+            session.worker.join(2.0)
+            saved = [(row['sample_id'], row['stage'], 'image_file' in row)
+                     for row in self._rows(tmp) if row.get('record_type') != 'session']
+            self.assertEqual(saved, [
+                ('1', 'locked', True),          # success budget
+                ('2', 'rejected', True),        # same-frame failure bypasses it
+                ('3', 'rejected', False),       # failure budget is still 1 s
+                ('4', 'locked', False),         # success budget still 1 s
+                ('5', 'locked', True),          # next success window
+                ('6', 'rejected', True),        # next failure window
+                ('7', 'verify_second', True),
+                ('7', 'rejected', False),       # identical capture stored once
+            ])
+
+    def test_first_capture_snapshot_records_effective_geometry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            session = DiagnosticSession(
+                Path(tmp), flags={'record_diagnostics': True},
+                session_metadata={'area_id': '101000', 'map_size': [2048, 2048]})
+            session.describe_capture(roi_requested=(55, 33, 180, 180),
+                                     roi_effective=(46, 27, 150, 150),
+                                     client_size=(1600, 900), crop_size=(150, 150),
+                                     canonical_scale=1.2, terrain_mask=False)
+            self.assertTrue(session.emit(DiagnosticEvent(event='locked', elapsed_ms=1, sample_id='1')))
+            session.close(timeout=2.0)
+            session.worker.join(2.0)
+            header = self._rows(tmp)[0]
+            self.assertEqual(header['area_id'], '101000')
+            self.assertEqual(header['map_size'], [2048, 2048])
+            self.assertEqual(header['capture_snapshot'], 'first_sample')
+            self.assertEqual(header['roi_requested'], [55, 33, 180, 180])
+            self.assertEqual(header['roi_effective'], [46, 27, 150, 150])
+            self.assertEqual(header['client_size'], [1600, 900])
+            self.assertEqual(header['crop_size'], [150, 150])
+            self.assertEqual(header['canonical_scale'], 1.2)
+            self.assertIs(header['terrain_mask'], False)
+            self.assertNotIn('roi', header)
+
+    def test_first_capture_snapshot_ignores_invalid_geometry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            session = DiagnosticSession(
+                Path(tmp), flags={'record_diagnostics': True},
+                session_metadata={'area_id': 'not/a/path', 'map_size': [0, 1]})
+            session.describe_capture(roi_requested=('x', 1, 2, 3),
+                                     roi_effective=(0, 0, 0, 1),
+                                     client_size=(0, 1), crop_size=(150, 160),
+                                     canonical_scale=1.2, terrain_mask='yes')
+            self.assertTrue(session.emit(DiagnosticEvent(event='locked', elapsed_ms=1, sample_id='1')))
+            session.close(timeout=2.0)
+            session.worker.join(2.0)
+            header = self._rows(tmp)[0]
+            self.assertNotIn('area_id', header)
+            self.assertNotIn('map_size', header)
+            self.assertNotIn('roi_requested', header)
+            self.assertNotIn('roi_effective', header)
+            self.assertNotIn('client_size', header)
+            self.assertEqual(header['crop_size'], [150, 160])
+            self.assertNotIn('canonical_scale', header)  # non-square crop
+            self.assertIs(header['terrain_mask'], False)
+            self.assertEqual(header['record_type'], 'session')
+            self.assertEqual(header['version'], '0.2.6')
+
+    def test_plain_session_header_stays_backward_compatible(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            session = DiagnosticSession(Path(tmp), flags={'record_diagnostics': True})
+            self.assertTrue(session.emit(DiagnosticEvent(event='locked', elapsed_ms=1, sample_id='1')))
+            session.close(timeout=2.0)
+            session.worker.join(2.0)
+            header = self._rows(tmp)[0]
+            self.assertEqual(header['record_type'], 'session')
+            self.assertEqual(header['version'], '0.2.6')
+            self.assertIn('capture_mode', header)
+            self.assertIn('flags', header)
+            for key in ('area_id', 'map_size', 'capture_snapshot', 'crop_size',
+                        'canonical_scale', 'terrain_mask'):
+                self.assertNotIn(key, header)
+
 
 if __name__=='__main__':
     unittest.main()

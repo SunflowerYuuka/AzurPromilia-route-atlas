@@ -21,18 +21,18 @@
 | 画布 | 底图原件 | 逻辑宽高 | 输出宽高 | 旋转 | 点位 |
 |---|---|---|---|---:|---:|
 | 100000 新芽山谷 | [原图](https://lsxy.susudesu.com/assets/map/100000/base.webp) | 8192×8192 | 2048×2048 | 0° | 4699 |
-| 101000 弗利斯城邦 | [原图](https://lsxy.susudesu.com/assets/map/101000/base.webp) | 8192×8192 | 2048×2048 | 0° | 3615 |
+| 101000 弗利斯城邦 | [原图](https://lsxy.susudesu.com/assets/map/101000/base.webp) | 8192×8192 | 2048×2048 | 0° | 3613 |
 | 200000 夏露露村 | [原图](https://lsxy.susudesu.com/assets/map/200000/base.webp) | 2048×2048 | 2048×2048 | 180° | 109 |
 | 701001 家园 | [原图](https://lsxy.susudesu.com/assets/map/701001/base.webp) | 8192×8192 | 2048×2048 | 90° | 2 |
 
 本地转换保留公开图例类别和实体名称。先解码列式数据与差分列，根据场景选定独立画布，优先使用站点已投影的 `x,y`。缺失时，先从世界坐标 `wx,wz` 减去本区 `mapOffset`，按本区 `mapRotation` 旋转，乘以 `mapSize[0]/sceneSize[0]`，平移到画布中心并翻转纵轴。最后分别乘以实际图片宽高与逻辑画布宽高之比。存储的是真实点位锚点，同一点位上图标的视觉避让偏移随页面缩放与筛选而变动。[数据解码与资源映射](https://lsxy.susudesu.com/v-core.js) · [投影与场景归属](https://lsxy.susudesu.com/v3.js) · [独立画布绘点](https://lsxy.susudesu.com/v-fields.js) · [整图图层](https://lsxy.susudesu.com/v-map.js) · [展示区域筛选](https://lsxy.susudesu.com/v-filters.js)
 
-数据格式 `apmap/3`。该快照数据 SHA-256 为 `f571149e14f3af4b79bb9b8400cd83c256c4f391acc68710a67468037e716ccc`。各区域 `version` 包含源数据和该区原图的 SHA-256 前 12 位，用于区分本地快照。站点在这份数据中未标明游戏发行版本。
+数据格式 `apmap/3`。该快照数据 SHA-256 为 `3a738f6045af0c30d5ca9487645d4d7fd3d63dfd454480286f89e961a44238cc`（2026-12-06 同步）。与上一快照相比，弗利斯城邦移除两个「歌唱息灵」点位；四张底图、投影参数和所有仍存在的点位坐标不变，因此保留旧区域 `version` 作为路线坐标兼容标识。站点在这份数据中未标明游戏发行版本。
 
 ## 点位图标与上下箭头
 
 本快照缓存了 362 个原站 WebP 图像文件（含遮罩及[上下箭头原图](https://lsxy.susudesu.com/assets/icon/MapNode/mapnode_location.webp)）。`assets/icon/` 子目录对应原站同名路径，保留原件；`markers/` 中的离线合成图是本项目的转换成果。所有引用图片均沿用上文的权利归属。构建器只请求实际用到的资源，按 URL 去重，最多同时请求三个图标，重建时复用已下载图标。
 
-8,425 个点位共有 354 种离线图标。按原站可见图像层计算，8,288 个点位为单层，110 个为双层，27 个为三层。构建器依次应用变体覆盖、图层顺序、底板、前景、位置与尺寸、纹理裁剪框、遮罩、软圆形遮罩及点位旋转。图标与标签分开保存，原站随界面状态变化的名字、等级、概率和探索状态不烘焙到图片里。[点位变体](https://lsxy.susudesu.com/v3.js) · [图层选择](https://lsxy.susudesu.com/v-fields.js) · [裁剪与图标绘制](https://lsxy.susudesu.com/v-core.js)
+8,423 个点位共有 354 种离线图标。此次目录同步复用了已有图标缓存；未完成全部图标的逐一联网复验。构建器依次应用变体覆盖、图层顺序、底板、前景、位置与尺寸、纹理裁剪框、遮罩、软圆形遮罩及点位旋转。图标与标签分开保存，原站随界面状态变化的名字、等级、概率和探索状态不烘焙到图片里。[点位变体](https://lsxy.susudesu.com/v3.js) · [图层选择](https://lsxy.susudesu.com/v-fields.js) · [裁剪与图标绘制](https://lsxy.susudesu.com/v-core.js)
 
-91 个点位在原站带有静态上下箭头。站点从 `layers[sid].v` 读取方向，`1` 向上、`-1` 向下；`g > 72` 时绘制两枚同向箭头。接口的 `level_hint` 将原图形转写为中文：上箭头 50 处、双上箭头 30 处、下箭头 9 处、双下箭头 2 处。其余 8,334 个点位返回空字符串。原站只绘制箭头，没有显示中文提示文案、具体楼层或与当前玩家的高度差。[原站图层数据](https://lsxy.susudesu.com/data/map.json) · [箭头绘制规则](https://lsxy.susudesu.com/v-core.js)
+91 个点位在本快照中带有原站的静态上下箭头。站点从 `layers[sid].v` 读取方向，`1` 向上、`-1` 向下；`g > 72` 时绘制两枚同向箭头。接口的 `level_hint` 将原图形转写为中文：上箭头 50 处、双上箭头 30 处、下箭头 9 处、双下箭头 2 处。其余 8,332 个点位返回空字符串。原站只绘制箭头，没有显示中文提示文案、具体楼层或与当前玩家的高度差。[原站图层数据](https://lsxy.susudesu.com/data/map.json) · [箭头绘制规则](https://lsxy.susudesu.com/v-core.js)

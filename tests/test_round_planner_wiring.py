@@ -1,4 +1,5 @@
 """Exercise the planners' renderer wiring without opening a Tk interpreter."""
+import inspect
 from contextlib import ExitStack
 from unittest import TestCase
 from unittest.mock import Mock, patch
@@ -96,7 +97,10 @@ class RoundPlannerWiring(TestCase):
         self.assertEqual(start.options['style'], 'Accent.TButton')
         self.assertIn(start, planner.route_buttons)
         start.options['command']()
-        planner.navigate.assert_called_once_with(False)
+        planner.navigate.assert_called_once_with()
+        self.assertNotIn('replay', inspect.signature(app.App.navigate).parameters)
+        self.assertFalse(any(widget.kind == 'Button' and widget.options.get('text') == '用录屏试走'
+                             for widget in self.widgets), 'the replay trial entry must not be shipped')
         self.assert_native_inset(planner.canvas, 'match', 8)
         paned, = (widget for widget in self.widgets if widget.kind == 'Panedwindow')
         self.assertEqual(self.paints.get(paned), 'backdrop', 'the full-height sash track must show artwork')
@@ -121,7 +125,7 @@ class RoundPlannerWiring(TestCase):
         self.assert_native_inset(planner.combo, 'field', 4)
         self.assertEqual(self.paints.get(self.button('全图').master), 'match')
         self.assertEqual(planner.combo.options['style'], 'Home.TCombobox')
-        for title in ('最近邻排序', '完成', '跳过', '撤销', '重置', '新建'):
+        for title in ('最近邻排序', '完成', '跳过', '撤销', '重置路线进度', '新建'):
             self.assertEqual(self.button(title).options.get('width'), 0)
         self.assertEqual(self.button('新建').grid.call_args.kwargs['column'], 2)
         self.assertEqual(planner.combo.master.grid.call_args.kwargs['column'], 0)

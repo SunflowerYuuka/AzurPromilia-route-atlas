@@ -110,6 +110,19 @@ def scene(size, body, *, ordinary=False):
 
 
 class TemplateTests(unittest.TestCase):
+    def test_viewport_only_ignores_invalid_legacy_minimap_and_requires_viewport(self):
+        from rare_kibo import load_profile
+        with tempfile.TemporaryDirectory() as tmp:
+            path, data, bodies = synthetic_profile(tmp)
+            data['minimap'] = 'obsolete malformed configuration'
+            path.write_text(json.dumps(data), encoding='utf-8')
+            profile = load_profile(path, viewport_only=True)
+            self.assertIsNone(profile.minimap)
+            self.assertTrue(profile.viewport.match(scene(data['viewport']['size'], bodies['viewport'])))
+            del data['viewport']
+            path.write_text(json.dumps(data), encoding='utf-8')
+            self.assertIsNone(load_profile(path, viewport_only=True))
+
     def test_independent_calibrated_icon_bodies_match_raw_pixels(self):
         from rare_kibo import load_profile
         with tempfile.TemporaryDirectory() as tmp:
@@ -717,12 +730,12 @@ class MonitorTests(unittest.TestCase):
         self.assertFalse(watcher.thread.is_alive())
         self.assertIsNone(watcher.read())
 
-    def test_replay_disabled_and_missing_profile_do_not_start_alert_monitor(self):
+    def test_disabled_fixed_mode_and_missing_profile_do_not_start_alert_monitor(self):
         from overlay import _rare_worker
         stop = threading.Event()
         with (patch.object(overlay, 'WINDOWS', True),
               patch.object(overlay, 'RareGameSource', side_effect=AssertionError('started live capture')),
               patch.dict('os.environ', {}, clear=True)):
-            _rare_worker({'rare_kibo_enabled': True, 'video': 'test.mp4'}, {}, stop)
-            _rare_worker({'rare_kibo_enabled': False}, {}, stop)
             _rare_worker({'rare_kibo_enabled': True}, {}, stop)
+            _rare_worker({'rare_kibo_enabled': False}, {}, stop)
+            _rare_worker({'rare_kibo_enabled': True, 'capture_mode': overlay.FIXED}, {}, stop)

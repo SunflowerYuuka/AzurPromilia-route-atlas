@@ -32,6 +32,30 @@ class ClearManualManyTests(unittest.TestCase):
         self.assertTrue(self.store.contains_source('area-1', 'b', 'map-data'))
         self.assertEqual(Exploration(self.path).marked, {('area-1', 'b'), ('area-1', 'c'), ('area-2', 'a')})
 
+    def test_mark_many_is_idempotent_when_nonmanual_source_already_exists(self):
+        self.store.change('area-1', 'a', True, 'position')
+
+        count = self.store.mark_many('area-1', ['a', 'b', 'a'])
+
+        self.assertEqual(count, 1)
+        self.assertTrue(self.store.contains('area-1', 'a'))
+        self.assertTrue(self.store.contains_source('area-1', 'a', 'position'))
+        self.assertFalse(self.store.contains_source('area-1', 'a', 'manual'))
+        self.assertTrue(self.store.contains_source('area-1', 'b', 'manual'))
+        self.assertEqual(Exploration(self.path).marked, {('area-1', 'a'), ('area-1', 'b')})
+
+    def test_mark_many_ignores_legacy_case_insensitive_unique_conflict(self):
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute('CREATE UNIQUE INDEX legacy_marks_key ON marks(area COLLATE NOCASE, point COLLATE NOCASE)')
+            db.execute("INSERT INTO marks VALUES ('AREA-1', 'A', 'position')")
+
+        count = self.store.mark_many('area-1', ['a', 'b'])
+
+        self.assertEqual(count, 1)
+        self.assertTrue(self.store.contains_source('AREA-1', 'A', 'position'))
+        self.assertTrue(self.store.contains_source('area-1', 'b', 'manual'))
+        self.assertEqual(Exploration(self.path).marked, {('AREA-1', 'A'), ('area-1', 'b')})
+
     def test_zero_and_empty_inputs_are_noops(self):
         self.store.mark_many('area-1', ['a'])
         self.assertEqual(self.store.clear_manual_many('area-1', ['absent']), 0)
@@ -48,8 +72,34 @@ class ClearManualManyTests(unittest.TestCase):
         self.assertTrue(self.store.contains('area-1', 'b'))
         self.assertEqual(Exploration(self.path).marked, {('area-1', 'a'), ('area-1', 'b')})
 
+    def test_batch_rollback_preserves_all_sources(self):
+        self.store.change('area-1', 'a', True, 'position')
+        self.store.change('area-1', 'b', True, 'manual')
+        with closing(sqlite3.connect(self.path)) as db:
+            db.execute("CREATE TRIGGER fail_reset BEFORE DELETE ON marks WHEN OLD.point='b' BEGIN SELECT RAISE(ABORT, 'blocked'); END")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.store.clear_many('area-1', ['a', 'b'])
+        self.assertTrue(self.store.contains('area-1', 'a'))
+        self.assertTrue(self.store.contains_source('area-1', 'a', 'position'))
+        self.assertTrue(self.store.contains_source('area-1', 'b', 'manual'))
+
 
 class UnexploreRouteHandlerTests(unittest.TestCase):
+    def test_batch_reset_clears_location_only_and_mixed_marks(self):
+        planner = self.make_app()
+        store = planner.exploration
+        store.change('area-1', 'a', True, 'position')
+        store.change('area-1', 'b', True, 'manual')
+        store.change('area-1', 'b', True, 'position')
+        store.change('area-1', 'off-route', True, 'position')
+        store.change('area-2', 'a', True, 'position')
+        with patch('app.messagebox.askyesno', return_value=True):
+            count = planner.unmark_route('area-1', 'loop', self.area['points'], object())
+        self.assertEqual(count, 2)
+        expected = {('area-1', 'off-route'), ('area-2', 'a')}
+        self.assertEqual(store.marked, expected)
+        self.assertEqual(Exploration(store.path).marked, expected)
+
     def make_app(self):
         from app import App
         planner = App.__new__(App)
@@ -81,6 +131,21 @@ class UnexploreRouteHandlerTests(unittest.TestCase):
         self.assertFalse(planner.exploration.contains('area-1', 'a'))
         self.assertFalse(planner.exploration.contains('area-1', 'b'))
         self.assertEqual(planner.draw.call_count, 1)
+
+    def test_reset_progress_explains_restart_and_keeps_exploration_marks(self):
+        planner = self.make_app()
+        planner.root = object()
+        planner.route = {'progress': ['done', 'skip']}
+        planner._progress_error = Mock(return_value=None)
+        planner.save = Mock()
+        planner.exploration.change('area-1', 'a', True, 'position')
+        with patch('app.messagebox.askyesno', return_value=True) as confirm:
+            planner.reset()
+        self.assertIn('第 1 点', confirm.call_args.args[1])
+        self.assertIn('探索标记不会清除', confirm.call_args.args[1])
+        self.assertEqual(planner.route['progress'], [])
+        planner.save.assert_called_once_with(0)
+        self.assertTrue(planner.exploration.contains_source('area-1', 'a', 'position'))
 
     def test_cancel_and_zero_marks_do_not_change_state(self):
         planner = self.make_app()

@@ -168,7 +168,7 @@ def _template(root, entry, size):
     return _Template(rgb, np.ascontiguousarray(opaque, dtype=np.uint8), 3 * count * error**2)
 
 
-def load_profile(value):
+def load_profile(value, *, viewport_only=False):
     """No defaults: require independently attested native-scale icon body crops."""
     if value is None or value == '':
         return None
@@ -186,7 +186,7 @@ def load_profile(value):
     executable = os.path.normcase(str(_disk_path(executable, '.exe')))
     channels = {}
     box = None
-    for name in ('minimap', 'viewport'):
+    for name in (('viewport',) if viewport_only else ('minimap', 'viewport')):
         entry = data.get(name)
         if entry is None:
             continue
@@ -207,6 +207,8 @@ def load_profile(value):
             raise ValueError('A configured channel needs 1–3 icon templates')
         channels[name] = _Channel(size, tuple(_template(path.parent, item, size) for item in entries))
     if not channels:
+        if viewport_only:
+            return None
         raise ValueError('Configure at least one calibrated channel')
     return _Profile(client_size, title, executable, channels.get('minimap'), channels.get('viewport'), box)
 

@@ -64,23 +64,15 @@ class Canvas:
 
 
 class ThemedHudTest(unittest.TestCase):
-    def test_heading_status_matrix(self):
-        display = getattr(overlay, 'hud_tracking_display', None)
-        self.assertIsNotNone(display, 'HUD needs a shared status/arrow decision')
-        for status, enabled, heading, expires, expected in (
-            ('已定位', False, 0., 11., ('locked', '已定位', False)),
-            ('已定位', True, 0., 11., ('locked', '已定位', True)),
-            ('已定位', True, None, 11., ('locked', '已定位 · 朝向未识别', False)),
-            ('已定位', True, float('nan'), 11., ('locked', '已定位 · 朝向未识别', False)),
-            ('已定位', True, 0., None, ('locked', '已定位 · 朝向未识别', False)),
-            ('已定位', True, 0., 10., ('locked', '已定位 · 朝向未识别', False)),
-            ('定位中 · 请重新校准', True, 0., 11., ('searching', '定位中 · 请重新校准', False)),
-            ('取景已更新 · 正在重新定位', True, 0., 11., ('searching', '取景已更新 · 正在重新定位', False)),
-            ('已暂停 · 请切回游戏', True, 0., 11., ('paused', '已暂停 · 请切回游戏', False)),
-            ('窗口取景暂无新画面', True, 0., 11., ('paused', '窗口取景暂无新画面', False)),
-        ):
-            with self.subTest(status=status, enabled=enabled, heading=heading, expires=expires):
-                self.assertEqual(display(status, enabled, heading, expires, 10.), expected)
+    def test_tracking_lamp_distinguishes_lock_search_and_pause(self):
+        for status, lamp in (('已定位', 'locked'), ('定位中 · 请重新校准', 'searching'),
+                             ('取景已更新 · 正在重新定位', 'searching'), ('窗口取景暂无新画面', 'paused')):
+            self.assertEqual(overlay.hud_tracking_display(status), (lamp, status))
+
+    def test_default_navigation_background_is_more_transparent(self):
+        _, nav = self.navigator()
+        calls = [call.args for call in nav.background.attributes.call_args_list]
+        self.assertIn(('-alpha', .45), calls)
 
     def navigator(self, **settings):
         root = Mock()
@@ -90,7 +82,7 @@ class ThemedHudTest(unittest.TestCase):
         self.enterContext(patch.object(ThemeManager, '_apply_styles'))  # Native ttk only.
         self.enterContext(patch.object(overlay, 'tk', SimpleNamespace(
             Canvas=Canvas, Toplevel=lambda *args, **kw: Mock(winfo_viewable=lambda: False),
-            Button=Mock())))
+            Button=Mock(), Label=Mock())))
         self.enterContext(patch.object(overlay, 'WINDOWS', False))  # Do not register real platform hotkeys.
         self.enterContext(patch.object(overlay, 'threading', SimpleNamespace(Thread=Mock(), Event=Mock())))
         self.enterContext(patch.object(overlay.ImageTk, 'PhotoImage', side_effect=lambda image, master: image))
@@ -118,7 +110,7 @@ class ThemedHudTest(unittest.TestCase):
         _, nav = self.navigator()
         c = nav.canvas
         lights = []
-        for status, text in [('已定位', '已定位 · 朝向未识别'), ('定位中', '定位中'), ('已暂停', '已暂停')]:
+        for status, text in [('已定位', '已定位'), ('定位中', '定位中'), ('已暂停', '已暂停')]:
             with self.subTest(status=status):
                 nav.status = status
                 nav._draw()

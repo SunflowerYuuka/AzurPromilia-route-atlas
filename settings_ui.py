@@ -1,6 +1,8 @@
 import re
 import os
 import queue
+import sys
+from datetime import datetime
 from pathlib import Path
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
@@ -24,21 +26,28 @@ ACTIONS = dict(done='完成', skip='跳过', undo='撤销', interact='切换穿�
 
 _EXIT_CHORDS = frozenset(map(parse_key, EXIT_KEYS))
 _EXIT_HINT = 'F12 和 Ctrl+Shift+Q 已保留用于停止导航'
-_RECORD_HINT = '可直接编辑，或点按「录制」后输入快捷键。'
+_RECORD_HINT = '可直接编辑，或点按「录制」后输入快捷键（支持鼠标侧键 4/5）。'
 _WINDOWS_RESERVATION_HINT = 'Windows 系统保留的组合键可能无法录制或使用。'
 _MODIFIER_KEYS = {'Control_L', 'Control_R', 'Shift_L', 'Shift_R', 'Alt_L', 'Alt_R',
                   'Meta_L', 'Meta_R', 'Super_L', 'Super_R', 'Win_L', 'Win_R', 'ISO_Level3_Shift'}
 _WIN_KEYS = {'Super_L', 'Super_R', 'Win_L', 'Win_R'}
+# Tk on Windows reports the two X buttons as mouse buttons 4 and 5. Buttons 1-3
+# and the wheel are ordinary input and must never become a shortcut.
+_MOUSE_BUTTONS = {4: 'MouseButton4', 5: 'MouseButton5'}
 
 
-def _recorded_key(event, win_held):
+def _modifiers(state, win_held):
     # Tk Win32 uses 0x20000 for Alt (not Mod1, which represents Num Lock).
-    # Its keycode is a virtual key, so Shift+1 still records the digit, not '!'.
-    state = event.state
     alt_mask = 0x20000 if WINDOWS else 0x0008
     mods = [name for mask, name in ((0x4, 'Ctrl'), (alt_mask, 'Alt'), (0x1, 'Shift')) if state & mask]
     if win_held or (not WINDOWS and state & 0x0040):
         mods.append('Win')
+    return mods
+
+
+def _recorded_key(event, win_held):
+    # Its keycode is a virtual key, so Shift+1 still records the digit, not '!'.
+    mods = _modifiers(event.state, win_held)
     if not WINDOWS:
         key = event.keysym.upper()
     elif 0x30 <= event.keycode <= 0x39 or 0x41 <= event.keycode <= 0x5a:
@@ -51,17 +60,42 @@ def _recorded_key(event, win_held):
     return '+'.join([*mods, key])
 
 
+def _recorded_mouse(event, win_held):
+    button = _MOUSE_BUTTONS.get(getattr(event, 'num', None))
+    if button is None:
+        raise ValueError('Unsupported mouse button')
+    return '+'.join([*_modifiers(event.state, win_held), button])
+
+
 def _win_key(event):
     if WINDOWS and event.keycode in (0x5b, 0x5c):
         return event.keycode
     return event.keysym if event.keysym in _WIN_KEYS else None
 
 
+def _report_folder():
+    from tracking_diagnostics import diagnostics_root
+    return diagnostics_root(__file__, frozen=getattr(sys, 'frozen', False),
+                            executable=sys.executable).with_name('logs')
+
+
+def _open_report_folder(parent):
+    title = '打开报告文件夹'
+    try:
+        folder = _report_folder()
+        if WINDOWS and folder.is_dir():
+            os.startfile(str(folder), 'explore')
+            return
+    except OSError:
+        messagebox.showerror(title, '无法打开报告文件夹。', parent=parent)
+        return
+    messagebox.showinfo(title, '报告文件夹尚不可用，请先导出一份定位问题报告。', parent=parent)
+
+
 def _export_position_report(parent):
     title = '导出定位问题报告'
     try:
-        # Neither planner's settings draft nor the full-diagnostics toggle is
-        # involved. Pin the latest ended session before the modal file picker.
+        # Neither the settings draft nor the full-diagnostics toggle is involved.
         from tracking_report import export_report, latest_ended_report
         snapshot = latest_ended_report()
     except (ImportError, OSError, ValueError):
@@ -71,26 +105,29 @@ def _export_position_report(parent):
         messagebox.showinfo(title, '暂无已结束的实机导航会话可导出。请先完成或停止一次实机导航。', parent=parent)
         return
     try:
-        path = filedialog.asksaveasfilename(
-            parent=parent, title=title, initialfile='定位问题报告.json', defaultextension='.json',
-            filetypes=[('JSON 报告', '*.json')], confirmoverwrite=False)
-    except tk.TclError:
-        messagebox.showerror(title, '无法打开保存对话框，未导出报告。', parent=parent)
-        return
-    if not path:
-        messagebox.showinfo(title, '已取消导出，未写入报告。', parent=parent)
-        return
-    try:
-        # The writer creates exclusively; the chooser does not offer an
-        # overwrite prompt because even a destination race cannot overwrite.
-        export_report(snapshot, path)
-    except FileExistsError:
-        messagebox.showerror(title, '目标文件已存在，未覆盖。请重新导出并选择新文件名。', parent=parent)
+        from tracking_diagnostics import _plain_diagnostic_path
+        folder = _report_folder()
+        if not _plain_diagnostic_path(folder):
+            raise OSError('Report directory must not be redirected')
+        folder.mkdir(exist_ok=True)
+        if not _plain_diagnostic_path(folder):
+            raise OSError('Report directory must not be redirected')
+        stem = datetime.now().strftime('定位问题报告-%Y%m%d-%H%M%S')
+        for number in range(1, 100):
+            suffix = '' if number == 1 else f'-{number}'
+            path = folder / f'{stem}{suffix}.json'
+            try:
+                export_report(snapshot, path)  # Exclusive create; never overwrites.
+            except FileExistsError:
+                continue
+            break
+        else:
+            raise OSError('No free report name')
     except (OSError, ValueError):
-        messagebox.showerror(title, '不能写入定位问题报告。所选位置可能留有不完整文件，请勿分享。'
-                             '请检查目录是否可写，或另选保存位置。', parent=parent)
+        messagebox.showerror(title, '不能写入软件目录下的 logs。请检查目录是否可写；若有不完整文件，请勿分享。',
+                             parent=parent)
     else:
-        messagebox.showinfo(title, '已导出脱敏报告到所选位置，不会自动上传。', parent=parent)
+        messagebox.showinfo(title, f'已导出脱敏报告到 logs：{path.name}，不会自动上传。', parent=parent)
 
 
 def _format_diagnostics_error(error):
@@ -142,14 +179,11 @@ def validate_draft(data):
 
     return dict(theme=theme_for(data['theme']).id, opacity=opacity, geometry=geometry,
                 roi=roi, roi_auto=data['roi_auto'], game_title=data['game_title'], capture_mode=mode,
-                show_character_heading=data['show_character_heading'], keys=keys,
-                show_minimap_preview=data.get('show_minimap_preview', True) is True,
+                keys=keys,
                 rare_kibo_enabled=data['rare_kibo_enabled'], rare_kibo_wav=data['rare_kibo_wav'],
                 record_diagnostics=data.get('record_diagnostics', False),
                 diagnostic_screenshots=data.get('diagnostic_screenshots', True),
                 diagnostic_coordinates=data.get('diagnostic_coordinates', True),
-                experimental_boss=data.get('experimental_boss', False) is True,
-                experimental_egg=data.get('experimental_egg', False) is True,
                 experimental_coarse=data.get('experimental_coarse', False) is True,
                 experimental_recovery=data.get('experimental_recovery', False) is True,
                 experimental_continuous=data.get('experimental_continuous', False) is True)
@@ -157,12 +191,14 @@ def validate_draft(data):
 
 def save_fields(settings, fields, save):
     """Stage only our fields for the existing no-argument, atomic save callback."""
-    previous = {key: settings[key] for key in fields if key in settings}
+    touched = fields.keys() | {'show_minimap_preview'}
+    previous = {key: settings[key] for key in touched if key in settings}
     settings.update(fields, keys={**settings.get('keys', {}), **fields['keys']})
+    settings.pop('show_minimap_preview', None)
     try:
         save()
     except Exception:
-        for key in fields:
+        for key in touched:
             if key in previous:
                 settings[key] = previous[key]
             else:
@@ -205,7 +241,7 @@ def configure(parent, settings, save) -> tk.Toplevel:
         return var
 
     appearance = pages[APPEARANCE]
-    field(appearance, 5, 'opacity', '底图不透明度（0.08–1）', settings.get('opacity', .66))
+    field(appearance, 5, 'opacity', '底图不透明度（0.08–1）', settings.get('opacity', .45))
     field(appearance, 6, 'geometry', '悬浮窗 宽x高+左+上', settings.get('geometry', '360x300+350+70'))
     ttk.Label(appearance, text='主题会立即预览；保存后记住选择。', style='Muted.TLabel').grid(
         row=0, columnspan=2, sticky='w', pady=(0, 6))
@@ -230,9 +266,6 @@ def configure(parent, settings, save) -> tk.Toplevel:
 
     auto.trace_add('write', update_scale_hint)
     update_scale_hint()
-    show_heading = flag('show_character_heading', settings.get('show_character_heading') is True)
-    ttk.Checkbutton(positioning, text='使用固定角色位置图标',
-                    variable=show_heading).grid(row=3, columnspan=2, sticky='w', pady=(8, 0))
     ttk.Label(positioning, text='位置可信时显示固定图标，不识别或显示角色朝向。',
               style='Muted.TLabel', wraplength=430).grid(row=4, columnspan=2, sticky='w')
 
@@ -245,9 +278,6 @@ def configure(parent, settings, save) -> tk.Toplevel:
                                       '若无法可靠监测前台切换，自动到达确认会停用；稀有奇波提示音仅在兼容模式提供。'),
               style='Muted.TLabel', wraplength=430).grid(row=7, columnspan=2, sticky='w')
 
-    preview = flag('show_minimap_preview', settings.get('show_minimap_preview', True) is True)
-    ttk.Checkbutton(positioning, text='显示游戏小地图中心预览', variable=preview).grid(
-        row=8, columnspan=2, sticky='w', pady=(6, 0))
 
     shortcuts = pages[SHORTCUTS]
     keys = settings.get('keys', {})
@@ -280,6 +310,28 @@ def configure(parent, settings, save) -> tk.Toplevel:
         button.configure(text='等待按键')
         record_status.configure(text=f'录制「{ACTIONS[action]}」：按下快捷键，Esc 取消。')
 
+    def commit_candidate(action, candidate):
+        try:
+            chord = parse_key(candidate)
+        except ValueError:
+            record_status.configure(text='不支持此按键。请使用 F1–F24、字母、主键盘数字或鼠标侧键，可搭配修饰键。')
+            return
+        if action != 'close' and chord in _EXIT_CHORDS:
+            record_status.configure(text=_EXIT_HINT + '，请改按其他组合。')
+            return
+        for other in ACTIONS:
+            if other == action:
+                continue
+            try:
+                other_chord = parse_key(values[other].get())
+            except ValueError:
+                continue  # Do not overwrite an unrelated manual edit; Save still validates it.
+            if chord == other_chord:
+                record_status.configure(text=f'与「{ACTIONS[other]}」的快捷键冲突，请改按其他组合。')
+                return
+        values[action].set(candidate)
+        finish_recording('快捷键已录制，保存后生效。')
+
     def capture_key(event, action):
         nonlocal escape_held
         if recording != action or win.focus_get() is not event.widget:
@@ -294,25 +346,23 @@ def configure(parent, settings, save) -> tk.Toplevel:
         elif event.keysym not in _MODIFIER_KEYS:
             try:
                 candidate = _recorded_key(event, win_held)
-                chord = parse_key(candidate)
             except ValueError:
-                record_status.configure(text='不支持此按键。请使用 F1–F24、字母或主键盘数字，可搭配修饰键。')
+                record_status.configure(text='不支持此按键。请使用 F1–F24、字母、主键盘数字或鼠标侧键，可搭配修饰键。')
                 return 'break'
-            if action != 'close' and chord in _EXIT_CHORDS:
-                record_status.configure(text=_EXIT_HINT + '，请改按其他组合。')
-                return 'break'
-            for other in ACTIONS:
-                if other == action:
-                    continue
-                try:
-                    other_chord = parse_key(values[other].get())
-                except ValueError:
-                    continue  # Do not overwrite an unrelated manual edit; Save still validates it.
-                if chord == other_chord:
-                    record_status.configure(text=f'与「{ACTIONS[other]}」的快捷键冲突，请改按其他组合。')
-                    return 'break'
-            values[action].set(candidate)
-            finish_recording('快捷键已录制，保存后生效。')
+            commit_candidate(action, candidate)
+        return 'break'
+
+    def capture_mouse(event, action=None):
+        action = recording if action is None else action
+        if recording is None or action != recording or win.focus_get() is not record_buttons[action]:
+            return None
+        try:
+            candidate = _recorded_mouse(event, win_held)
+        except ValueError:
+            # Left/right/middle clicks and wheel keep their normal behaviour
+            # and leave recording armed.
+            return None
+        commit_candidate(action, candidate)
         return 'break'
 
     def release_key(event, action):
@@ -333,11 +383,15 @@ def configure(parent, settings, save) -> tk.Toplevel:
         button = record_buttons[action] = ttk.Button(
             shortcuts, text='录制', width=10, command=lambda action=action: start_recording(action))
         button.grid(row=row, column=2, sticky='w', padx=(8, 0))
-        # Capture only on the focused recording button, before widget class
-        # shortcuts run. No application-wide or OS keyboard listener is needed.
+        # Keyboard events land on the focused widget, so bind those per button.
+        # Mouse events land under the pointer; the dialog-level binding below
+        # accepts side buttons whenever the recording button still holds focus.
         button.bind('<KeyPress>', lambda event, action=action: capture_key(event, action))
         button.bind('<KeyRelease>', lambda event, action=action: release_key(event, action))
+        button.bind('<ButtonPress>', lambda event, action=action: capture_mouse(event, action))
         button.bind('<FocusOut>', lambda event, action=action: lose_record_focus(action))
+
+    win.bind('<ButtonPress>', lambda event: capture_mouse(event), add='+')
 
     sounds = pages[SOUNDS]
     rare_enabled = flag('rare_kibo_enabled', settings.get('rare_kibo_enabled') is True)
@@ -363,15 +417,17 @@ def configure(parent, settings, save) -> tk.Toplevel:
 
     developer = pages[DEVELOPER]
     ttk.Button(developer, text='导出定位问题报告', command=lambda: _export_position_report(win)).grid(
-        row=0, column=0, columnspan=2, sticky='w')
-    ttk.Label(developer, text='导出最近一次已结束的实机导航的脱敏摘要（不含录像回放），无需事先开启诊断。只保存到你选择的位置，不会自动上传。',
+        row=0, column=0, sticky='w')
+    ttk.Button(developer, text='打开报告文件夹', command=lambda: _open_report_folder(win)).grid(
+        row=0, column=1, sticky='w', padx=(8, 0))
+    ttk.Label(developer, text='点击导出后，自动将最近一次已结束的实机导航脱敏摘要保存到软件目录下的 logs。无需事先开启诊断，不会自动上传。',
               style='Muted.TLabel', wraplength=440).grid(row=1, column=0, columnspan=2, sticky='w', pady=(4, 10))
     for row, key, label in ((2, 'record_diagnostics', '记录定位诊断（实验开关开启时自动记录）'),
                             (3, 'diagnostic_screenshots', '保存关键事件小地图裁图'),
                             (4, 'diagnostic_coordinates', '保存候选与可信坐标（分开标注）')):
         var = flag(key, settings.get(key, key != 'record_diagnostics') is True)
         ttk.Checkbutton(developer, text=label, variable=var).grid(row=row, column=0, columnspan=2, sticky='w', pady=2)
-    ttk.Label(developer, text='详细诊断仅存本机，达到上限即停止；可包含小地图裁图和坐标，请勿直接公开原始日志。',
+    ttk.Label(developer, text='详细诊断仅存本机，名额满时保留已有日志并停止新记录；可包含小地图裁图和坐标，请勿直接公开原始日志。',
               style='Muted.TLabel', wraplength=440).grid(row=5, column=0, columnspan=2, sticky='w', pady=(4, 6))
     diagnostics_status = ttk.Label(developer, text=settings.get('_diagnostics_filename', '当前会话尚无日志'),
                                    wraplength=440)
@@ -381,6 +437,8 @@ def configure(parent, settings, save) -> tk.Toplevel:
     status_after_id = [None]
 
     def refresh_diagnostics_status():
+        if settings.get('_diagnostics_migration_failed'):
+            diagnostics_status.configure(text='部分旧定位诊断未导入；旧数据未改动。可打开日志目录检查。')
         errors = settings.get('_diagnostics_errors')
         error = None
         if errors is not None:
@@ -437,11 +495,9 @@ def configure(parent, settings, save) -> tk.Toplevel:
     notebook.bind('<<NotebookTabChanged>>', on_tab_changed)
     status_after_id[0] = win.after(0, poll_diagnostics_status)
     for row, key, label, available in (
-            (8, 'experimental_boss', '实验：Boss 遮罩（缺少参考模板，当前不可用）', False),
-            (9, 'experimental_egg', '实验：闪烁蛋遮罩（缺少参考模板和配对动量证据，当前不可用）', False),
-            (10, 'experimental_coarse', '实验：失锁后粗搜候选（仅快速定位，默认关闭）', True),
-            (11, 'experimental_recovery', '实验：小地图覆盖干扰复核（实机快速定位，默认关闭）', True),
-            (12, 'experimental_continuous', '实验：局部地形主定位（实机快速定位，默认关闭）', True)):
+            (8, 'experimental_coarse', '实验：失锁后粗搜候选（仅快速定位，默认关闭）', True),
+            (9, 'experimental_recovery', '实验：小地图覆盖干扰复核（实机快速定位，默认关闭）', True),
+            (10, 'experimental_continuous', '实验：局部地形主定位（实机快速定位，默认关闭）', True)):
         var = flag(key, available and settings.get(key, False) is True)
         checkbox = ttk.Checkbutton(developer, text=label, variable=var)
         if not available:

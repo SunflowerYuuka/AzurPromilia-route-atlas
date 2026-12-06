@@ -8,11 +8,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-import cv2
 import numpy as np
-
-from experimental_minimap import ExperimentFlags, ExperimentalMasker
-from minimap_evidence import MotionEvidence
 
 
 class InlinePool:
@@ -26,7 +22,7 @@ class InlinePool:
 
 
 class NoMatch:
-    def match(self, *args):
+    def match(self, *args, **kwargs):
         return None
 
 
@@ -34,41 +30,8 @@ def frame(seed):
     return np.random.default_rng(seed).integers(30, 120, (180, 180, 3), np.uint8)
 
 
-def egg_fixture():
-    ref = np.full((19, 15, 3), 70, np.uint8)
-    cv2.ellipse(ref, (7, 9), (5, 8), 0, 0, 360, (248, 227, 168), -1)
-    bright = frame(4)
-    bright[56:75, 35:50] = ref
-    return ref, bright
-
-
-class MaskCompositionTests(unittest.TestCase):
-    def test_strict_experiment_mask_is_intersected_with_color_mask_and_disables_raw(self):
-        from overlay import combine_terrain_masks
-        strict = np.ones((180, 180), np.uint8) * 255
-        strict[44:67, 32:56] = 0
-        color = np.ones((180, 180), np.uint8) * 255
-        color[80:90, 80:90] = 0
-        combined, allow_raw = combine_terrain_masks(strict, color, color_allow_raw=True)
-        self.assertFalse(combined[50, 40])
-        self.assertFalse(combined[85, 85])
-        self.assertFalse(allow_raw)
-
-
-class EggMotionTests(unittest.TestCase):
-    def test_hold_sign_is_positive_for_scene_displacement(self):
-        ref, bright = egg_fixture()
-        masker = ExperimentalMasker(ExperimentFlags(egg=True), egg_reference=ref)
-        masker.update(bright, sample_id='b', captured_at=1., generation=1, terrain_shift=None)
-        obs = masker.update(frame(5), sample_id='c', captured_at=1.2, generation=1,
-                            terrain_shift=MotionEvidence(4, 2, 18, .5))
-        self.assertEqual(obs.outcomes[-1], ('egg', 'held'))
-        self.assertFalse(obs.mask[62, 41])
-        self.assertTrue(obs.mask[62, 33])
-
-
 class ResultScopedDiagnosticsTests(unittest.TestCase):
-    def run_worker(self, frames, tracker=None, *, masker=None, settings=None, writer=None, rotate_at=None):
+    def run_worker(self, frames, tracker=None, *, settings=None, writer=None, rotate_at=None):
         import overlay
         from contextlib import nullcontext
         settings = {'susu_area': 'fixture', 'record_diagnostics': True, **(settings or {})}
@@ -117,8 +80,7 @@ class ResultScopedDiagnosticsTests(unittest.TestCase):
               patch.object(overlay, '_window_frame_current', return_value=True),
               patch('minimap_symbols.load_calibration', return_value=SimpleNamespace(heading=None, heading_configured=False)),
               patch('minimap_symbols.color_terrain_mask', return_value=None),
-              factory,
-              patch('experimental_minimap.ExperimentalMasker', wraps=ExperimentalMasker if masker is None else lambda _: masker)):
+              factory):
             overlay._tracking_worker(settings, shared, stop, Results(maxsize=1), (400, 400))
         return events, outputs
 
@@ -156,7 +118,10 @@ class ResultScopedDiagnosticsTests(unittest.TestCase):
                 ('coarse_candidate', '2', 1.1, 1), ('verify_current', '3', 1.2, 1), ('rejected', '3', 1.2, 1),
             ])
             self.assertTrue(rows[0]['image_file'].endswith('-1.jpg'))
-            self.assertTrue(all('image_file' not in row for row in rows if row['stage'] in {'no_candidate', 'coarse_candidate'}))
+            no_candidate_row = next(row for row in rows if row['stage'] == 'no_candidate')
+            self.assertTrue(no_candidate_row['image_file'].endswith('-1.jpg'),
+                            'async no_candidate must carry its true origin frame')
+            self.assertTrue(all('image_file' not in row for row in rows if row['stage'] == 'coarse_candidate'))
         self.assertEqual([(o.capture_sample_id, o.captured_at) for o in outputs],
                          [('1', 1.), ('2', 1.1), ('3', 1.2)])
         self.assertEqual([(e.stage, e.sample_id) for e, _ in events], [
@@ -167,8 +132,14 @@ class ResultScopedDiagnosticsTests(unittest.TestCase):
             rgb, stamp = inputs[int(event.sample_id) - 1]
             self.assertEqual((event.captured_at, event.generation, event.backend), (stamp, 1, 'window'))
             self.assertIsNone(event.trusted_xy)
-            if event.stage in {'no_candidate', 'coarse_candidate'}:
+            if event.stage == 'coarse_candidate':
                 self.assertIsNone(crop)
+                self.assertIsNone(event.capture_ms)
+            elif event.stage == 'no_candidate':
+                # The search's true origin frame, never the consumer frame.
+                self.assertIsNotNone(crop)
+                self.assertEqual((crop.sample_id, crop.captured_at, crop.generation, crop.backend, crop.rgb),
+                                 (event.sample_id, stamp, 1, 'window', rgb.tobytes()))
                 self.assertIsNone(event.capture_ms)
             else:
                 self.assertEqual((crop.sample_id, crop.captured_at, crop.generation, crop.rgb),
@@ -191,7 +162,10 @@ class ResultScopedDiagnosticsTests(unittest.TestCase):
                 self.assertEqual([(e.sample_id, e.generation, e.backend, crop is None) for e, crop in events
                                   if e.event == 'coarse_candidate'], [('2', 1, backend, True)])
                 self.assertEqual([(e.sample_id, e.generation, e.backend, crop is None) for e, crop in events
-                                  if e.event == 'no_candidate'], [('1', 1, backend, True), ('4', 2, backend, True)])
+                                  if e.event == 'no_candidate'], [('1', 1, backend, False), ('4', 2, backend, False)])
+                for event, crop in ((e, c) for e, c in events if e.event == 'no_candidate'):
+                    self.assertEqual((crop.sample_id, crop.captured_at, crop.generation, crop.backend),
+                                     (event.sample_id, event.captured_at, event.generation, backend))
 
     def test_healthy_no_frame_logs_once_when_throttled_without_using_previous_crop(self):
         from overlay import _open_tracking_diagnostics
@@ -221,7 +195,7 @@ class ResultScopedDiagnosticsTests(unittest.TestCase):
                     class Match(NoMatch):
                         matches = iter([(120., 130.), (120., 130.) if succeeds else None])
 
-                        def match(self, *args):
+                        def match(self, *args, **kwargs):
                             return next(self.matches)
 
                     hit = ((120., 130.), 1., 1)
@@ -268,7 +242,7 @@ class ResultScopedDiagnosticsTests(unittest.TestCase):
         from susu_tracker import FastSusuTracker
 
         class Match(NoMatch):
-            def match(self, *args):
+            def match(self, *args, **kwargs):
                 return (120., 130.)
 
         tracker = FastSusuTracker(Match(), lambda _: ((120., 130.), 1., 2), InlinePool())
@@ -276,18 +250,6 @@ class ResultScopedDiagnosticsTests(unittest.TestCase):
         timeout = [(e.sample_id, e.captured_at, e.generation, e.capture_ms, crop)
                    for e, crop in events if e.event == 'timeout']
         self.assertEqual(timeout, [('2', 1.1, 1, None, None)])
-
-    def test_worker_does_not_use_previous_motion_for_egg_hold(self):
-        from susu_tracker import FastSusuTracker
-        ref, bright = egg_fixture()
-        masker = ExperimentalMasker(ExperimentFlags(egg=True), egg_reference=ref)
-        tracker = FastSusuTracker(NoMatch(), lambda _: (None, 1., 0), InlinePool())
-        tracker.motion = SimpleNamespace(linked=True, evidence=MotionEvidence(4, 2, 18, .5))
-        tracker.last_good = .8
-        tracker.update = lambda *a, **k: (None, False, 0)
-        events, _ = self.run_worker([(bright, 1.), (frame(5), 1.2)], tracker, masker=masker)
-        self.assertEqual([(e.event, e.sample_id, e.source) for e, _ in events],
-                         [('mask_hit', '1', 'egg'), ('rejected', '2', 'egg')])
 
     def test_worker_never_promotes_tracker_lock_outside_map(self):
         from susu_tracker import FastSusuTracker
@@ -310,7 +272,7 @@ class ResultScopedDiagnosticsTests(unittest.TestCase):
         events = []
         session = SimpleNamespace(enabled=True, emit=lambda event, *, crop: events.append((event, crop)))
         for sample_id, trusted, fresh in [('1', False, True), ('2', True, False), ('3', True, True)]:
-            crop = DiagnosticCrop(sample_id, 1., 'replay', None, True, 1, 1, b'abc')
+            crop = DiagnosticCrop(sample_id, 1., '', None, True, 1, 1, b'abc')
             result = overlay.TrackingResult((50., 60.), '', 2, 1., True, 1., 10,
                                             diagnostic=overlay.TrackingDiagnostic('locked', 2., 3.),
                                             diagnostic_crop=crop, capture_sample_id=sample_id)
@@ -323,19 +285,84 @@ class ResultScopedDiagnosticsTests(unittest.TestCase):
     def test_production_header_has_actual_mode_effective_flags_and_no_input_labels(self):
         import overlay
         from tracking_diagnostics import DiagnosticEvent
-        for options, mode in [({}, 'fixed'), ({'capture_mode': overlay.FOREGROUND_COMPAT}, 'foreground_compat'),
-                              ({'video': 'private/replay.mp4'}, 'replay')]:
+        for options, mode in [({}, 'fixed'), ({'capture_mode': overlay.FOREGROUND_COMPAT}, 'foreground_compat')]:
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
                 s = overlay._open_tracking_diagnostics({'_diagnostics_root': tmp, 'record_diagnostics': True,
-                    'experimental_boss': True, 'experimental_egg': True, 'experimental_coarse': True, 'susu_area': 'fixture',
+                    'experimental_coarse': True, 'susu_area': 'fixture',
                     'game_title': 'private title', 'version': 'private address', **options})
                 s.emit(DiagnosticEvent(event='lost', elapsed_ms=1., sample_id='5', captured_at=2.5))
                 s.close(timeout=2)
                 rows = [json.loads(x) for x in next(Path(tmp).rglob('*.jsonl')).read_text().splitlines()]
-                self.assertEqual(rows[0], {'record_type': 'session', 'version': '0.2.5-local12', 'capture_mode': mode,
-                    'flags': {'experimental_boss': False, 'experimental_egg': False, 'experimental_coarse': mode != 'replay',
-                               'experimental_recovery': False, 'experimental_continuous': False}})
+                self.assertEqual(rows[0], {'record_type': 'session', 'version': '0.2.6', 'capture_mode': mode,
+                    'flags': {'experimental_coarse': True,
+                              'experimental_recovery': False, 'experimental_continuous': False}})
                 self.assertEqual((rows[1]['sample_id'], rows[1]['captured_at']), ('5', 2.5))
+
+
+    def test_async_no_candidate_origin_image_is_dropped_after_capture_gap(self):
+        from overlay import _open_tracking_diagnostics
+        from susu_tracker import FastSusuTracker
+        from window_capture import NoNewWindowFrame
+        tracker = FastSusuTracker(NoMatch(), lambda _: (None, 1., 0), InlinePool())
+        with tempfile.TemporaryDirectory() as tmp:
+            writer = _open_tracking_diagnostics({'_diagnostics_root': tmp, 'record_diagnostics': True})
+            try:
+                events, _ = self.run_worker(
+                    [(frame(1), 1.0), NoNewWindowFrame('miss'), (frame(2), 1.2)],
+                    tracker, writer=writer)
+            finally:
+                writer.close(timeout=2)
+        crops = [crop for event, crop in events if event.event == 'no_candidate']
+        self.assertEqual(len(crops), 1)
+        self.assertIsNone(crops[0], 'a capture gap must discard the retained origin frame')
+
+
+class AsyncOriginCropTests(unittest.TestCase):
+    def test_origin_crop_requires_exact_identity(self):
+        import overlay
+        from tracking_diagnostics import DiagnosticCrop
+        crop = DiagnosticCrop('7', 12.5, 'screen', 3, True, 2, 2, bytes([1, 2, 3]) * 4)
+        note = SimpleNamespace(sample='7', captured_at=12.5, generation=3)
+        self.assertIs(crop, overlay._origin_crop((crop,), note, 'screen'))
+        for attr, value in (('sample', '8'), ('captured_at', 12.6), ('generation', 4)):
+            miss = SimpleNamespace(sample='7', captured_at=12.5, generation=3)
+            setattr(miss, attr, value)
+            self.assertIsNone(overlay._origin_crop((crop,), miss, 'screen'))
+        self.assertIsNone(overlay._origin_crop((crop,), note, 'window'))
+
+    def test_origin_crop_expires_and_is_bounded(self):
+        import overlay
+        from tracking_diagnostics import DiagnosticCrop
+        def crop(sample, when):
+            return DiagnosticCrop(sample, when, 'screen', 1, True, 2, 2, bytes([1, 2, 3]) * 4)
+        kept = overlay._prune_origins([crop('1', 1.0), crop('2', 2.5)], 3.01)
+        self.assertEqual([c.sample_id for c in kept], ['2'])
+        kept = overlay._prune_origins([crop(str(i), 1.0) for i in range(10)], 1.0)
+        self.assertEqual([c.sample_id for c in kept], ['7', '8', '9'])
+
+    def test_no_candidate_never_uses_the_current_crop(self):
+        import overlay
+        from experimental_minimap import ExperimentDiagnostic
+        events = []
+        session = SimpleNamespace(emit=lambda event, *, crop: events.append((event, crop)))
+        note = ExperimentDiagnostic('no_candidate', 'no_candidate', 'standard', '5', 1, 2.5)
+        overlay._record_experiment_notes(session, (note,), '5', 2.5, 'screen', 1, 1.0,
+                                         object(), origins=())
+        self.assertEqual(len(events), 1)
+        self.assertIsNone(events[0][1], 'no_candidate must not attach the consumer frame')
+
+    def test_no_candidate_uses_the_retained_origin_instead(self):
+        import overlay
+        from experimental_minimap import ExperimentDiagnostic
+        from tracking_diagnostics import DiagnosticCrop
+        events = []
+        session = SimpleNamespace(emit=lambda event, *, crop: events.append((event, crop)))
+        origin = DiagnosticCrop('5', 2.5, 'screen', 1, True, 2, 2, bytes([9]) * 12)
+        note = ExperimentDiagnostic('no_candidate', 'no_candidate', 'standard', '5', 1, 2.5)
+        overlay._record_experiment_notes(session, (note,), '6', 2.7, 'screen', 1, None,
+                                         object(), origins=(origin,))
+        self.assertEqual(len(events), 1)
+        self.assertIs(events[0][1], origin)
 
 
 if __name__ == '__main__':

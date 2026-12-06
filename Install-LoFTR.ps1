@@ -3,10 +3,30 @@
 [CmdletBinding()]
 param([string]$MirrorUrl, [string]$InstallRoot, [switch]$DryRun, [switch]$NoPrompt,
       [ValidateSet('cpu','cuda')][string]$Device,
-      [ValidateSet('official','hf-mirror','official-then-hf-mirror','cvut','official-then-cvut')][string]$CheckpointSource = 'official',
-      [ValidateSet('official','tuna','ustc','nju','official-then-tuna','official-then-ustc','official-then-nju')][string]$PythonSource = 'official')
+      [switch]$PreferMirror, [switch]$NoMirror, [string]$Proxy,
+      [ValidateSet('official','hf-mirror','official-then-hf-mirror','cvut','official-then-cvut','auto')][string]$CheckpointSource = 'official',
+      [ValidateSet('official','tuna','ustc','nju','official-then-tuna','official-then-ustc','official-then-nju','auto')][string]$PythonSource = 'official')
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
+$script:ProxyUrl = ''
+$script:ProxyRestore = $null
+$script:SampleBytes = 64KB
+$script:SampleWorkers = 3
+# Domestic mirrors must never be tunnelled through an overseas proxy: the user's
+# proxy exists for the foreign origins, and a round trip through it only slows a
+# mirror down. This list is an exact allowlist (case-insensitive, HTTPS/443 only):
+# lookalikes such as mirrors.aliyun.com.evil.example stay proxied.
+$script:DomesticHosts = @(
+    'mirrors.tuna.tsinghua.edu.cn',
+    'pypi.tuna.tsinghua.edu.cn',
+    'mirrors.ustc.edu.cn',
+    'mirrors.nju.edu.cn',
+    'mirrors.aliyun.com',
+    'repo.huaweicloud.com',
+    'mirror.sjtu.edu.cn',
+    's3.jcloud.sjtu.edu.cn'
+)
+$script:ProbeTimeoutMs = 8000
 
 function Assert-Part([string]$Part) {
     if (!$Part -or $Part -in '.', '..' -or $Part -match '[<>:"/\\|?*\x00-\x1f]|[. ]$|^(CON|NUL|AUX|PRN|CONIN\$|CONOUT\$|(COM|LPT)[0-9\u00b9\u00b2\u00b3]) *(\.|$)') {
@@ -73,6 +93,247 @@ function Get-PythonUrls($Item, [string]$Source) {
         "https://$site/python/3.12.10/python-3.12.10-amd64.zip"
     }
 }
+function Get-PythonMirrors($Item) {
+    # Preset HTTPS mirrors serve the identical locked filename; the digest decides trust.
+    $path = $Item.url.Replace('https://www.python.org/ftp/', '')
+    @(
+        [pscustomobject]@{ name = 'TUNA'; url = 'https://mirrors.tuna.tsinghua.edu.cn/' + $path },
+        [pscustomobject]@{ name = 'USTC'; url = 'https://mirrors.ustc.edu.cn/' + $path },
+        [pscustomobject]@{ name = 'NJU'; url = 'https://mirrors.nju.edu.cn/' + $path }
+    )
+}
+function Get-ProxyUrl([string]$Value) {
+    if (!$Value) { return '' }
+    $text = $Value.Trim().Trim('"')
+    if (!$text) { return '' }
+    if ($text -notmatch '^[A-Za-z][A-Za-z0-9+.-]*://') { $text = 'http://' + $text }
+    if ($text -notmatch '^(?<scheme>https?)://(?:\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?):(?<port>[0-9]{1,5})/?$') {
+        throw 'Use http://host:port without credentials, path, query or fragment.'
+    }
+    if ($Matches['scheme'] -ne 'http') {
+        # Windows PowerShell 5.1 cannot negotiate TLS with the proxy itself, so a
+        # later stage would fail with a misleading network error. Reject it here.
+        throw 'Windows PowerShell 5.1 cannot use a TLS proxy; enter http://host:port (HTTPS still tunnels through it).'
+    }
+    $port = [int]$Matches['port']
+    if ($port -lt 1 -or $port -gt 65535) { throw 'Proxy port must be between 1 and 65535.' }
+    return $text.TrimEnd('/')
+}
+function Test-DomesticHost([string]$Url) {
+    # The one routing decision: this exact allowlist, over HTTPS on 443, may skip
+    # the tunnel. Everything else - including a mirror's lookalike domain and
+    # hf-mirror.com - uses the user's proxy when one was chosen.
+    if (!$Url -or $Url -match '[\s\\@?#]') { return $false }
+    $uri = $null
+    if (![Uri]::TryCreate($Url, [UriKind]::Absolute, [ref]$uri)) { return $false }
+    if ($uri.Scheme -ne 'https' -or $uri.Port -ne 443 -or !$uri.Host -or $uri.UserInfo) { return $false }
+    $hostName = $uri.Host.ToLowerInvariant()
+    foreach ($name in $script:DomesticHosts) {
+        if ($hostName -ceq $name) { return $true }
+    }
+    return $false
+}
+function Get-RoutedNoProxy {
+    # Keep the user's own bypass entries, then append the exact domestic hosts so
+    # the Python helper routes each hop the same way this script does. A bare '*'
+    # is dropped: it would silently send every overseas download direct and defeat
+    # the proxy the user just chose for this install.
+    $entries = New-Object System.Collections.ArrayList
+    $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    $droppedWildcard = $false
+    $existing = [string]$script:ProxyRestore['NO_PROXY']
+    foreach ($entry in $existing.Split(',')) {
+        $item = $entry.Trim()
+        if (!$item) { continue }
+        if ($item -eq '*') { $droppedWildcard = $true; continue }
+        if ($seen.Add($item)) { [void]$entries.Add($item) }
+    }
+    foreach ($name in $script:DomesticHosts) {
+        if ($seen.Add($name)) { [void]$entries.Add($name) }
+    }
+    if ($droppedWildcard) {
+        Write-Host '注意：原 NO_PROXY 中的 “*” 会绕过本次选择的代理，已忽略；其余 NO_PROXY 条目保留。'
+    }
+    return ($entries -join ',')
+}
+function Set-ProxyEnvironment {
+    # Process (and therefore child-process) environment only; never user or machine scope.
+    if ($null -ne $script:ProxyRestore) { return }
+    $script:ProxyRestore = @{}
+    foreach ($name in 'HTTP_PROXY','HTTPS_PROXY','ALL_PROXY','NO_PROXY','no_proxy') {
+        $script:ProxyRestore[$name] = [Environment]::GetEnvironmentVariable($name,'Process')
+    }
+    if ($script:ProxyUrl) {
+        foreach ($name in 'HTTP_PROXY','HTTPS_PROXY','ALL_PROXY') { [Environment]::SetEnvironmentVariable($name,$script:ProxyUrl,'Process') }
+        # NO_PROXY carries the exact domestic allowlist; the proxy still serves
+        # every other host, so no unknown origin becomes direct by accident.
+        $noProxy = Get-RoutedNoProxy
+        [Environment]::SetEnvironmentVariable('NO_PROXY',$noProxy,'Process')
+        [Environment]::SetEnvironmentVariable('no_proxy',$noProxy,'Process')
+    } else {
+        # Direct mode: clear inherited proxies but leave the user's bypass rules alone.
+        foreach ($name in 'HTTP_PROXY','HTTPS_PROXY','ALL_PROXY','no_proxy') { [Environment]::SetEnvironmentVariable($name,$null,'Process') }
+        [Environment]::SetEnvironmentVariable('NO_PROXY',$script:ProxyRestore['NO_PROXY'],'Process')
+    }
+}
+function Restore-ProxyEnvironment {
+    if ($null -eq $script:ProxyRestore) { return }
+    foreach ($name in $script:ProxyRestore.Keys) {
+        [Environment]::SetEnvironmentVariable($name,$script:ProxyRestore[$name],'Process')
+    }
+    $script:ProxyRestore = $null
+}
+function Set-RequestProxy($Request, [string]$Url) {
+    if ($script:ProxyUrl -and !(Test-DomesticHost $Url)) {
+        $Request.Proxy = [Net.WebProxy]::new([Uri]$script:ProxyUrl)
+    } else {
+        # An empty proxy forbids the inherited system proxy. A domestic mirror is
+        # reachable directly; a direct-mode install never uses any proxy at all.
+        $Request.Proxy = [Net.GlobalProxySelection]::GetEmptyWebProxy()
+    }
+}
+function Test-ProbeUrl([string]$Url) {
+    # A probe may only reach a preset HTTPS origin: no credentials, no other port,
+    # no query or fragment. Downloads accept exactly the same shape, so a route
+    # the probe measured is a route the download would actually use.
+    if (!$Url -or $Url -match '[\s\\@?#]') { return $false }
+    $uri = $null
+    if (![Uri]::TryCreate($Url, [UriKind]::Absolute, [ref]$uri)) { return $false }
+    return ($uri.Scheme -eq 'https' -and $uri.Port -eq 443 -and $uri.Host -and !$uri.UserInfo)
+}
+function New-ProbeClient([string]$Url, [switch]$Direct) {
+    # One policy for every probe: this installer's own routing decision (never the
+    # inherited system proxy) and no redirect following, so a probe measures the
+    # exact origin the downloader would accept.
+    Add-Type -AssemblyName System.Net.Http
+    $handler = New-Object Net.Http.HttpClientHandler
+    $handler.AllowAutoRedirect = $false
+    if (!$Direct -and $script:ProxyUrl -and !(Test-DomesticHost $Url)) {
+        $handler.Proxy = [Net.WebProxy]::new([Uri]$script:ProxyUrl)
+        $handler.UseProxy = $true
+    } else {
+        $handler.UseProxy = $false
+    }
+    $client = New-Object Net.Http.HttpClient($handler)
+    $client.Timeout = [TimeSpan]::FromMilliseconds([int]$script:ProbeTimeoutMs)
+    return [pscustomobject]@{ Client = $client; Handler = $handler }
+}
+function Get-ProbeSamples($Candidates) {
+    # Bounded batches; every request has one deadline for connect, headers and body.
+    # Redirects are never followed here, exactly as the downloader refuses them, so
+    # a redirecting mirror scores zero instead of measuring someone else's route.
+    $items = @($Candidates)
+    if (!$items.Count) { return @() }
+    $timeout = [int]$script:ProbeTimeoutMs
+    $clients = @{}
+    $samples = New-Object System.Collections.ArrayList
+    $batch = New-Object System.Collections.ArrayList
+    try {
+        for ($i = 0; $i -lt $items.Count; $i++) {
+            [void]$batch.Add($items[$i])
+            if ($batch.Count -lt $script:SampleWorkers -and $i -lt $items.Count - 1) { continue }
+            $entries = New-Object System.Collections.ArrayList
+            foreach ($candidate in $batch) {
+                $entry = [pscustomobject]@{ candidate = $candidate; request = $null; cts = $null
+                                            task = $null; ok = $false; bytes = 0; seconds = 0.0; speed = 0.0 }
+                if (Test-ProbeUrl $candidate.url) {
+                    $cts = New-Object Threading.CancellationTokenSource
+                    $cts.CancelAfter($timeout)
+                    $request = New-Object Net.Http.HttpRequestMessage([Net.Http.HttpMethod]::Get, [Uri]$candidate.url)
+                    $request.Headers.Range = New-Object Net.Http.Headers.RangeHeaderValue(0, ([int]$script:SampleBytes - 1))
+                    $entry.request = $request
+                    $entry.cts = $cts
+                    $route = if (Test-DomesticHost $candidate.url) { 'direct' } else { 'other' }
+                    if (!$clients.ContainsKey($route)) { $clients[$route] = New-ProbeClient $candidate.url }
+                    $entry.task = $clients[$route].Client.SendAsync($request, [Net.Http.HttpCompletionOption]::ResponseHeadersRead, $cts.Token)
+                }
+                [void]$entries.Add($entry)
+            }
+            try {
+                $tasks = @($entries | Where-Object { $_.task } | ForEach-Object { $_.task })
+                # A refused connection faults its task; that candidate simply scores zero.
+                if ($tasks.Count) { try { [void][Threading.Tasks.Task]::WaitAll($tasks, $timeout) } catch { } }
+                foreach ($entry in $entries) {
+                    if (!$entry.task -or $entry.task.Status -ne [Threading.Tasks.TaskStatus]::RanToCompletion) { continue }
+                    $response = $null; $stream = $null
+                    try {
+                        $response = $entry.task.Result
+                        if (!$response.IsSuccessStatusCode) { continue }
+                        $stream = $response.Content.ReadAsStreamAsync().Result
+                        $buffer = New-Object byte[] ([int]$script:SampleBytes)
+                        $timer = [Diagnostics.Stopwatch]::StartNew()
+                        while ($entry.bytes -lt $buffer.Length) {
+                            $remaining = $timeout - $timer.ElapsedMilliseconds
+                            if ($remaining -le 0) { break }
+                            $readTask = $stream.ReadAsync($buffer, $entry.bytes, $buffer.Length - $entry.bytes)
+                            if (!$readTask.Wait([int]$remaining)) { break }
+                            $n = $readTask.Result
+                            if ($n -le 0) { break }
+                            $entry.bytes += $n
+                        }
+                        $timer.Stop()
+                        if ($entry.bytes -gt 0) {
+                            $entry.ok = $true
+                            $entry.seconds = $timer.Elapsed.TotalSeconds
+                            $entry.speed = $entry.bytes / [Math]::Max(0.001, $entry.seconds)
+                        }
+                    } catch {
+                    } finally {
+                        if ($stream) { $stream.Dispose() }
+                        if ($response) { $response.Dispose() }
+                    }
+                }
+            } finally {
+                # Cancel first: a stalled read must not outlive the batch.
+                foreach ($entry in $entries) {
+                    if ($entry.cts) { try { $entry.cts.Cancel() } catch { } }
+                    if ($entry.request) { $entry.request.Dispose() }
+                    if ($entry.cts) { $entry.cts.Dispose() }
+                }
+            }
+            foreach ($entry in $entries) {
+                $candidate = $entry.candidate
+                [void]$samples.Add([pscustomobject]@{ name = $candidate.name; url = $candidate.url; ok = $entry.ok
+                                                     bytes = $entry.bytes; seconds = $entry.seconds; speed = $entry.speed })
+            }
+            $batch.Clear()
+        }
+    } finally {
+        foreach ($pair in $clients.Values) {
+            $pair.Client.CancelPendingRequests()
+            $pair.Client.Dispose()
+            $pair.Handler.Dispose()
+        }
+    }
+    return @($samples)
+}
+function Select-FastestCandidates($Candidates) {
+    $items = @($Candidates)
+    if ($items.Count -le 1) { return $items }
+    Write-Host '正在并发测速可信镜像（每次只读取少量数据，结果不代表完整下载速度）…'
+    $samples = @(Get-ProbeSamples $items)
+    $usable = @($samples | Where-Object { $_.ok -and $_.speed -gt 0 } | Sort-Object speed -Descending)
+    if ($usable.Count) {
+        foreach ($sample in $usable) { Write-Host ('镜像测速 {0}: {1:N0} KiB/s' -f $sample.name, ($sample.speed / 1KB)) }
+    } else {
+        Write-Host '镜像测速均失败，将按预设顺序尝试。'
+    }
+    $ordered = New-Object System.Collections.ArrayList
+    foreach ($sample in $usable) {
+        $match = @($items | Where-Object { $_.url -eq $sample.url } | Select-Object -First 1)
+        if ($match.Count) { [void]$ordered.Add($match[0]) }
+    }
+    foreach ($candidate in $items) {
+        if (!@($ordered | Where-Object { $_.url -eq $candidate.url }).Count) { [void]$ordered.Add($candidate) }
+    }
+    return @($ordered)
+}
+function Confirm-OfficialSource([string]$Kind) {
+    $label = @{ Python = 'Python'; PyPI = 'PyPI 普通依赖'; checkpoint = '模型' }[$Kind]
+    if (!$label) { $label = $Kind }
+    $answer = Read-Choice "没有可用的$label 镜像（或全部失败）；是否改用官方源继续？（y/N）"
+    return $answer -in 'y','Y','yes','YES'
+}
 function Get-Bootstrap($Item, [string]$Cache, [string]$Source) {
     $target = Join-Path $Cache $Item.sha256
     Assert-Path $target
@@ -96,6 +357,37 @@ function Get-Bootstrap($Item, [string]$Cache, [string]$Source) {
             Write-Host 'Python: 已校验并复用完整的部分下载。'
             return $target
         }
+    }
+    if ($Source -eq 'auto') {
+        # Mirror probing happens only after the INSTALL consent, never during planning.
+        foreach ($candidate in @(Select-FastestCandidates @(Get-PythonMirrors $Item))) {
+            Write-Host "Python download: $($candidate.url)"
+            try {
+                Receive-Bootstrap $Item $candidate.url $partial
+                # A mirror that truncates or serves other bytes is unusable: the
+                # size/hash check must move on to the next mirror, not abort.
+                Check-Bootstrap $partial $Item
+            } catch {
+                if ([IO.File]::Exists($partial)) {
+                    Assert-Path $partial
+                    [IO.File]::Move($partial, "$partial-$([Guid]::NewGuid().ToString('N')).corrupt")
+                }
+                Write-Host "Python 镜像不可用（$($_.Exception.Message)），尝试下一个。"
+                continue
+            }
+            Assert-Path $target
+            [IO.File]::Move($partial,$target)
+            return $target
+        }
+        if (Confirm-OfficialSource 'Python') {
+            Write-Host "Python download: $($Item.url)"
+            Receive-Bootstrap $Item $Item.url $partial
+            Check-Bootstrap $partial $Item
+            Assert-Path $target
+            [IO.File]::Move($partial,$target)
+            return $target
+        }
+        throw 'No authorized Python download source; nothing was installed.'
     }
     $urls = @(Get-PythonUrls $Item $Source)
     for ($i = 0; $i -lt $urls.Count; $i++) {
@@ -125,6 +417,7 @@ function Get-Bootstrap($Item, [string]$Cache, [string]$Source) {
 }
 function Receive-Bootstrap($Item, [string]$Url, [string]$partial) {
     $request = [Net.HttpWebRequest]::Create([Uri]$Url)
+    Set-RequestProxy $request $Url
     $request.UserAgent = 'AzurPromilia-LoFTR-Installer/0.2'
     $request.AllowAutoRedirect = $false
     $request.Timeout = 90000
@@ -401,40 +694,71 @@ try {
     }
     Write-Host "Shared verified download cache: $cache"
     Write-Host ("Maximum download: {0:N0} bytes ({1:N2} GiB). Verified downloads are cached for retry." -f $total,($total/1GB))
-    if (!$DryRun -and !$PSBoundParameters.ContainsKey('MirrorUrl')) {
-        Write-Host '普通 PyPI 依赖来源（不影响 Python、PyTorch 或模型来源）：'
-        Write-Host '[1] 官方（默认）  [2] 清华 TUNA  [3] 中科大 USTC  [4] 阿里云  [5] 华为云  [6] 自定义 HTTPS simple URL'
-        $selection = Read-Choice '请选择镜像编号或直接输入 HTTPS simple URL'
-        $MirrorUrl = switch ($selection) {
-            ''  { '' }
-            '1' { '' }
-            '2' { 'https://pypi.tuna.tsinghua.edu.cn/simple/' }
-            '3' { 'https://mirrors.ustc.edu.cn/pypi/simple/' }
-            '4' { 'https://mirrors.aliyun.com/pypi/simple/' }
-            '5' { 'https://repo.huaweicloud.com/repository/pypi/simple/' }
-            '6' { Read-Choice '输入自定义 HTTPS simple URL（回车使用官方）' }
-            default { $selection }
+    # Every question below runs before any network request. No prompt is skipped silently.
+    $autoMirror = $false
+    if ($DryRun) {
+        $autoMirror = [bool]$PreferMirror -and !$NoMirror
+    } elseif ($PSBoundParameters.ContainsKey('PreferMirror') -or $NoMirror) {
+        $autoMirror = [bool]$PreferMirror -and !$NoMirror
+    } else {
+        Write-Host '下载来源：'
+        Write-Host '[1/Enter] 优先使用镜像（自动测速；无可用镜像或失败后再询问是否改用官方源）'
+        Write-Host '[2] 仅使用官方源直连（不访问第三方镜像）'
+        $choice = Read-Choice '是否优先使用镜像'
+        if ($choice -in '','1','y','yes') { $autoMirror = $true }
+        elseif ($choice -in '2','n','no') { $autoMirror = $false }
+        else { Write-Host 'Cancelled; no changes.'; exit 0 }
+    }
+    if (!$autoMirror) {
+        # "Official only" must mean exactly that; a conflicting switch would
+        # otherwise silently keep reaching third-party mirrors.
+        if ($PSBoundParameters.ContainsKey('MirrorUrl') -and $MirrorUrl) {
+            throw '仅官方源模式不能同时使用 -MirrorUrl；请去掉该参数，或选择优先使用镜像。'
+        }
+        if ($PythonSource -eq 'auto') {
+            throw '仅官方源模式不能使用 -PythonSource auto；请改为 official 或选择优先使用镜像。'
+        }
+        if ($CheckpointSource -eq 'auto') {
+            throw '仅官方源模式不能使用 -CheckpointSource auto；请改为 official 或选择优先使用镜像。'
         }
     }
+    $proxyUrl = ''
+    if ($PSBoundParameters.ContainsKey('Proxy')) {
+        $proxyUrl = Get-ProxyUrl $Proxy
+    } elseif (!$DryRun) {
+        Write-Host '本次安装专用代理：只设置本进程及其子进程的环境变量，不修改系统设置，也不写入日志。HTTP 代理会以 CONNECT 隧道承载 HTTPS 下载。'
+        while ($true) {
+            $answer = Read-Choice '代理地址 http://host:port（回车强制直连，q 取消安装）'
+            if ($answer -in 'q','Q') { Write-Host 'Cancelled; no changes.'; exit 0 }
+            if (!$answer) { break }
+            try { $proxyUrl = Get-ProxyUrl $answer; break }
+            catch { Write-Host "代理格式无效：$($_.Exception.Message) 请重输，或回车直连。" }
+        }
+    }
+    $script:ProxyUrl = $proxyUrl
+
+    if ($autoMirror) {
+        if (!$PSBoundParameters.ContainsKey('PythonSource')) { $PythonSource = 'auto' }
+        if (!$PSBoundParameters.ContainsKey('CheckpointSource')) { $CheckpointSource = 'auto' }
+        if (!$PSBoundParameters.ContainsKey('MirrorUrl')) { $MirrorUrl = '' }
+        Write-Host '镜像模式：自动测速。Python、普通 PyPI 包和模型各自使用预设 HTTPS 镜像列表；候选失败后才询问是否改用官方源。'
+    } else {
+        if (!$PSBoundParameters.ContainsKey('PythonSource')) { $PythonSource = 'official' }
+        if (!$PSBoundParameters.ContainsKey('CheckpointSource')) { $CheckpointSource = 'official' }
+        if (!$PSBoundParameters.ContainsKey('MirrorUrl')) { $MirrorUrl = '' }
+        Write-Host '来源：仅官方源直连（不使用第三方镜像）。'
+    }
+    $mirrorMode = if ($autoMirror) { 'auto' } else { 'official' }
     $mirror = Get-Mirror $MirrorUrl
-    if ($mirror) { Write-Host "Ordinary PyPI wheels ONLY use $mirror. Python and checkpoint sources are independent; PyTorch uses its fixed official source." }
+    if ($mirror) { Write-Host "Ordinary PyPI wheels use $mirror（显式 -MirrorUrl 只覆盖普通 PyPI 包；PyTorch 仍用锁定的官方地址）。" }
     if ($checkpointAvailable -or $localCheckpoint) {
         Write-Host '模型使用已验证的本地文件；如果文件在安装前变化或丢失，将使用以下网络来源重新校验下载。'
-    } elseif (!$DryRun -and !$PSBoundParameters.ContainsKey('CheckpointSource')) {
-        Write-Host '模型下载来源（独立于 PyPI 镜像；版本、大小及 SHA256 不变）'
-        Write-Host '[1/Enter] 官方 Hugging Face  [2] HF-Mirror 备用入口（可能跳回官方）  [3] 官方连接失败时才尝试 HF-Mirror'
-        Write-Host '[4] CVUT 独立镜像  [5] 官方连接失败时才尝试 CVUT（需要备用来源时建议）'
-        $choice = Read-Choice '请选择模型来源（1-5，其他输入取消）'
-        if (!$choice -or $choice -eq '1') { $CheckpointSource = 'official' }
-        elseif ($choice -eq '2') { $CheckpointSource = 'hf-mirror' }
-        elseif ($choice -eq '3') { $CheckpointSource = 'official-then-hf-mirror' }
-        elseif ($choice -eq '4') { $CheckpointSource = 'cvut' }
-        elseif ($choice -eq '5') { $CheckpointSource = 'official-then-cvut' }
-        else { Write-Host 'Cancelled; no changes.'; exit 0 }
     }
     $CheckpointSource = $CheckpointSource.ToLowerInvariant()
     Write-Host "Checkpoint source: $CheckpointSource"
-    if ($CheckpointSource -in 'cvut','official-then-cvut') {
+    if ($CheckpointSource -eq 'auto') {
+        Write-Host '模型镜像：HF-Mirror / CVUT（自动测速；无候选或全部失败时再询问官方源）。'
+    } elseif ($CheckpointSource -in 'cvut','official-then-cvut') {
         Write-Host '独立模型镜像：https://cmp.felk.cvut.cz/~mishkdmy/models/loftr_outdoor.ckpt'
     } elseif ($CheckpointSource -ne 'official') {
         $checkpoint = @($lock.artifacts | Where-Object source -eq 'checkpoint')
@@ -443,16 +767,13 @@ try {
     }
     if ($pythonAvailable) {
         Write-Host 'Python 完整缓存已校验，将优先复用，无需下载。'
-    } elseif (!$DryRun -and !$PSBoundParameters.ContainsKey('PythonSource')) {
-        Write-Host 'Python 3.12.10 Windows x64 完整 ZIP 来源（不影响 PyPI、PyTorch 或模型）'
-        Write-Host '[1/Enter] 仅官方  [2] 清华 TUNA  [3] 中科大 USTC  [4] 南京大学 NJU'
-        Write-Host '官方网络失败时才换镜像：[5] 清华  [6] 中科大  [7] 南京大学'
-        $choice = Read-Choice '请选择 Python 来源（1-7，其他输入取消）'
-        if ($choice -and $choice -notmatch '^[1-7]$') { Write-Host 'Cancelled; no changes.'; exit 0 }
-        if ($choice) { $PythonSource = @('official','tuna','ustc','nju','official-then-tuna','official-then-ustc','official-then-nju')[[int]$choice - 1] }
     }
     $PythonSource = $PythonSource.ToLowerInvariant()
-    Write-Host "Python source: $PythonSource | $( (Get-PythonUrls $py[0] $PythonSource) -join ' -> ' )"
+    if ($PythonSource -eq 'auto') {
+        Write-Host 'Python source: auto | TUNA / USTC / NJU 测速排序；无可用镜像时再询问官方源'
+    } else {
+        Write-Host "Python source: $PythonSource | $( (Get-PythonUrls $py[0] $PythonSource) -join ' -> ' )"
+    }
     $remaining = $total - $verified - $localCheckpoint
     Write-Host ('Local checkpoint import: {0:N0} bytes' -f $localCheckpoint)
     $expanded = if ($Device -eq 'cpu') { [long](2GB) } else { [long](6GB) }
@@ -463,6 +784,7 @@ try {
         Write-Host 'Cancelled; no changes.'; exit 0
     }
 
+    Set-ProxyEnvironment
     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
     $cache = Join-Path $root 'cache'
     $builds = Join-Path $root 'builds'
@@ -482,6 +804,7 @@ try {
     Expand-Bootstrap $zip $build
     $arguments = @('-I','-S','-B',$helper,$lockPath,$lockDigest,$root,$build)
     if ($mirror) { $arguments += $mirror }
+    if ($mirrorMode -eq 'auto') { $arguments += @('--mirror-mode','auto') }
     if ($CheckpointSource -ne 'official') { $arguments += @('--checkpoint-source',$CheckpointSource) }
     & (Join-Path $build 'python.exe') @arguments
     if ($LASTEXITCODE -ne 0) { throw "Private installer exited $LASTEXITCODE. Existing activation is unchanged." }
@@ -492,4 +815,5 @@ try {
     exit 1
 } finally {
     if ($null -ne $installGuard) { $installGuard.Dispose() }
+    Restore-ProxyEnvironment
 }

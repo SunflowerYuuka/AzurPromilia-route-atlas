@@ -106,7 +106,7 @@ class ThemeSession:
 
 class GeometryValidationTests(unittest.TestCase):
     def draft(self, geometry):
-        return dict(theme='a', opacity='0.66', geometry=geometry, roi='0,0,64,64',
+        return dict(theme='a', opacity='0.45', geometry=geometry, roi='0,0,64,64',
                     roi_auto=False, game_title='', show_character_heading=False,
                     rare_kibo_enabled=False, rare_kibo_wav='', done='F6', skip='F7',
                     undo='F8', interact='F9', view='F10', hide='F11', close='F12')
@@ -167,22 +167,17 @@ class ThemedSettingsTests(unittest.TestCase):
                   if 'textvariable' in w.options]
         return fields[position]
 
-    def test_unavailable_masks_cannot_be_enabled_even_with_legacy_preferences(self):
+    def test_boss_and_egg_mask_toggles_are_removed(self):
         self.settings.update(experimental_boss=True, experimental_egg=True)
         win = self.open()
         page = self.notebook(win).pages['开发者模式']
-        masks = [widget for widget in self.descendants(page) if '当前不可用' in widget.options.get('text', '')]
-        self.assertEqual(len(masks), 2)
-        for widget in masks:
-            self.assertFalse(widget.options['variable'].get())
-            widget.invoke()
-            self.assertFalse(widget.options['variable'].get())
+        labels = [w.options.get('text', '') for w in self.descendants(page)]
+        self.assertFalse([text for text in labels if 'Boss' in text or '闪烁蛋' in text])
+        self.assertFalse([text for text in labels if '当前不可用' in text])
         coarse = next(widget for widget in self.descendants(page) if '粗搜候选' in widget.options.get('text', ''))
         self.assertFalse(coarse.options['variable'].get())
         coarse.invoke()
         self.control(win, '保存').invoke()
-        self.assertFalse(self.settings['experimental_boss'])
-        self.assertFalse(self.settings['experimental_egg'])
         self.assertTrue(self.settings['experimental_coarse'])
 
     def test_preview_cancel_and_window_close_do_not_persist(self):
@@ -316,8 +311,8 @@ class ThemedSettingsTests(unittest.TestCase):
         win = self.open()
         page = self.notebook(win).pages['取景与定位']
         toggles = [w.options['text'] for w in self.descendants(page) if 'variable' in w.options]
-        self.assertEqual(toggles, ['随窗口缩放取景', '显示角色朝向（仅限游戏小地图设为『锁定方向』）',
-                                  '固定窗口取景（默认）', '前台兼容取景（手动选择）'])
+        self.assertEqual(toggles, ['随窗口缩放取景', '固定窗口取景（默认）',
+                                  '前台兼容取景（手动选择）'])
         compat = self.control(win, '前台兼容取景（手动选择）')
         self.assertEqual(compat.options['variable'].get(), 'fixed')
         compat.invoke()
@@ -331,7 +326,7 @@ class ThemedSettingsTests(unittest.TestCase):
         developer = notebook.pages.get('开发者模式')
         self.assertIsNotNone(developer, 'Developer Mode must replace the diagnostics-only category')
         for text in ('记录定位诊断', '保存关键事件小地图裁图', '保存候选与可信坐标',
-                     'Boss 遮罩', '闪烁蛋遮罩', '粗搜候选', '打开日志目录', '打开错误日志目录',
+                     '粗搜候选', '打开日志目录', '打开错误日志目录',
                      '导出定位问题报告'):
             matches = [widget for widget in self.descendants(win) if text in widget.options.get('text', '')]
             self.assertEqual(len(matches), 1, text)
@@ -374,35 +369,37 @@ class ThemedSettingsTests(unittest.TestCase):
             info.assert_called_once()
             self.save.assert_not_called()
 
-    def run_report_export(self, *, report=None, get_error=None, destination='', chooser_error=None, write_error=None):
-        # The only substitutes are the ring boundary, native chooser and widget shells.
-        # No user files, real windows, capture, network or error-log sinks are used.
+    def run_report_export(self, *, report=None, get_error=None, write_error=None):
+        from tempfile import TemporaryDirectory
+        from pathlib import Path
+
         self.settings['record_diagnostics'] = False
         fetch = Mock(return_value=report, side_effect=get_error)
         writer = Mock(side_effect=write_error)
         ring = SimpleNamespace(latest_ended_report=fetch, export_report=writer)
         win = self.open()
-        page = self.notebook(win).pages.get('开发者模式')
-        self.assertIsNotNone(page, 'the export command needs a Developer Mode category')
+        page = self.notebook(win).pages['开发者模式']
         self.field(win, '取景与定位', 0).set('unsaved game title')
         draft_diagnostics = next(w.options['variable'] for w in self.descendants(page)
                                  if w.options.get('text', '').startswith('记录定位诊断'))
         draft_diagnostics.set(True)
         before = self.settings.copy()
-
-        def chooser(**options):
-            fetch.assert_called_once_with()  # Pin the recent ended session before opening the modal.
-            self.assertIs(options['parent'], win)
-            self.assertEqual(options['defaultextension'], '.json')
-            self.assertFalse(options['confirmoverwrite'])
-            if chooser_error is not None:
-                raise chooser_error
-            return destination
-
-        with (patch.dict(sys.modules, {'tracking_report': ring}),
-              patch.object(settings_ui.filedialog, 'asksaveasfilename', side_effect=chooser) as dialog,
-              patch.object(settings_ui.messagebox, 'showinfo') as info):
-            self.control(page, '导出定位问题报告').invoke()
+        with TemporaryDirectory() as tmp:
+            logs = Path(tmp) / 'logs'
+            with (patch.dict(sys.modules, {'tracking_report': ring}),
+                  patch.object(settings_ui, '_report_folder', return_value=logs),
+                  patch.object(settings_ui, '_open_report_folder') as opener,
+                  patch.object(settings_ui.filedialog, 'asksaveasfilename') as chooser,
+                  patch.object(settings_ui.messagebox, 'showinfo') as info):
+                self.control(page, '导出定位问题报告').invoke()
+                opener.assert_not_called()
+                chooser.assert_not_called()
+                self.control(page, '打开报告文件夹').invoke()
+                opener.assert_called_once_with(win)
+            for call in writer.call_args_list:
+                self.assertIs(call.args[0], report)
+                self.assertEqual(call.args[1].parent, logs)
+            self.assertEqual(logs.exists(), report is not None and get_error is None)
         self.assertEqual(self.settings, before)
         self.assertTrue(draft_diagnostics.get())
         self.assertEqual(self.field(win, '取景与定位', 0).get(), 'unsaved game title')
@@ -410,62 +407,28 @@ class ThemedSettingsTests(unittest.TestCase):
         self.save.assert_not_called()
         messages = [call.args[1] for messenger in (info, self.errors) for call in messenger.call_args_list]
         self.assertEqual(len(messages), 1)
-        return dialog, writer, messages[0]
+        return writer, messages[0]
 
-    def test_report_empty_does_not_request_destination_or_write(self):
-        dialog, writer, message = self.run_report_export()
-        dialog.assert_not_called()
+    def test_report_empty_does_not_write(self):
+        writer, message = self.run_report_export()
         writer.assert_not_called()
         self.assertIn('已结束', message)
-        self.assertIn('实机导航', message)
-        self.assertIn('暂无', message)
 
-    def test_report_cancel_does_not_write(self):
-        dialog, writer, message = self.run_report_export(report=b'safe snapshot')
-        dialog.assert_called_once()
-        writer.assert_not_called()
-        self.assertIn('取消', message)
-
-    def test_report_export_saves_pinned_snapshot_even_when_diagnostics_off(self):
-        snapshot = b'safe snapshot'
-        dialog, writer, message = self.run_report_export(report=snapshot, destination='chosen.json')
-        dialog.assert_called_once()
-        writer.assert_called_once_with(snapshot, 'chosen.json')
+    def test_report_export_saves_snapshot_even_when_diagnostics_off(self):
+        writer, message = self.run_report_export(report=b'safe snapshot')
+        writer.assert_called_once()
         self.assertIn('已导出', message)
         self.assertIn('不会自动上传', message)
 
-    def test_report_chooser_failure_does_not_write(self):
-        dialog, writer, message = self.run_report_export(
-            report=b'safe snapshot', chooser_error=tk.TclError('private filename'))
-        dialog.assert_called_once()
-        writer.assert_not_called()
-        self.assertIn('保存对话框', message)
-        self.assertNotIn('private filename', message)
-
-    def test_report_existing_file_is_not_retried_or_replaced(self):
-        snapshot = b'safe snapshot'
-        dialog, writer, message = self.run_report_export(
-            report=snapshot, destination='existing.json', write_error=FileExistsError('private filename'))
-        dialog.assert_called_once()
-        writer.assert_called_once_with(snapshot, 'existing.json')
-        self.assertIn('已存在', message)
-        self.assertIn('未覆盖', message)
-        self.assertNotIn('private filename', message)
-
-    def test_report_write_failure_has_safe_feedback_and_keeps_dialog_open(self):
-        snapshot = b'safe snapshot'
-        dialog, writer, message = self.run_report_export(
-            report=snapshot, destination='unwritable.json', write_error=OSError('private filename'))
-        dialog.assert_called_once()
-        writer.assert_called_once_with(snapshot, 'unwritable.json')
+    def test_report_write_failure_has_safe_feedback(self):
+        writer, message = self.run_report_export(report=b'safe snapshot', write_error=OSError('private filename'))
+        writer.assert_called_once()
         self.assertIn('不能写入', message)
-        self.assertIn('不完整文件', message)
         self.assertIn('请勿分享', message)
         self.assertNotIn('private filename', message)
 
-    def test_report_snapshot_failure_does_not_request_destination_or_write(self):
-        dialog, writer, message = self.run_report_export(get_error=OSError('private filename'))
-        dialog.assert_not_called()
+    def test_report_snapshot_failure_does_not_write(self):
+        writer, message = self.run_report_export(get_error=OSError('private filename'))
         writer.assert_not_called()
         self.assertIn('读取', message)
         self.assertNotIn('private filename', message)
@@ -572,15 +535,18 @@ class ThemedSettingsTests(unittest.TestCase):
             self.control(win, '保存').invoke()
             self.assertEqual(self.settings['theme'], 'a')
 
-    def test_heading_opt_in_and_defaults_round_trip(self):
-        for initial, checked in [(None, False), ('true', False), (1, False), (True, True)]:
-            self.settings = {} if initial is None else {'show_character_heading': initial}
-            win = self.open()
-            toggle = self.control(win, '显示角色朝向（仅限游戏小地图设为『锁定方向』）')
-            self.assertIs(toggle.options['variable'].get(), checked)
-            toggle.invoke()
-            self.control(win, '保存').invoke()
-            self.assertIs(self.settings['show_character_heading'], not checked)
+    def test_minimap_preview_setting_is_removed_and_legacy_value_is_not_saved(self):
+        self.settings = {'show_minimap_preview': True}
+        win = self.open()
+        page = self.notebook(win).pages['取景与定位']
+        labels = [widget.options.get('text', '') for widget in self.descendants(page)]
+        self.assertFalse(any('小地图中心预览' in label for label in labels))
+        self.control(win, '保存').invoke()
+        self.assertNotIn('show_minimap_preview', self.settings)
+
+    def test_default_opacity_in_settings_is_reduced(self):
+        win = self.open()
+        self.assertEqual(self.field(win, '外观', 0).get(), '0.45')
 
 
 if __name__ == '__main__':

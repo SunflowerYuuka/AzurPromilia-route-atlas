@@ -111,7 +111,7 @@ class RouteMarks(unittest.TestCase):
                 self.planner.lib.export_zip(route, zip_path)
                 original_zip = zip_path.read_bytes()
                 with patch('overlay._keys_worker'), patch('overlay._tracking_worker'):
-                    self.planner.navigate(False)
+                    self.planner.navigate()
                 nav = self.planner.nav
                 try:
                     self.feed_arrival(nav, self.a)
@@ -129,7 +129,7 @@ class RouteMarks(unittest.TestCase):
                 finally:
                     nav.close()
                 with patch('overlay._keys_worker'), patch('overlay._tracking_worker'):
-                    self.planner.navigate(False)
+                    self.planner.navigate()
                 self.addCleanup(self.planner.nav.close)
                 self.assertEqual(self.planner.nav.session.index, 0)
                 self.planner.nav.close()
@@ -138,7 +138,7 @@ class RouteMarks(unittest.TestCase):
         c = self.area['points'][2]
         self.planner.create_catalog_route(self.area, '混合导航', [self.a, self.b, c, self.free])
         with patch('overlay._keys_worker'), patch('overlay._tracking_worker'):
-            self.planner.navigate(False)
+            self.planner.navigate()
         nav = self.planner.nav
         self.addCleanup(nav.close)
         self.feed_arrival(nav, self.a)
@@ -178,7 +178,7 @@ class RouteMarks(unittest.TestCase):
     def test_queued_manual_confirmation_cannot_apply_to_an_unshown_next_target(self):
         self.planner.create_catalog_route(self.area, '同时到达', [self.a, self.b])
         with patch('overlay._keys_worker'), patch('overlay._tracking_worker'):
-            self.planner.navigate(False)
+            self.planner.navigate()
         nav = self.planner.nav
         self.addCleanup(nav.close)
         from overlay import CaptureContext, TrackingResult
@@ -198,7 +198,7 @@ class RouteMarks(unittest.TestCase):
     def test_immediate_native_confirm_then_undo_reverses_that_confirmation(self):
         self.planner.create_catalog_route(self.area, '立即撤回', [self.a, self.b])
         with patch('overlay._keys_worker'), patch('overlay._tracking_worker'):
-            self.planner.navigate(False)
+            self.planner.navigate()
         nav = self.planner.nav
         self.addCleanup(nav.close)
         nav._queue_action('done')
@@ -224,7 +224,7 @@ class RouteMarks(unittest.TestCase):
     def test_hidden_hud_undo_uses_latest_step_without_exposing_unseen_target_to_confirm(self):
         self.planner.create_catalog_route(self.area, '隐藏撤回', [self.a, self.b])
         with patch('overlay._keys_worker'), patch('overlay._tracking_worker'):
-            self.planner.navigate(False)
+            self.planner.navigate()
         nav = self.planner.nav
         self.addCleanup(nav.close)
         nav._act('hide')
@@ -247,7 +247,7 @@ class RouteMarks(unittest.TestCase):
         self.assertEqual(self.planner.route['progress'], ['done'])
         self.assertTrue(self.planner.is_explored(self.area, self.a))
         with patch('overlay._keys_worker'), patch('overlay._tracking_worker'):
-            self.planner.navigate(False)
+            self.planner.navigate()
         reopened = self.planner.nav
         self.addCleanup(reopened.close)
         reopened.root.after_cancel(reopened.after_id)
@@ -258,7 +258,7 @@ class RouteMarks(unittest.TestCase):
     def test_reopening_revisits_automatic_targets_without_erasing_saved_manual_mark(self):
         self.planner.create_catalog_route(self.area, '继续导航', [self.a, self.b])
         with patch('overlay._keys_worker'), patch('overlay._tracking_worker'):
-            self.planner.navigate(False)
+            self.planner.navigate()
             nav = self.planner.nav
             self.addCleanup(nav.close)
             self.feed_arrival(nav, self.a)
@@ -266,7 +266,7 @@ class RouteMarks(unittest.TestCase):
             nav._act('done')
             self.assertTrue(self.planner.is_explored(self.area, self.b))
             nav.close()
-            self.planner.navigate(False)
+            self.planner.navigate()
         nav = self.planner.nav
         self.addCleanup(nav.close)
         self.assertEqual(nav.session.index, 0)
@@ -292,7 +292,7 @@ class RouteMarks(unittest.TestCase):
         a_source, b_source = (f"{route['id']}/{p['id']}" for p in route['points'])
         db = Exploration(self.path / 'exploration.sqlite')
         with patch('overlay._keys_worker'), patch('overlay._tracking_worker'):
-            self.planner.navigate(False)
+            self.planner.navigate()
         nav = self.planner.nav
         self.addCleanup(nav.close)
         self.feed_arrival(nav, self.a)
@@ -332,7 +332,7 @@ class RouteMarks(unittest.TestCase):
         sources = [f"{route['id']}/{p['id']}" for p in route['points']]
         db = Exploration(self.path / 'exploration.sqlite')
         with patch('overlay._keys_worker'), patch('overlay._tracking_worker'):
-            self.planner.navigate(False)
+            self.planner.navigate()
             nav = self.planner.nav
             self.addCleanup(nav.close)
             self.feed_arrival(nav, self.a)
@@ -343,7 +343,7 @@ class RouteMarks(unittest.TestCase):
             self.assertEqual(route['progress'], [None, None, 'done'])
             self.planner.progress('done')
             self.assertEqual(route['progress'], ['done', None, 'done'])
-            self.planner.navigate(False)
+            self.planner.navigate()
         nav = self.planner.nav
         self.addCleanup(nav.close)
         self.assertEqual(nav.session.index, 1)
@@ -371,7 +371,7 @@ class RouteMarks(unittest.TestCase):
                              'CREATE TABLE deferred (id INTEGER REFERENCES expected(id) DEFERRABLE INITIALLY DEFERRED); '
                              'CREATE TRIGGER fail_commit AFTER INSERT ON marks BEGIN INSERT INTO deferred VALUES (1); END;')
         with patch('overlay._keys_worker'), patch('overlay._tracking_worker'):
-            self.planner.navigate(False)
+            self.planner.navigate()
         nav = self.planner.nav
         self.addCleanup(nav.close)
         save = self.planner.lib.save
@@ -404,14 +404,14 @@ class RouteMarks(unittest.TestCase):
         self.assertFalse(Exploration(dbpath).contains(self.area['id'], self.a['id']))
         nav.close()
         with patch('overlay._keys_worker'), patch('overlay._tracking_worker'):
-            self.planner.navigate(False)
+            self.planner.navigate()
         self.assertIsNone(self.planner.nav)
         self.assertIn('不一致', self.planner.status.get())
 
     def test_navigation_action_feedback_and_undo(self):
         self.planner.create_catalog_route(self.area, '导航', [self.a, self.b, self.free])
         with patch('overlay._keys_worker'), patch('overlay._tracking_worker'):
-            self.planner.navigate(False)
+            self.planner.navigate()
             nav = self.planner.nav
             self.root.update()
             try:
