@@ -57,6 +57,59 @@ class RouteSharing(unittest.TestCase):
         self.assertEqual(another['progress'], [])
         self.assertCountEqual(Library(self.root / 'reader', self.map).all(), [route, another])
 
+    def write_manifest(self, version, **route_fields):
+        route = dict(name='旧路线', map=self.map, points=[], **route_fields)
+        with ZipFile(self.zip, 'w') as archive:
+            archive.writestr('manifest.json', json.dumps(dict(version=version, route=route)))
+
+    def test_v1_defaults_to_route_following(self):
+        self.write_manifest(1)
+        self.assertIn('路线跟随', self.reader.preview_zip(self.zip))
+        self.assertEqual(self.reader.import_zip(self.zip).get('mode'), 'route_following')
+
+    def test_legacy_local_read_does_not_rewrite_route(self):
+        legacy = self.author.routes / 'legacy.json'
+        raw = json.dumps(dict(id='old', name='旧路线', map=self.map, points=[], progress=[])).encode()
+        legacy.write_bytes(raw)
+        old = next(route for route in self.author.all() if route['id'] == 'old')
+        self.assertEqual(old.get('mode'), 'route_following')
+        self.assertEqual(legacy.read_bytes(), raw)
+        with self.assertRaises(ValueError):
+            self.author.save(dict(old, mode='unknown'))
+        self.assertEqual(legacy.read_bytes(), raw)
+
+    def test_v2_round_trips_both_modes_without_progress(self):
+        for mode, label in [('route_following', '路线跟随'), ('target_navigation', '目标导航')]:
+            with self.subTest(mode=mode):
+                self.author.export_zip(dict(self.route, mode=mode), self.zip)
+                with ZipFile(self.zip) as archive:
+                    manifest = json.loads(archive.read('manifest.json'))
+                self.assertEqual(manifest['version'], 2)
+                self.assertEqual(manifest['route'].get('mode'), mode)
+                self.assertNotIn('progress', manifest['route'])
+                self.assertIn(label, self.reader.preview_zip(self.zip))
+                route = self.reader.import_zip(self.zip)
+                self.assertEqual(route.get('mode'), mode)
+                self.assertEqual(route['progress'], [])
+                self.assertEqual([p['id'] for p in route['points']], ['p0', 'p1', 'p2'])
+
+    def test_v2_rejects_missing_or_unknown_mode(self):
+        for fields in ({}, {'mode': 'unknown'}, {'mode': None}, {'mode': ['route_following']}):
+            self.write_manifest(2, **fields)
+            for method in (self.reader.preview_zip, self.reader.import_zip):
+                with self.subTest(fields=fields, action=method.__name__), self.assertRaisesRegex(ValueError, '模式'):
+                    method(self.zip)
+        self.assertEqual(self.reader.all(), [])
+        self.assertEqual(list(self.reader.images.iterdir()), [])
+
+    def test_v1_rejects_nonlegacy_mode(self):
+        for mode in ('target_navigation', 'unknown'):
+            self.write_manifest(1, mode=mode)
+            for method in (self.reader.preview_zip, self.reader.import_zip):
+                with self.subTest(mode=mode, action=method.__name__), self.assertRaisesRegex(ValueError, '模式'):
+                    method(self.zip)
+        self.assertEqual(self.reader.all(), [])
+
     def test_reject_bad_archives_without_modifying_library(self):
         self.reader.import_zip(self.zip)
         before = self.reader.all()

@@ -2,7 +2,8 @@ import tempfile
 import tkinter as tk
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import app
 
@@ -27,7 +28,10 @@ class HomeNavigation(unittest.TestCase):
                 root.update()
                 for event in ('<ButtonPress-1>', '<ButtonRelease-1>'):
                     home.canvas.event_generate(event, x=home.canvas.winfo_width()//2, y=home.canvas.winfo_height()//2)
-                home.navigate_button.invoke()
+                target = Mock(witness=SimpleNamespace(foreground_epoch=lambda *_: None))
+                with (patch('window_picker.choose_target', return_value=target),
+                      patch('overlay._tracking_worker'), patch('overlay._keys_worker')):
+                    home.navigate_button.invoke()
                 root.update()
                 self.assertTrue(planner.nav.hud.winfo_viewable())
                 self.assertFalse(home.winfo_viewable())

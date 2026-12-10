@@ -5,6 +5,8 @@ import math
 import cv2
 import numpy as np
 
+from minimap_evidence import MotionHistory, canonical_mask, enough_terrain
+
 ROOT = Path(__file__).resolve().parent
 ROI = (55, 33, 180, 180)  # 1920 x 1080 client pixels, centered on the player
 DEFAULT_MAP = ROOT / 'assets' / 'map.png'
@@ -17,9 +19,14 @@ def load_gray(path):
     return image
 
 
+# For CV_32F, OpenCV's automatic sigma=4 kernel is 33x33. Make
+# that same footprint explicit so no admitted pixel samples excluded input.
+_DETAIL_WIDTH = 33
+
+
 def detail(gray):
     gray = gray.astype(np.float32)
-    return gray - cv2.GaussianBlur(gray, (0, 0), 4.0)
+    return gray - cv2.GaussianBlur(gray, (_DETAIL_WIDTH, _DETAIL_WIDTH), 4.0)
 
 
 class Tracker:
@@ -38,8 +45,10 @@ class Tracker:
         self.position = self.pending = None
         self.locked = False
         self.last_time = self.last_good = None
+        self.motion = MotionHistory()
+        self.pending_scale = None
 
-    def _votes(self, query, scale, anchor):
+    def _votes(self, query, scale, anchor, *, usable=None):
         if scale not in self.layers:
             layer = cv2.resize(self.map, None, fx=1/scale, fy=1/scale, interpolation=cv2.INTER_AREA)
             self.layers[scale] = detail(layer)
@@ -58,6 +67,8 @@ class Tracker:
             angle = index * math.pi / 6
             dx, dy = round(54*math.cos(angle)), round(54*math.sin(angle))
             tx, ty = 90+dx-15, 90+dy-15
+            if usable is not None and not usable[ty:ty+31, tx:tx+31].all():
+                continue
             tile = query[ty:ty+31, tx:tx+31]
             if tile.std() < 0.8:
                 continue
@@ -82,34 +93,66 @@ class Tracker:
                 best = xy,len(group),quality
         return best
 
-    def update(self, rgb_numpy_minimap, t_seconds):
+    def reset_tracking(self):
+        self.pending, self.locked, self.last_good = None, False, None
+        self.motion.reset()
+
+    def update(self, rgb_numpy_minimap, t_seconds, *, validate=None, accept=None, terrain_mask=None,
+               allow_raw_fallback=False):
+        """Retry raw only for small, optional symbol holes; motion still uses the mask."""
         t = float(t_seconds)
         frame = np.asarray(rgb_numpy_minimap)
         valid = (math.isfinite(t) and frame.ndim==3 and frame.shape[2]==3 and
                  min(frame.shape[:2]) >= 40 and frame.dtype==np.uint8)
         if not valid or (self.last_time is not None and t <= self.last_time):
-            self.pending, self.locked = None,False
+            self.reset_tracking()
             return self.position,False,0
-        if self.last_time is not None and t-self.last_time > 1:
-            self.pending,self.locked = None,False
+        if (self.last_time is not None and t-self.last_time > 1
+                or self.motion.shape not in (None, frame.shape)
+                or self.last_good is not None and t-self.last_good >= 3):
+            self.reset_tracking()
         self.last_time = t
-        gray = cv2.cvtColor(cv2.resize(frame,(180,180)),cv2.COLOR_RGB2GRAY)
-        query = detail(gray)
-        anchor = self.position if self.last_good is not None and t-self.last_good<3 else None
-        scales = [self.scale]
+        canonical = cv2.resize(frame, (180, 180))
+        mask = canonical_mask(terrain_mask, frame.shape)
+        self.motion.advance(canonical, frame.shape, mask)
+        usable = None
+        if mask is not None and not mask.all():
+            usable = cv2.erode(mask, np.ones((_DETAIL_WIDTH, _DETAIL_WIDTH), np.uint8),
+                               borderType=cv2.BORDER_CONSTANT, borderValue=0)
+            if not usable.any() and not (allow_raw_fallback and enough_terrain(mask)):
+                self.pending, self.locked = None, False
+                return self.position, False, 0
+        # Never fill holes. Masked votes require the entire patch and blur
+        # support to be clean; the same raw query then serves an optional retry.
+        query = detail(cv2.cvtColor(canonical, cv2.COLOR_RGB2GRAY))
+        anchor = self.position if self.last_good is not None else None
+        scales = [self.pending_scale if self.pending is not None else self.scale]
         if anchor is None and self.pending is None:
             scales = list(dict.fromkeys([self.scale,self.base_scale] + [round(self.base_scale*f,3) for f in (0.95,1.05)]))
-        options = [(self._votes(query,s,anchor),s) for s in scales]
+        vote_kwargs = {'usable': usable} if usable is not None else {}
+        options = [(self._votes(query, s, anchor, **vote_kwargs), s) for s in scales]
         (xy,votes,quality),scale = max(options,key=lambda o:o[0][1:])
-        enough = votes>=4 and quality>=0.48
-        if not enough:
+        if ((votes < 4 or quality < .48) and usable is not None and allow_raw_fallback
+                and enough_terrain(mask)):
+            (xy, votes, quality), scale = max(((self._votes(query, s, anchor), s) for s in scales),
+                                             key=lambda option: option[0][1:])
+        if votes < 4 or quality < .48:
             self.pending,self.locked = None,False
             return self.position,False,votes
+        if not self.motion.gate.agrees(xy, t, self.motion.evidence, scale):
+            self.pending, self.locked = None, False
+            return self.position, False, votes
+        continuous = self.motion.evidence is not None and self.motion.gate.position is not None
+        if not (self.locked and (continuous or math.dist(xy, self.position) <= 55)
+                or self.pending is not None and math.dist(self.pending, xy) <= 30):
+            self.pending, self.pending_scale, self.locked = xy, scale, False
+            return self.position, False, votes
+        if validate is not None:
+            validate()
+        if accept is not None and not accept(xy, scale):
+            self.pending, self.locked = None, False
+            return self.position, False, votes
+        self.motion.commit(xy, t, scale)
         self.scale = scale
-        if self.locked and math.dist(xy,self.position) > 55:
-            self.locked = False
-        if not self.locked and (self.pending is None or math.dist(self.pending,xy)>30):
-            self.pending = xy
-            return self.position,False,votes
         self.position,self.pending,self.locked,self.last_good = xy,None,True,t
         return xy,True,votes

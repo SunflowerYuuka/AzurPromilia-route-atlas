@@ -1,0 +1,346 @@
+"""Synthetic calibration contract tests, not evidence of any in-game symbol."""
+import json
+import math
+import queue
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+import cv2
+import numpy as np
+from PIL import Image
+
+import overlay
+from susu_data import areas
+from susu_tracker import MINIMAP_SCALE, SusuTracker
+from tests.test_minimap_evidence import texture, translated
+from vision import Tracker, load_gray
+
+
+class SymbolsTest(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.path = Path(self.directory.name) / 'profile.json'
+        rng = np.random.default_rng(27)
+        self.frame = texture()
+        self.north = rng.integers(0, 256, (7, 7, 3), np.uint8)
+        self.head = rng.integers(0, 256, (9, 9, 3), np.uint8)
+        for name, pixels in [('north', self.north), ('head', self.head),
+                             ('east', np.rot90(self.head, -1))]:
+            Image.fromarray(pixels).save(self.path.with_name(name + '.png'))
+        self.heading_entry = dict(evidence='fixture turn, camera, sidestep/backpedal clips',
+                                  north_up=True, follows_character=True, max_error=8, min_margin=10,
+                                  north=dict(image='north.png', x=86, y=12, max_error=8),
+                                  samples=[dict(image='head.png', degrees=0), dict(image='east.png', degrees=90)])
+
+    def write_profile(self, heading=None, **fields):
+        self.path.write_text(json.dumps(dict(version=1, size=[180, 180], heading=heading, **fields)),
+                             encoding='utf-8')
+
+    def load(self, heading=None):
+        from minimap_symbols import load_calibration
+        self.write_profile(heading)
+        return load_calibration(self.path)
+
+    def test_legacy_icons_ignored_without_blocking_heading(self):
+        self.write_profile(self.heading_entry, icons=[
+            dict(image='missing-icon.png', evidence='older profile', max_error=8, padding=2),
+        ])
+        frame = self.frame.copy()
+        frame[12:19, 86:93] = self.north
+        frame[86:95, 86:95] = np.rot90(self.head, -1)
+        from minimap_symbols import character_heading, load_calibration
+        self.assertEqual(character_heading(frame, load_calibration(self.path).heading, locked_direction=True), math.pi / 2)
+
+    def test_unverified_heading_is_none(self):
+        from minimap_symbols import character_heading
+        self.assertIsNone(character_heading(self.frame, None))
+        for gate in ('north_up', 'follows_character'):
+            with self.subTest(gate=gate):
+                entry = dict(self.heading_entry, **{gate: False})
+                self.assertIsNone(character_heading(self.frame, self.load(heading=entry).heading))
+
+    def test_stationary_character_camera_rotation_not_misreported(self):
+        from minimap_symbols import character_heading
+        # Fixture: central facing mark independent from the camera; changed terrain is irrelevant.
+        profile = self.load(heading=self.heading_entry)
+        for frame in (self.frame.copy(), np.rot90(self.frame).copy()):
+            frame[12:19, 86:93] = self.north
+            frame[86:95, 86:95] = self.head
+            self.assertEqual(character_heading(frame, profile.heading, locked_direction=True), 0.)
+        # No north-up witness (e.g. rotating map), then confirmed east.
+        frame[12:19, 86:93] = 0
+        frame[86:95, 86:95] = np.rot90(self.head, -1)
+        self.assertIsNone(character_heading(frame, profile.heading, locked_direction=True))
+        frame[12:19, 86:93] = self.north
+        self.assertAlmostEqual(character_heading(frame, profile.heading, locked_direction=True), math.pi/2)
+        frame[86:95, 86:95] = 0  # occluded player mark
+        self.assertIsNone(character_heading(frame, profile.heading, locked_direction=True))
+
+    def test_ambiguous_heading_abstains(self):
+        from minimap_symbols import character_heading
+        entry = dict(self.heading_entry, samples=[dict(image='head.png', degrees=0), dict(image='head.png', degrees=90)])
+        self.frame[12:19, 86:93] = self.north
+        self.frame[86:95, 86:95] = self.head
+        self.assertIsNone(character_heading(self.frame, self.load(heading=entry).heading, locked_direction=True))
+
+    @staticmethod
+    def gold_mark(points, *, offset=(0, 0)):
+        frame = np.full((180, 180, 3), (48, 68, 92), np.uint8)
+        cv2.fillPoly(frame, [np.array(points) + (90 + offset[0], 90 + offset[1])], (240, 197, 85))
+        return frame
+
+    def test_opted_in_gold_tip_follows_mark_not_terrain(self):
+        from minimap_symbols import character_heading
+        north = self.gold_mark([(0, -8), (5, 4), (0, 6), (-5, 4)])
+        east = np.rot90(north, -1)
+        for frame, angle in ((north, 0.), (east, math.pi/2)):
+            for background in ((48, 68, 92), (130, 100, 80)):
+                with self.subTest(angle=angle, background=background):
+                    changed = frame.copy()
+                    changed[changed[:, :, 0] == 48] = background
+                    result = character_heading(changed, None, locked_direction=True)
+                    self.assertIsNotNone(result)
+                    self.assertLess(abs(math.remainder(result-angle, math.tau)), math.radians(10))
+
+    def test_observed_150_pixel_layout_recognizes_arrow_but_not_ambiguous_shapes(self):
+        from minimap_symbols import character_heading
+        north = self.gold_mark([(0, -8), (5, 4), (0, 6), (-5, 4)])
+        for frame, angle in ((north, 0.), (np.rot90(north, -1), math.pi/2)):
+            resized = cv2.resize(frame, (150,150), interpolation=cv2.INTER_AREA)
+            result = character_heading(resized, None, locked_direction=True)
+            self.assertIsNotNone(result)
+            self.assertLess(abs(math.remainder(result-angle, math.tau)), math.radians(12))
+            self.assertIsNone(character_heading(resized, None))
+        ambiguous = self.gold_mark([(0,-7), (5,0), (0,7), (-5,0)])
+        self.assertIsNone(character_heading(cv2.resize(ambiguous, (150,150)), None, locked_direction=True))
+        self.assertIsNone(character_heading(cv2.resize(north, (160,160)), None, locked_direction=True))
+
+    def test_gold_tip_abstains_on_ambiguous_noncentral_and_non_arrow_shapes(self):
+        from minimap_symbols import character_heading
+        for frame in (
+            self.gold_mark([(0, -7), (5, 0), (0, 7), (-5, 0)]),
+            self.gold_mark([(-3, -8), (3, -8), (5, 2), (0, 6), (-5, 2)]),
+            self.gold_mark([(0, -8), (5, 4), (0, 6), (-5, 4)], offset=(7, 0)),
+            self.gold_mark([(0, -8), (5, 4), (0, 6), (-5, 4)])[:, :170],
+        ):
+            self.assertIsNone(character_heading(frame, None, locked_direction=True))
+
+    def test_gold_tip_abstains_when_fainter_connected_foreground_changes_the_shape(self):
+        from minimap_symbols import character_heading
+        frame = self.gold_mark([(0, -8), (5, 4), (0, 6), (-5, 4)])
+        cv2.fillPoly(frame, [np.array([(87, 93), (93, 93), (90, 100)])], (196, 186, 164))
+        self.assertIsNone(character_heading(frame, None, locked_direction=True))
+
+    def test_missing_optional_witness_cannot_fall_back_to_gold_geometry(self):
+        from minimap_symbols import character_heading
+        frame = self.gold_mark([(0, -8), (5, 4), (0, 6), (-5, 4)])
+        self.assertIsNone(character_heading(frame, self.load(heading=self.heading_entry).heading,
+                                            locked_direction=True))
+
+    def test_heading_requires_strict_opt_in_even_with_valid_calibration(self):
+        from minimap_symbols import character_heading
+        frame = self.frame.copy()
+        frame[12:19, 86:93] = self.north
+        frame[86:95, 86:95] = self.head
+        profile = self.load(heading=self.heading_entry)
+        self.assertIsNone(character_heading(frame, profile.heading))
+        for value in (False, None, 'true', 1):
+            self.assertIsNone(character_heading(frame, profile.heading, locked_direction=value))
+
+    def test_worker_does_not_bypass_invalid_local_heading_configuration(self):
+        frame = self.gold_mark([(0, -8), (5, 4), (0, 6), (-5, 4)])
+        self.load(heading=dict(self.heading_entry, north_up=False))
+        settings = {'show_character_heading': True}
+        result = self.run_heading_worker(settings, [(frame, 9.9)], [True])[0]
+        self.assertTrue(result.trusted)
+        self.assertIsNone(result.heading)
+        self.path.write_text('not JSON', encoding='utf-8')
+        result = self.run_heading_worker(settings, [(frame, 9.9)], [True])[0]
+        self.assertTrue(result.trusted)
+        self.assertIsNone(result.heading)
+
+    def run_heading_worker(self, settings, frames, trusted, *, context=True):
+        results, published = queue.Queue(maxsize=1), []
+        source, stop = Mock(), Mock()
+        source.capture_context = (overlay.CaptureContext(10, (1920, 1080), (55, 33, 235, 213), (0, 0))
+                                  if context else None)
+        source.arrival_epoch = None
+        source.read.side_effect = frames
+        stop.is_set.side_effect = lambda: stop.wait.call_count >= len(frames)
+        stop.wait.side_effect = lambda _: published.append(results.get_nowait())
+        def update(_rgb, _stamp, *, validate=None, **_options):
+            if validate is not None:
+                validate()
+            return (8, 9), next(decisions), 4
+        decisions = iter(trusted)
+        modules = {'vision': SimpleNamespace(Tracker=lambda: SimpleNamespace(update=update), ROI=(55, 33, 180, 180))}
+        with patch.dict(sys.modules, modules), patch.object(overlay, 'LiveSource', return_value=source), \
+             patch.object(overlay, '_validate_capture'), \
+             patch.object(overlay.time, 'monotonic', return_value=10.), \
+             patch.dict(overlay.os.environ, AZUR_MINIMAP_SYMBOLS=str(self.path)):
+            overlay._tracking_worker(settings, {'excluded': ()}, stop, results, (20, 20))
+        return published
+
+    def test_worker_does_not_publish_retired_game_minimap_preview(self):
+        frame = self.gold_mark([(0,-8),(5,4),(0,6),(-5,4)])
+        result = self.run_heading_worker({'show_minimap_preview': True}, [(frame, 9.9)], [False])[0]
+        self.assertFalse(result.trusted)
+        self.assertIsNone(result.position)
+        self.assertIsNone(result.diagnostic_crop)
+        self.assertFalse(hasattr(result, 'minimap_preview'))
+
+    def test_worker_does_not_read_character_angle_for_fixed_marker(self):
+        self.load()
+        frame = self.gold_mark([(0, -8), (5, 4), (0, 6), (-5, 4)])
+        frames = []
+        for value in (1, 2, 2, 3, 4):
+            changed = frame.copy()
+            changed[0, 0] = value
+            frames.append(changed)
+        settings = {'show_character_heading': True}
+        results = self.run_heading_worker(settings, list(zip(frames, (9.9, 9.95, 9.96, 8., 9.97))),
+                                          [False, True, True, True, True])
+        self.assertEqual([r.trusted for r in results], [False, True, True, True, True])
+        self.assertEqual([r.heading for r in results], [None]*5)
+        for opts, context in (({}, True), (settings, False), ({'show_character_heading': 1}, True)):
+            with self.subTest(opts=opts, context=context):
+                self.assertIsNone(self.run_heading_worker(opts, [(frame, 9.9)], [True], context=context)[0].heading)
+
+    def test_worker_does_not_read_configured_heading_for_fixed_marker(self):
+        self.load(self.heading_entry)
+        frame = self.frame
+        frame[12:19, 86:93] = self.north
+        frame[86:95, 86:95] = self.head
+        changed = frame.copy()
+        changed[0, 0] ^= 1
+        newer = frame.copy()
+        newer[0, 0] ^= 2
+        frames = list(zip((frame, changed, changed, newer), (9.6, 9.7, 9.8, 9.9)))
+        for settings, expected in (({}, [None]*4), ({'show_character_heading': True}, [None]*4)):
+            with self.subTest(settings=settings):
+                published = self.run_heading_worker(settings, frames, [False, True, True, True])
+                self.assertEqual([r.trusted for r in published], [False, True, True, True])
+                self.assertEqual([r.heading for r in published], expected)
+
+    def test_broken_local_profile_does_not_interrupt_localization(self):
+        self.path.write_text('not JSON', encoding='utf-8')
+        results = queue.Queue(maxsize=1)
+        source = Mock()
+        source.capture_context = None
+        source.arrival_epoch = None
+        source.read.return_value = self.frame, 0
+        stop = Mock()
+        stop.is_set.side_effect = lambda: stop.wait.call_count >= 1
+        modules = {'vision': SimpleNamespace(Tracker=lambda: SimpleNamespace(update=lambda *_: ((8, 9), True, 4)),
+                                             ROI=(0, 0, 180, 180))}
+        with patch.dict(sys.modules, modules), patch.object(overlay, 'LiveSource', return_value=source), \
+             patch.dict(overlay.os.environ, AZUR_MINIMAP_SYMBOLS=str(self.path)):
+            overlay._tracking_worker({}, {'excluded': ()}, stop, results, (20, 20), target=Mock())
+        result = results.get_nowait()
+        self.assertTrue(result.trusted)
+        self.assertIsNone(result.heading)
+
+    def test_invalid_persisted_calibration_path_preserves_raw_tracking(self):
+        for value in (123, ['profile.json']):
+            with self.subTest(value=value):
+                results = queue.Queue(maxsize=1)
+                source = Mock()
+                source.capture_context = None
+                source.arrival_epoch = None
+                source.read.return_value = self.frame, 0
+                stop = Mock()
+                stop.is_set.side_effect = lambda: stop.wait.call_count >= 1
+                def update(rgb, _time):
+                    self.assertIs(rgb, self.frame)
+                    return (8, 9), True, 4
+                modules = {'vision': SimpleNamespace(Tracker=lambda: SimpleNamespace(update=update),
+                                                     ROI=(0, 0, 180, 180))}
+                with patch.dict(sys.modules, modules), patch.object(overlay, 'LiveSource', return_value=source):
+                    overlay._tracking_worker({'minimap_symbols': value}, {'excluded': ()},
+                                             stop, results, (20, 20), target=Mock())
+                result = results.get_nowait()
+                self.assertEqual((result.position, result.trusted, result.heading), ((8., 9.), True, None))
+
+
+class LocalizationFallbackTest(unittest.TestCase):
+    def test_mask_does_not_create_features(self):
+        tracker = Tracker(scale=1.)
+        mask = np.full((180, 180), 255, np.uint8)
+        mask[35:65, 75:105] = 0
+        gray = tracker.map[230:410, 300:480]
+        a = cv2.cvtColor(gray, cv2.COLOR_GRAY2RGB)
+        b = a.copy()
+        b[mask == 0] = texture()[mask == 0]
+        # Exercise actual patch voting; the compatible masked path must yield identical votes.
+        with patch.object(tracker, '_votes', wraps=tracker._votes) as votes:
+            first = tracker.update(a, 0, terrain_mask=mask, allow_raw_fallback=True)
+            self.assertTrue(all(call.kwargs.get('usable') is not None for call in votes.call_args_list))
+        second = tracker.update(b, .2, terrain_mask=mask, allow_raw_fallback=True)
+        self.assertEqual(first[2], second[2])
+        self.assertTrue(second[1])
+        self.assertLess(math.dist(second[0], (390, 320)), 2)
+
+    def test_icon_does_not_disable_nonrecording_sift(self):
+        area = next(a for a in areas() if a['id'] == '100000')
+        tracker = SusuTracker(area)
+        tracker.recording = None
+        gray = load_gray(area['image'])
+        frame = cv2.cvtColor(cv2.resize(gray[973:1076, 1135:1238], (180, 180)), cv2.COLOR_GRAY2RGB)
+        frame[76:85, 115:124] = (240, 30, 80)
+        mask = np.full((180, 180), 255, np.uint8)
+        mask[76:85, 115:124] = 0
+        self.assertFalse(tracker.update(frame, 0, terrain_mask=mask, allow_raw_fallback=True)[1])
+        xy, trusted, _ = tracker.update(frame, .2, terrain_mask=mask, allow_raw_fallback=True)
+        self.assertTrue(trusted)
+        self.assertEqual(tracker.last_method, 'sift')
+        self.assertLess(math.dist(xy, (1186, 1024)), 3)
+        self.assertFalse(tracker.motion.previous_mask[76:85, 115:124].any())
+
+    def test_loftr_raw_retry_keeps_motion_gate_and_original_pixels(self):
+        frame = texture()
+        shape = frame.shape
+        mask = np.full(shape[:2], 255, np.uint8)
+        mask[76:85, 115:124] = 0
+        # Model-independent test: this is the optional learned candidate boundary.
+        tracker = SusuTracker({'id': 'test', 'image': Path('unused')})
+        seen = []
+        def propose(raw, previous):
+            seen.append((raw, previous))
+            return ((100., 100.) if len(seen) <= 2 else (126., 100.)), 14
+        tracker.dense_fallback = propose
+        moved = translated(frame, 1, 0)
+        with patch.object(tracker, '_terrain', return_value=(None, 0, MINIMAP_SCALE)):
+            self.assertFalse(tracker.update(frame, 0, terrain_mask=mask, allow_raw_fallback=True)[1])
+            self.assertTrue(tracker.update(frame, .2, terrain_mask=mask, allow_raw_fallback=True)[1])
+            self.assertEqual(tracker.last_method, 'loftr')
+            self.assertEqual(tracker.update(moved, .4, terrain_mask=mask, allow_raw_fallback=True)[:2], ((100., 100.), False))
+        self.assertIs(seen[-1][0], moved)
+        self.assertEqual(seen[-1][1], (100., 100.))
+        self.assertIsNotNone(tracker.motion.evidence)
+        self.assertFalse(tracker.motion.previous_mask[76:85, 115:124].any())
+
+    def test_sparse_absolute_patches_retry_raw_if_opted_in(self):
+        tracker = Tracker(scale=1.)
+        gray = tracker.map[230:410, 300:480]
+        frame = cv2.cvtColor(gray, cv2.COLOR_GRAY2RGB)
+        # A thin cross touches the support of all 12 tiles while excluding few pixels.
+        mask = np.full((180, 180), 255, np.uint8)
+        mask[89:92] = 0
+        mask[:, 89:92] = 0
+        for t in (0, .2):
+            self.assertFalse(tracker.update(frame, t, terrain_mask=mask)[1])
+        self.assertFalse(tracker.update(frame, .4, terrain_mask=mask, allow_raw_fallback=True)[1])
+        xy, ok, _ = tracker.update(frame, .6, terrain_mask=mask, allow_raw_fallback=True)
+        self.assertTrue(ok)
+        self.assertLess(math.dist(xy, (390, 320)), 2)
+
+    def test_raw_retry_refuses_majority_excluded_input(self):
+        tracker = SusuTracker({'id': 'test', 'image': Path('unused')})
+        with patch.object(tracker, '_terrain', side_effect=AssertionError('raw retry on sparse frame')):
+            self.assertEqual(tracker.update(texture(), 0, terrain_mask=np.zeros((180, 180), np.uint8),
+                                            allow_raw_fallback=True)[:2], (None, False))

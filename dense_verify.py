@@ -68,6 +68,7 @@ class DenseVerifier:
     def __init__(self, weights_path=None, device='cpu'):
         self._model = None
         self._device = device
+        self.inferences = 0  # Counts actual model runs; observe-only, never a decision.
         if weights_path is None:
             return
         path = Path(weights_path)
@@ -83,12 +84,18 @@ class DenseVerifier:
         except Exception as exc:
             raise DenseModelError(f'Cannot load local LoFTR checkpoint {path} on {device}: {exc}') from exc
 
+    @property
+    def ready(self):
+        """True only when a local checkpoint was loaded; never triggers a download."""
+        return self._model is not None
+
     def _match(self, mini, crop):
         import torch
         def tensor(gray):
             return torch.as_tensor(gray, device=self._device, dtype=torch.float32)[None,None] / 255
         try:
             with torch.inference_mode():
+                self.inferences += 1
                 result = self._model({'image0': tensor(mini), 'image1': tensor(crop)})
                 return tuple(result[k].cpu().numpy() for k in ('keypoints0','keypoints1','confidence'))
         except Exception as exc:

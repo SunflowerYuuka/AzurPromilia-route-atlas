@@ -4,7 +4,7 @@ import queue
 import threading
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from PIL import Image
 import overlay as o
@@ -70,7 +70,7 @@ class NavigationKeys(unittest.TestCase):
                 with self.subTest(mode=mode):
                     point = dict(x=5,y=5,name='点',images=[])
                     closed = []
-                    nav = o.Navigator(root,{'points':[point]},Image.new('RGB',(40,40)),lambda _: 'nonexistent.png',None,lambda: closed.append(True),{})
+                    nav = o.Navigator(root,{'points':[point]},Image.new('RGB',(40,40)),lambda _: 'nonexistent.png',None,lambda: closed.append(True),{},target=Mock())
                     try:
                         if mode=='hidden': nav._act('hide')
                         if mode=='viewer':

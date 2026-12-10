@@ -1,19 +1,38 @@
 """Windows exploration route planner. All map coordinates are native map pixels."""
-import json
-import math
-import os
-from pathlib import Path
-import tkinter as tk
-from tkinter import ttk, messagebox, filedialog, simpledialog
-from uuid import uuid4
-from PIL import Image, ImageTk
-from routes import Library
-from point_editor import edit_point, preview
+import error_log
+
+DATA = error_log.data_root()
+if __name__ == '__main__':
+    # Before tkinter, Pillow and application dependencies can fail.
+    error_log.initialize(DATA)
+    error_log.install_hooks()
+
+try:
+    import json
+    import math
+    import os
+    import sys
+    from tracking_diagnostics import diagnostics_root, import_legacy_sessions
+    from collections import ChainMap
+    from pathlib import Path
+    import tkinter as tk
+    from tkinter import ttk, messagebox, filedialog
+    from uuid import uuid4
+    from PIL import Image, ImageTk
+    from capture_target import FIXED, FOREGROUND_COMPAT, ObserverFailed, TargetLost
+    from routes import Library, MODE_LABELS, ROUTE_FOLLOWING
+    from susu_ui import RouteModeControl, planner_surface
+    from point_editor import edit_point, preview
+    from theme import HomeGlass, theme_manager
+except Exception as exc:
+    if __name__ != '__main__':
+        raise
+    error_log.record_error('startup.import', exc)
+    raise SystemExit(1) from None
 
 BASE = Path(__file__).resolve().parent
 ASSETS = BASE / 'assets'
-DATA = Path(os.environ.get('AZUR_NAV_DATA', Path(os.environ.get('LOCALAPPDATA', Path.home())) / 'AzurPromiliaNavigator'))
-VIDEO = os.environ.get('AZUR_REPLAY_VIDEO')
+DIAGNOSTICS_DIR = diagnostics_root(__file__, frozen=getattr(sys, 'frozen', False), executable=sys.executable)
 KEYS = dict(done='F6', skip='F7', undo='F8', interact='F9', view='F10', hide='F11', close='Ctrl+Shift+Q')
 
 
@@ -46,22 +65,36 @@ class App:
         self.area_by_id = {area['id']: area for area in self.catalog}
         self.lib = Library(DATA,self.map_info)
         from exploration import Exploration
-        self.exploration = Exploration(DATA / 'exploration.sqlite')
+        self.config_path = DATA / 'settings.json'
+        exploration_path = DATA / 'exploration.sqlite'
+        initialized = any(os.path.lexists(p) for p in (self.config_path, exploration_path, self.lib.archived_routes))
+        self.exploration = Exploration(exploration_path)
         self.lib.installed_maps.extend({key: area[key] for key in ('id','version','width','height')} for area in self.catalog)
         self.items = self.lib.all()
-        if not self.items:
-            self.items = [dict(id=uuid4().hex,name='沿岸试走 · 示例路线',map=self.map_info.copy(),progress=[],points=[
-                point('示例采集点 · 出发','resource',(560,380),'录屏起点附近。确认采集后手动标记。'),
-                point('示例途经点 · 沿岸','waypoint',(704,345),'沿录屏行进方向向岸边移动。'),
-                point('示例采集点 · 岸边','resource',(883,308),'此处是试走终点。示例标记仅用于验证导航。')])]
+        if not self.items and not initialized:
+            self.items = [dict(id=uuid4().hex,name='沿岸试走 · 示例路线',map=self.map_info.copy(),mode=ROUTE_FOLLOWING,progress=[],points=[
+                point('示例采集点 · 出发','resource',(560,380),'示例起点附近。确认采集后手动标记。'),
+                point('示例途经点 · 沿岸','waypoint',(704,345),'沿示例路线向岸边移动。'),
+                point('示例采集点 · 岸边','resource',(883,308),'此处是示例终点。示例标记仅用于验证导航。')])]
             self.lib.save(self.items[0])
-        self.config_path=DATA/'settings.json'
         try:
             self.settings=json.loads(self.config_path.read_text('utf-8'))
-        except (OSError,ValueError):
+        except FileNotFoundError:
             self.settings={}
+        except (OSError, ValueError) as exc:
+            error_log.record_error('app.settings', exc)
+            self.settings={}
+        if not isinstance(self.settings, dict):
+            self.settings={}
+        else:
+            self.settings = {key: value for key, value in self.settings.items()
+                             if not key.startswith('_diagnostics_') and key != 'show_character_heading'}
+        theme_manager(root).set_theme(self.settings.get('theme'))
         self.nav=None
-        self.route=self.items[0]
+        self.progress_errors = {}
+        self.planner_undo = {}
+        self.ambiguous_progress = set()
+        self.route=None
         self.mode='browse'
         self.zoom=1.0
         self.pan=[0,0]
@@ -73,85 +106,282 @@ class App:
         self.subtitle=tk.StringVar()
         self.build()
         idx=next((i for i,r in enumerate(self.items) if r['id']==self.settings.get('active')),0)
-        self.select(idx)
+        self.select(idx if self.items else None, persist=False)
         root.protocol('WM_DELETE_WINDOW',self.close)
 
     def build(self):
-        from theme import NAVY, apply_theme
-        apply_theme(self.root)
-        header=tk.Frame(self.root,bg=NAVY,padx=16,pady=10)
-        header.pack(fill='x')
-        tk.Label(header,text='星原  /  探索导航',bg='#163961',fg='white',font=('Microsoft YaHei UI',16,'bold')).pack(side='left')
-        for label,fn in [('设置',self.configure),('导出 ZIP',self.export),('导入 ZIP',self.import_route),('素素地图 · 查找资源',self.search_catalog)]:
-            ttk.Button(header,text=label,command=fn).pack(side='right',padx=3)
-        main=ttk.Panedwindow(self.root,orient='horizontal')
-        main.pack(fill='both',expand=True)
-        left=ttk.Frame(main,padding=8)
-        side=ttk.Frame(main,padding=10,width=315)
-        main.add(left,weight=3)
-        main.add(side,weight=1)
-        tools=ttk.Frame(left)
-        tools.pack(fill='x',pady=(0,6))
-        for title,mode in [('浏览 / 拖动','browse'),('添加资源','resource'),('段上插点','waypoint'),('设起点','start')]:
-            ttk.Button(tools,text=title,command=lambda m=mode:self.set_mode(m)).pack(side='left',padx=1)
-        ttk.Button(tools,text='全图',width=5,command=self.fit).pack(side='right')
-        self.canvas=tk.Canvas(left,bg='#172e47',highlightthickness=0,width=540,height=420)
-        self.canvas.pack(fill='both',expand=True)
+        manager = theme_manager(self.root)
+        glass = HomeGlass(self.root, ASSETS)
+        self.route_buttons = []
+
+        def button(parent, *, kind='button', needs_route=False, **options):
+            control = ttk.Button(parent, **options)
+            glass.add(control, kind)
+            if needs_route:
+                self.route_buttons.append(control)
+            return control
+
+        def label(parent, **options):
+            control = ttk.Label(parent, **options)
+            glass.add(control, 'label')
+            return control
+
+        backdrop = planner_surface(glass, self.root, 'backdrop', padding=10)
+        backdrop.pack(fill='both', expand=True)
+        header = planner_surface(glass, backdrop, padding=10)
+        header.pack(fill='x', pady=(0, 8))
+        label(header, text='星原  /  探索导航', font=('Microsoft YaHei UI', 16, 'bold')).pack(side='left', padx=5)
+        for title, action in [('设置', self.configure), ('导出 ZIP', self.export), ('导入 ZIP', self.import_route),
+                              ('素素地图 · 查找资源', self.search_catalog)]:
+            button(header, kind='toolbar_button', needs_route=action == self.export,
+                   text=title, command=action).pack(side='right', padx=3)
+
+        status = planner_surface(glass, backdrop, padding=(10, 5))
+        status.pack(side='bottom', fill='x', pady=(6, 0))
+        label(status, textvariable=self.status, wraplength=790).pack(anchor='w')
+        main = ttk.Panedwindow(backdrop, orient='horizontal')
+        # Paint the full-height native sash track with window-aligned artwork.
+        # Clam already draws only a short centered grip on top; its native drag
+        # target still spans the whole height, independent of those grip pixels.
+        glass.add(main, 'backdrop')
+        sash_style = f"{main.cget('style')}.Vertical.Sash"
+        manager.bind(main, lambda t: glass.style.configure(
+            sash_style, lightcolor=t.surface, bordercolor=t.ink))
+        main.pack(fill='both', expand=True)
+        left = planner_surface(glass, main, 'backdrop')
+        side = planner_surface(glass, main, 'backdrop', padding=10, width=315)
+        main.add(left, weight=3)
+        main.add(side, weight=1)
+        tools = planner_surface(glass, left, padding=8)
+        tools.pack(fill='x', pady=(0, 6))
+        for title, mode in [('浏览 / 拖动', 'browse'), ('添加资源', 'resource'), ('段上插点', 'waypoint'), ('设起点', 'start')]:
+            button(tools, kind='toolbar_button', needs_route=mode != 'browse', text=title,
+                   command=lambda m=mode: self.set_mode(m)).pack(side='left', padx=1)
+        button(tools, kind='toolbar_button', text='全图', width=5, command=self.fit).pack(side='right')
+
+        foot = planner_surface(glass, left, padding=8)
+        foot.pack(side='bottom', fill='x', pady=(6, 0))
+        self.source_label = label(foot)
+        self.source_label.pack(side='left')
+        filter_field = planner_surface(glass, foot, 'field', padding=4)
+        filter_field.pack(side='right')
+        filt = ttk.Combobox(filter_field, textvariable=self.filter, values=['全部点位', '仅资源点', '仅路径点'],
+                            style='Home.TCombobox', state='readonly', width=9)
+        filt.pack(fill='x')
+        filt.bind('<<ComboboxSelected>>', lambda _: self.draw())
+
+        map_frame = planner_surface(glass, left, padding=8)
+        map_frame.pack(fill='both', expand=True)
+        self.canvas = tk.Canvas(map_frame, highlightthickness=0, width=540, height=420)
+        self.canvas.pack(fill='both', expand=True)
+        manager.bind(self.canvas, self._paint_map_surround)
         for event,fn in [('<Configure>',lambda _:self.draw()),('<ButtonPress-1>',self.press),('<B1-Motion>',self.move),('<ButtonRelease-1>',self.release),('<MouseWheel>',self.wheel)]:
             self.canvas.bind(event,fn)
-        foot=ttk.Frame(left)
-        foot.pack(fill='x',pady=4)
-        self.source_label = ttk.Label(foot)
-        self.source_label.pack(side='left')
-        filt=ttk.Combobox(foot,textvariable=self.filter,values=['全部点位','仅资源点','仅路径点'],state='readonly',width=9)
-        filt.pack(side='right');filt.bind('<<ComboboxSelected>>',lambda _:self.draw())
-        ttk.Label(side,text='采集路线',font=('Microsoft YaHei UI',14,'bold')).pack(anchor='w')
-        row=ttk.Frame(side);row.pack(fill='x',pady=6)
-        self.combo=ttk.Combobox(row,state='readonly',width=22)
-        self.combo.pack(side='left',fill='x',expand=True)
-        self.combo.bind('<<ComboboxSelected>>',lambda _:self.select(self.combo.current()))
-        ttk.Button(row,text='新建',width=5,command=self.new).pack(side='left',padx=(4,0))
-        ttk.Label(side,textvariable=self.subtitle).pack(anchor='w',pady=4)
-        self.list=tk.Listbox(side,exportselection=False,activestyle='none',width=31,height=11,bd=0,highlightthickness=1,highlightbackground='#aec7df',selectbackground='#245da0',font=('Microsoft YaHei UI',10))
-        self.list.pack(fill='both',expand=True)
+
+        label(side, text='采集路线', font=('Microsoft YaHei UI', 14, 'bold')).pack(anchor='w')
+        row = planner_surface(glass, side)
+        row.pack(fill='x', pady=(4, 2))
+        row.columnconfigure(0, weight=1)
+        route_field = planner_surface(glass, row, 'field', padding=4)
+        route_field.grid(row=0, column=0, sticky='ew')
+        self.combo = ttk.Combobox(route_field, style='Home.TCombobox', state='readonly', width=14)
+        self.combo.pack(fill='x')
+        self.combo.bind('<<ComboboxSelected>>', lambda _: self.select(self.combo.current()))
+        self.archive_button = button(row, needs_route=True, text='删除路线', command=self.delete_route)
+        self.archive_button.grid(row=0, column=1, padx=(4, 0))
+        button(row, text='新建', width=0, command=self.new).grid(row=0, column=2, padx=(4, 0))
+        self.route_mode = RouteModeControl(side, self.change_route_mode, glass=glass)
+        self.route_mode.pack(anchor='w')
+        label(side, textvariable=self.subtitle).pack(anchor='w', pady=4)
+        route_list = planner_surface(glass, side, 'field', padding=4)
+        self.list = tk.Listbox(route_list, exportselection=False, activestyle='none', width=31, height=8,
+                               bd=0, highlightthickness=1, font=('Microsoft YaHei UI', 10))
+        self.list.pack(fill='both', expand=True)
+        manager.bind(self.list, lambda t: self.list.configure(**t.planner_list_options))
         self.list.bind('<<ListboxSelect>>',lambda _:self.draw())
         self.list.bind('<Double-Button-1>',lambda _:self.edit())
         self.list.bind('<ButtonPress-1>',lambda e:setattr(self,'list_drag',self.list.nearest(e.y)))
         self.list.bind('<ButtonRelease-1>',self.list_drop)
-        for buttons in [[('编辑点位',self.edit),('查看附图',self.view),('移除点位',self.remove)], [('上移',lambda:self.reorder(-1)),('下移',lambda:self.reorder(1)),('最近邻排序',self.sort)], [('完成',lambda:self.progress('done')),('跳过',lambda:self.progress('skip')),('撤销',lambda:self.progress('undo')),('重置',self.reset)]]:
-            row=ttk.Frame(side);row.pack(fill='x',pady=2)
-            for label,fn in buttons:
-                ttk.Button(row,text=label,width=7,command=fn).pack(side='left',fill='x',expand=True,padx=1)
-        self.mark_route_button = ttk.Button(side, text='整条路线标记已探索', command=self.mark_saved_route)
-        self.mark_route_button.pack(fill='x', pady=2)
-        ttk.Button(side,text='用录屏试走',command=lambda:self.navigate(True)).pack(fill='x',pady=(10,2))
-        ttk.Button(side,text='开始游戏导航',style='Accent.TButton',command=lambda:self.navigate(False)).pack(fill='x',pady=2)
-        ttk.Label(self.root,textvariable=self.status,padding=(12,6)).pack(fill='x')
+
+        actions = planner_surface(glass, side)
+        actions.pack(side='bottom', fill='x', pady=(4, 0))
+        route_list.pack(fill='both', expand=True)
+        for buttons in [[('编辑点位',self.edit),('查看附图',self.view),('移除点位',self.remove)], [('上移',lambda:self.reorder(-1)),('下移',lambda:self.reorder(1)),('最近邻排序',self.sort)], [('完成',lambda:self.progress('done')),('跳过',lambda:self.progress('skip')),('撤销',lambda:self.progress('undo')),('重置路线进度',self.reset)]]:
+            row = planner_surface(glass, actions)
+            row.pack(fill='x', pady=1)
+            for title, action in buttons:
+                # Explicitly override clam's inherited minimum button width here.
+                button(row, needs_route=True, text=title, width=0, command=action).pack(
+                    side='left', fill='x', expand=True, padx=1)
+        self.mark_route_button = button(actions, needs_route=True, text='整条路线标记已探索', command=self.mark_saved_route)
+        self.mark_route_button.pack(fill='x', pady=1)
+        self.unmark_route_button = button(actions, needs_route=True, text='整条路线标记未探索', command=self.mark_saved_route_unexplored)
+        self.unmark_route_button.pack(fill='x', pady=1)
+        nav_row = planner_surface(glass, actions)
+        nav_row.pack(fill='x', pady=(5, 1))
+        button(nav_row, needs_route=True, text='开始游戏导航', style='Accent.TButton',
+               command=self.navigate).pack(side='left', fill='x', expand=True, padx=(0, 4))
+        self.capture_button = button(nav_row, text=self._capture_button_text(),
+                                     command=self.toggle_capture_mode)
+        self.capture_button.pack(side='left', fill='x', expand=True)
+        self._refresh_capture_button()
+
+    def _capture_preference(self):
+        settings = getattr(self, 'settings', None)
+        mode = settings.get('capture_mode', FIXED) if isinstance(settings, dict) else FIXED
+        return mode if mode in (FIXED, FOREGROUND_COMPAT) else FIXED
+
+    def _rare_capture_locked(self):
+        settings = getattr(self, 'settings', None)
+        return isinstance(settings, dict) and settings.get('rare_kibo_enabled') is True
+
+    def _capture_button_text(self):
+        if self._rare_capture_locked():
+            return '取景：前台兼容 · 已锁定'
+        if self._capture_preference() == FOREGROUND_COMPAT:
+            return '取景：前台兼容（点击切换）'
+        return '取景：固定窗口（点击切换）'
+
+    def _refresh_capture_button(self):
+        control = getattr(self, 'capture_button', None)
+        if control is None:
+            return
+        control.configure(text=self._capture_button_text())
+        control.state(['disabled'] if self._rare_capture_locked() else ['!disabled'])
+
+    def toggle_capture_mode(self):
+        """Switch the stored capture preference; the rare-kibo alert locks it."""
+        if self._rare_capture_locked() or not isinstance(getattr(self, 'settings', None), dict):
+            return
+        self.settings['capture_mode'] = (FOREGROUND_COMPAT if self._capture_preference() == FIXED
+                                         else FIXED)
+        self._refresh_capture_button()
+        self.status.set('取景模式：' + ('前台兼容（屏幕取景）' if self.settings['capture_mode'] == FOREGROUND_COMPAT
+                                     else '固定窗口'))
+        try:
+            self.save_settings()
+        except OSError as exc:
+            error_log.record_error_async('app.settings', exc)
 
     def save_settings(self):
-        temp=self.config_path.with_suffix('.tmp');temp.write_text(json.dumps(self.settings,ensure_ascii=False,indent=2),'utf-8');temp.replace(self.config_path)
+        persisted = {key: value for key, value in self.settings.items()
+                     if not key.startswith('_') and key != 'show_character_heading'}
+        temp=self.config_path.with_suffix('.tmp');temp.write_text(json.dumps(persisted,ensure_ascii=False,indent=2),'utf-8');temp.replace(self.config_path)
 
-    def select(self,i):
-        self.route=self.items[i]
-        self.combo.configure(values=[r['name'] for r in self.items]);self.combo.current(i)
-        self.settings['active']=self.route['id'];self.save_settings()
-        m=self.route['map'];area=self.area_by_id.get(m['id'])
+    def select(self,i, *, persist=True):
+        if i is not None and not 0 <= i < len(self.items):
+            return
+        route = self.items[i] if i is not None else None
+        view = self._prepare_route_view(route)
+        save_active = self._apply_route_selection(i, view)
+        if persist and save_active:
+            self.save_settings()
+
+    def _prepare_route_view(self, route):
+        if route is None:
+            return self.default_map, {}, '未选择路线'
+        m = route['map']
+        area = self.area_by_id.get(m['id'])
         from route_symbols import symbols_for
-        self.route_symbols = symbols_for(self.route, area)
+        symbols = symbols_for(route, area)
         if m.get('image'):
-            self.img=Image.open(self.lib.image_path(m['image'])).convert('RGB');label='随包自定义地图'
+            path, label = self.lib.image_path(m['image']), '随包自定义地图'
         elif area:
-            self.img=Image.open(area['image']).convert('RGB');label=f"{area['name']} · 素素地图 · CC BY-NC 4.0"
+            path, label = area['image'], f"{area['name']} · 素素地图 · CC BY-NC 4.0"
         else:
-            self.img=self.default_map;label='录屏试用区 · 示例点位'
-        self.source_label.configure(text=label+'  /  连线表示访问顺序')
+            return self.default_map, symbols, '随附地图 · 示例点位'
+        with Image.open(path) as image:
+            return image.convert('RGB'), symbols, label
+
+    def _apply_route_selection(self, i, view):
+        self.route = self.items[i] if i is not None else None
+        self.img, self.route_symbols, label = view
+        self.source_label.configure(text=label)
+        self.combo.configure(values=[r['name'] for r in self.items])
+        has_route = self.route is not None
+        self.combo.configure(state='readonly' if has_route else 'disabled')
+        for button in self.route_buttons:
+            button.state(['!disabled'] if has_route else ['disabled'])
+        for widget in self.route_mode.winfo_children():
+            if widget.winfo_class() == 'TCheckbutton':
+                widget.state(['!disabled'] if has_route else ['disabled'])
+        self.list.configure(state='normal')
+        self.drag = None
+        self.list_drag = None
+        if not has_route:
+            self.combo.set('')
+            self.route_mode.mode.set(ROUTE_FOLLOWING)
+            save_active = 'active' in self.settings
+            self.settings.pop('active', None)
+        else:
+            self.route_mode.mode.set(self.route['mode'])
+            self.combo.current(i)
+            self.settings['active'] = self.route['id']
+            save_active = True
         self.start_xy=None;self.mode='browse';self.fit();self.refresh();self.set_mode('browse')
+        if not has_route:
+            self.list.configure(state='disabled')
+        return save_active
+
+    def delete_route(self):
+        route = self.route
+        if route is None or self.nav is not None:
+            return
+        if getattr(self, '_confirming_archive', False):
+            return
+        self._confirming_archive = True
+        try:
+            confirmed = messagebox.askyesno(
+                '删除路线',
+                f'从活动列表移除「{route["name"]}」？\n\n'
+                '仅将此路线的清单（含已保存的本趟采集进度）移至资料库的 archived_routes。'
+                '附图、探索记录和已导出的 ZIP 保持不变。',
+                default=messagebox.NO, parent=self.root)
+        finally:
+            self._confirming_archive = False
+        if not confirmed or self.route is not route or self.nav is not None:
+            return
+        route_id = route['id']
+        index = self.items.index(route)
+        adjacent = index + 1 if index + 1 < len(self.items) else index - 1
+        successor = self.items[adjacent] if adjacent >= 0 else None
+        try:
+            view = self._prepare_route_view(successor)
+        except (OSError, ValueError, RuntimeError, SyntaxError, Image.DecompressionBombError) as exc:
+            error_log.show_error(self.root, 'app.archive.preview', exc, title='路线归档失败',
+                                 message='无法打开相邻路线；当前路线未归档。')
+            return
+        try:
+            backup = self.lib.archive_route(route_id)
+        except (OSError, ValueError, RuntimeError) as exc:
+            error_log.show_error(self.root, 'app.archive.write', exc, title='路线归档失败')
+            return
+
+        self.items.pop(index)
+        self.progress_errors.pop(route_id, None)
+        self.planner_undo.pop(route_id, None)
+        self.ambiguous_progress.discard(route_id)
+        save_active = self._apply_route_selection(min(index, len(self.items)-1) if self.items else None, view)
+        if self.route is not None:
+            self.status.set(f'已归档「{route["name"]}」 · {backup.parent.name}')
+        if save_active:
+            try:
+                self.save_settings()
+            except OSError as exc:
+                error_log.show_error(self.root, 'app.settings', exc, title='无法保存路线选择',
+                                     message='路线已归档，但无法保存当前路线选择到设置。', warning=True)
 
     def refresh(self,idx=None):
+        if self.route is None:
+            self.list.delete(0, 'end')
+            self.subtitle.set('暂无路线')
+            self.draw()
+            return
         if idx is None:idx=self.index()
         pts=self.route['points'];prog=self.route['progress'];self.list.delete(0,'end')
         for i,p in enumerate(pts):
-            mark=('✓' if prog[i]=='done' else '↷') if i<len(prog) else ('◆' if p['type']=='waypoint' else '●')
+            action = prog[i] if i < len(prog) else None
+            mark = '✓' if action == 'done' else '↷' if action == 'skip' else '◆' if p['type']=='waypoint' else '●'
             hint = getattr(self, 'route_symbols', {}).get(p['id'], {}).get('level_hint', '')
             title = ' '.join(part for part in (hint, p['name']) if part)
             self.list.insert('end',f" {mark}   {i+1:02}   {title}" + (f"  [{len(p['images'])}图]" if p['images'] else ''))
@@ -164,18 +394,57 @@ class App:
     def index(self):
         selected=self.list.curselection();return selected[0] if selected else None
 
+    def _progress_error(self):
+        if self.route is None:
+            return '暂无路线，请新建或导入 ZIP。'
+        feedback = self.progress_errors.get(self.route['id'])
+        if feedback:
+            self.status.set(feedback)
+        return feedback
+
     def save(self,idx=None):
-        self.lib.save(self.route);self.refresh(idx)
+        if not self._progress_error():
+            # This path saves point edits and resets, not indexed progress.
+            route_id = self.route['id']
+            if self.planner_undo.pop(route_id, None) and self.route['progress']:
+                self.ambiguous_progress.add(route_id)
+            self.lib.save(self.route);self.refresh(idx)
+            if not self.route['progress']:
+                self.ambiguous_progress.discard(route_id)
+
+    def change_route_mode(self, mode):
+        if self.route is None:
+            return
+        if self._progress_error():
+            self.route_mode.mode.set(self.route['mode'])
+            return
+        try:
+            self.lib.save(dict(self.route, mode=mode))
+        except (OSError, ValueError) as exc:
+            self.route_mode.mode.set(self.route['mode'])
+            error_log.show_error(self.root, 'app.route_mode', exc, title='路线模式保存失败')
+            return
+        self.route['mode'] = mode
+        self.draw()
 
     def permit_structure(self):
+        if self._progress_error():
+            return False
         if self.route['progress']:
             messagebox.showinfo('路线进行中','请先重置本趟进度，再调整路线结构。',parent=self.root);return False
         return True
 
     def set_mode(self,mode):
+        if self.route is None:
+            self.status.set('暂无路线，请新建、导入 ZIP 或返回素素地图首页。')
+            return
         if mode in ('waypoint','resource') and not self.permit_structure():return
+        previous_mode=self.mode
         self.mode=mode
-        self.status.set(dict(browse='滚轮缩放，拖动空白处平移；拖动标记可微调位置。',resource='在地图上点击资源位置，再填写名称和说明。',waypoint='点击两点之间的路线段插入路径点，保存后可拖动到实际位置。',start='点击地图指定最近邻排序的出发位置。')[mode])
+        hint=dict(browse='滚轮缩放，拖动空白处平移；拖动标记可微调位置。',resource='在地图上点击资源位置，再填写名称和说明。',waypoint=('点击两点之间的路线段插入路径点，保存后可拖动到实际位置。' if self.route['mode']==ROUTE_FOLLOWING else '此路线隐藏折线；在地图点段上插入，或先切换到「显示路线」。'),start='点击地图指定最近邻排序的出发位置。')[mode]
+        self.status.set(hint)
+        if self.route['mode']!=ROUTE_FOLLOWING and (mode=='waypoint' or previous_mode=='waypoint'):
+            self.draw()
 
     def fit(self):
         self.zoom=1.0;self.pan=[0,0];self.draw()
@@ -187,14 +456,33 @@ class App:
     def world(self,x,y):
         s,l,t=self.transform();return (x-l)/s,(y-t)/s
 
+    def _paint_map_surround(self, palette):
+        self.canvas.configure(background=palette.map_blank)
+        if self.canvas.find_withtag('planner_basemap'):
+            self._paint_basemap(self.transform())
+
+    def _paint_basemap(self, transform):
+        c = self.canvas
+        s, l, t = transform
+        tile = self.img.transform((c.winfo_width(), c.winfo_height()), Image.Transform.AFFINE,
+                                  (1/s, 0, -l/s, 0, 1/s, -t/s), Image.Resampling.BILINEAR,
+                                  fillcolor=c.cget('background'))
+        self.photo = ImageTk.PhotoImage(tile, master=c)
+        if c.find_withtag('planner_basemap'):
+            c.itemconfigure('planner_basemap', image=self.photo)
+        else:
+            c.create_image(0, 0, image=self.photo, anchor='nw', tags='planner_basemap')
+
     def draw(self):
         c=self.canvas;c.delete('all');w=c.winfo_width();h=c.winfo_height()
         if w<2 or h<2:return
         s,l,t=self.transform()
-        self.photo=ImageTk.PhotoImage(self.img.transform((w,h),Image.Transform.AFFINE,(1/s,0,-l/s,0,1/s,-t/s),Image.Resampling.BILINEAR,fillcolor='#172e47'))
-        c.create_image(0,0,image=self.photo,anchor='nw')
+        self._paint_basemap((s,l,t))
+        if self.route is None:
+            return
         pts=self.route['points'];coords=[(l+p['x']*s,t+p['y']*s) for p in pts]
-        if len(coords)>1:c.create_line(*[v for xy in coords for v in xy],fill='#ffd471',width=2,dash=(6,3))
+        if len(coords)>1 and (self.route['mode']==ROUTE_FOLLOWING or self.mode=='waypoint'):
+            c.create_line(*[v for xy in coords for v in xy],fill='#ffd471',width=2,dash=(6,3),tags='route_line')
         for i,(p,(x,y)) in enumerate(zip(pts,coords)):
             is_way=p['type']=='waypoint'
             if (is_way and self.filter.get()=='仅资源点') or (not is_way and self.filter.get()=='仅路径点'):continue
@@ -206,7 +494,8 @@ class App:
                 self.symbol_renderer.draw(x,y,symbol,number=i+1,explored=self.is_explored(self.route['map'],symbol))
                 if i==self.index():c.create_oval(x-17,y-17,x+17,y+17,outline='white',width=2)
                 continue
-            color='#a5b6c9' if i<len(self.route['progress']) else ('#ffd482' if is_way else '#95dfff')
+            hist = self.route['progress']
+            color='#a5b6c9' if i<len(hist) and hist[i] is not None else ('#ffd482' if is_way else '#95dfff')
             if i==self.index():c.create_oval(x-14,y-14,x+14,y+14,outline='white',width=2)
             if is_way:c.create_polygon(x,y-12,x+12,y,x,y+12,x-12,y,fill=color,outline='#19344f')
             else:c.create_oval(x-10,y-10,x+10,y+10,fill=color,outline='#19344f')
@@ -218,10 +507,14 @@ class App:
         wx,wy=self.world(e.x,e.y);self.zoom=max(.5,min(8,self.zoom*(1.2 if e.delta>0 else 1/1.2)));s,l,t=self.transform();self.pan[0]+=e.x-l-wx*s;self.pan[1]+=e.y-t-wy*s;self.draw()
 
     def press(self,e):
+        if self.route is None:
+            self.drag = (None, e.x, e.y, None)
+            return
         x,y=self.world(e.x,e.y);pts=self.route['points'];s=self.transform()[0]
         if self.mode=='browse':
             near=next((i for i in reversed(range(len(pts))) if math.dist((x,y),(pts[i]['x'],pts[i]['y']))*s<13 and self.filter.get() in ('全部点位','仅路径点' if pts[i]['type']=='waypoint' else '仅资源点')),None)
-            self.drag=(near,e.x,e.y)
+            origin = (pts[near]['x'], pts[near]['y']) if near is not None else None
+            self.drag=(near,e.x,e.y,origin)
             if near is not None:self.list.selection_clear(0,'end');self.list.selection_set(near);self.draw()
             return
         if not (0<=x<self.img.width and 0<=y<self.img.height):return
@@ -240,15 +533,79 @@ class App:
 
     def move(self,e):
         if not self.drag:return
-        i,oldx,oldy=self.drag
+        i,oldx,oldy,origin=self.drag
         if i is None:self.pan[0]+=e.x-oldx;self.pan[1]+=e.y-oldy
-        elif not self.route['progress']:
+        elif (e.x,e.y)!=(oldx,oldy) and not self.route['progress'] and not self._progress_error():
             x,y=self.world(e.x,e.y);self.route['points'][i].update(x=max(0,min(self.img.width-1,round(x))),y=max(0,min(self.img.height-1,round(y))))
-        self.drag=(i,e.x,e.y);self.draw()
+        self.drag=(i,e.x,e.y,origin);self.draw()
 
     def release(self,_):
-        if self.drag and self.drag[0] is not None:self.save(self.drag[0])
+        if self.drag:
+            i,_,_,origin=self.drag
+            if i is not None:
+                p=self.route['points'][i]
+                if (p['x'],p['y'])!=origin:self.save(i)
         self.drag=None
+
+    def export_exploration(self):
+        import exploration_transfer
+
+        path = filedialog.asksaveasfilename(
+            parent=self.root, title='导出探索进度', defaultextension='.json',
+            filetypes=[('探索进度 JSON', '*.json')])
+        if not path:
+            return False
+        try:
+            document = exploration_transfer.build_document(self.exploration.marked)
+            Path(path).write_text(exploration_transfer.dumps(document), encoding='utf-8')
+        except (OSError, ValueError, TypeError) as exc:
+            error_log.show_error(self.root, 'app.exploration.export', exc,
+                                 title='探索进度导出失败')
+            return False
+        self.status.set('探索进度已导出。')
+        messagebox.showinfo('导出探索进度', '探索进度已导出。', parent=self.root)
+        return True
+
+    def import_exploration(self):
+        import exploration_transfer
+
+        path = filedialog.askopenfilename(
+            parent=self.root, title='导入探索进度',
+            filetypes=[('探索进度 JSON', '*.json')])
+        if not path:
+            return False
+        try:
+            document = exploration_transfer.parse_document(
+                Path(path).read_text(encoding='utf-8'))
+            known_points = {
+                str(area['id']): {str(point['id']) for point in area.get('points', ())}
+                for area in self.catalog
+            }
+            preview = exploration_transfer.preview_import(
+                self.exploration.marked, known_points, document)
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            error_log.show_error(self.root, 'app.exploration.import', exc,
+                                 title='探索进度导入失败')
+            return False
+        report = exploration_transfer.format_report(preview)
+        if not preview.new or not messagebox.askokcancel(
+                '导入探索进度', report, parent=self.root):
+            return False
+        try:
+            result = exploration_transfer.commit_import(self.exploration, preview)
+        except (OSError, ValueError, TypeError) as exc:
+            error_log.show_error(self.root, 'app.exploration.import', exc,
+                                 title='探索进度导入失败')
+            return False
+        if result.added:
+            home = getattr(self, 'home', None)
+            if home is not None and home.winfo_exists():
+                home.refresh_explored()
+            self.refresh()
+        self.status.set(f'探索进度已合并，新增 {result.added} 项。')
+        messagebox.showinfo(
+            '导入探索进度', f'探索进度已合并，新增 {result.added} 项。', parent=self.root)
+        return bool(result.added)
 
     def search_catalog(self):
         from susu_ui import choose_points
@@ -256,10 +613,14 @@ class App:
         if home is None or not home.winfo_exists():
             self.home = choose_points(
                 self.root, self.catalog, self.save_home_route, on_navigate=self.navigate_home,
+                on_free_navigate=self.free_navigate_home,
                 on_legacy=self.show_legacy, on_exit=self.close, is_explored=self.is_explored,
                 on_explored=self.mark_explored, on_mark_route=self.mark_route,
+                on_unmark_route=self.unmark_route,
                 on_import=self.import_home_route, on_export=self.export_home_route,
-                on_settings=lambda: self.configure(self.home))
+                on_export_exploration=self.export_exploration,
+                on_import_exploration=self.import_exploration,
+                on_settings=lambda: self.configure(self.home), include_mode=True)
         self.root.withdraw();self.home.deiconify();self.home.lift()
 
     def is_explored(self, area, point):
@@ -269,11 +630,49 @@ class App:
         self.exploration.change(area['id'], point['id'], value)
 
     def mark_saved_route(self):
+        if self.route is None:
+            return
         from route_symbols import symbols_for
         area = self.area_by_id.get(self.route['map']['id'])
         symbols = symbols_for(self.route, area)
         entries = [symbols.get(p['id']) for p in self.route['points']]
         self.mark_route(area, self.route['name'], entries, self.root)
+
+    def mark_saved_route_unexplored(self):
+        if self.route is None:
+            return
+        from route_symbols import symbols_for
+        area = self.area_by_id.get(self.route['map']['id'])
+        symbols = getattr(self, 'route_symbols', None) or symbols_for(self.route, area)
+        entries = [symbols.get(p['id']) for p in self.route['points']]
+        self.unmark_route(self.route['map']['id'], self.route['name'], entries, self.root)
+
+    def unmark_route(self, area_id, name, entries, parent):
+        import sqlite3
+        ids = [str(p['id']) for p in entries if p and p.get('type') != 'waypoint' and p.get('id') is not None]
+        unique = set(ids)
+        existing = sum(self.exploration.contains(area_id, key) for key in unique)
+        summary = (f'将 {existing} 个资源点重置为未探索（清除所有来源的已探索标记），'
+                   f'跳过 {len(entries)-len(ids)} 个自由或未匹配点，重复 {len(ids)-len(unique)} 个。')
+        if not existing:
+            messagebox.showinfo('整条路线标记未探索', summary, parent=parent)
+            return 0
+        if not messagebox.askyesno('整条路线标记未探索',
+                                   f'将「{name}」中的资源标记为未探索？\n{summary}\n'
+                                   '这是同一区域共享的探索状态，含同一点的其他路线也会更新；路线进度不变。',
+                                   parent=parent):
+            return 0
+        try:
+            removed = self.exploration.clear_many(area_id, unique)
+        except (OSError, sqlite3.Error) as exc:
+            error_log.show_error(parent, 'app.exploration', exc, title='探索标记保存失败')
+            return 0
+        if getattr(self, 'home', None) and self.home.winfo_exists():
+            self.home.refresh_explored()
+        self.draw()
+        msg = f'已将 {removed} 个资源点重置为未探索'
+        self.status.set(msg)
+        return removed
 
     def mark_route(self, area, name, entries, parent):
         import sqlite3
@@ -290,7 +689,7 @@ class App:
         try:
             added = self.exploration.mark_many(area['id'], unique)
         except (OSError, sqlite3.Error) as exc:
-            messagebox.showerror('探索标记保存失败', str(exc), parent=parent)
+            error_log.show_error(parent, 'app.exploration', exc, title='探索标记保存失败')
             return
         if getattr(self, 'home', None) and self.home.winfo_exists():
             self.home.refresh_explored()
@@ -303,20 +702,106 @@ class App:
         if getattr(self,'home',None) and self.home.winfo_exists():self.home.withdraw()
         self.root.deiconify();self.root.lift()
 
-    def save_home_route(self,area,name,selected):
-        self.create_catalog_route(area,name,selected)
+    def save_home_route(self,area,name,selected,mode=ROUTE_FOLLOWING):
+        self.create_catalog_route(area,name,selected,mode)
         self.show_legacy()
 
-    def navigate_home(self,area,name,selected):
-        self.create_catalog_route(area,name,selected)
-        self.home.withdraw()
+    def _choose_live_target(self, parent):
+        from window_picker import choose_target
         try:
-            self.navigate(False,return_home=True)
+            return choose_target(parent, self.settings.get('game_title'))
+        except (OSError, ValueError) as exc:
+            error_log.show_error(parent, 'app.select_target', exc, title='无法选择游戏窗口')
+            return None
+
+    def navigate_home(self,area,name,selected,mode=ROUTE_FOLLOWING):
+        if self.nav is not None:
+            return
+        target = self._choose_live_target(self.home)
+        if target is None:
+            return
+        initial_route = self.route
+        initial_items = list(self.items)
+        initial_settings = dict(self.settings)
+        try:
+            self.create_catalog_route(area,name,selected,mode)
+            self.save_settings()
+            self.navigate(return_home=True, target=target)
+            if self.nav is not None:
+                self.home.withdraw()
+            if self.nav is None:
+                self.search_catalog()
         finally:
-            if self.nav is None:self.search_catalog()
+            if self.nav is None:
+                target.close()
+                if self.route is not initial_route:
+                    if self.route in self.items:
+                        self.items.remove(self.route)
+                    self.route = initial_route
+                    self.items[:] = initial_items
+                    self.settings.clear()
+                    self.settings.update(initial_settings)
+                    self.save_settings()
+
+    def free_navigate_home(self, area):
+        """Show only the area map and live position, without creating or changing routes."""
+        if self.nav is not None:
+            return
+        parent = self.home if getattr(self, 'home', None) and self.home.winfo_exists() else self.root
+        target = self._choose_live_target(parent)
+        if target is None:
+            return
+        try:
+            with Image.open(area['image']) as image:
+                map_image = image.convert('RGB')
+        except (OSError, ValueError, Image.DecompressionBombError) as exc:
+            target.close()
+            error_log.show_error(parent, 'app.free_navigation.map', exc, title='无法打开区域底图')
+            return
+        from overlay import Navigator, effective_capture_mode
+        cfg = dict(self.settings)
+        # A path saved by an older replay build is ignored, not forwarded.
+        cfg.pop('video', None)
+        initial_positions = {key: cfg.get(key) for key in ('geometry', 'stop_position')}
+        cfg['_diagnostics_root'] = str(DIAGNOSTICS_DIR)
+        cfg['susu_area'] = area
+        cfg['route_symbols'] = {}
+        cfg['capture_mode'] = effective_capture_mode(self.settings)
+        # The transient route is never saved or selected; the picker keeps its draft.
+        route = dict(id='free-navigation', name='自由导航',
+                     map={key: area[key] for key in ('id', 'version', 'width', 'height')},
+                     mode=ROUTE_FOLLOWING, points=[], progress=[])
+
+        def back():
+            self.nav = None
+            self._persist_navigation_positions(cfg, initial_positions)
+            if getattr(self, 'home', None) and self.home.winfo_exists():
+                self.search_catalog()
+            else:
+                self.root.deiconify()
+
+        try:
+            self.nav = Navigator(self.root, route, map_image, self.lib.image_path, None, back, cfg,
+                                 target=target, free=True)
+        except TargetLost as exc:
+            if isinstance(exc, ObserverFailed):
+                error_log.show_details(parent, exc.details, title='无法开始自由导航',
+                                       message='无法验证所选窗口；请重新选择游戏窗口。')
+            else:
+                messagebox.showinfo('无法开始自由导航', '所选游戏窗口已失效；请重新选择。', parent=parent)
+            return
+        except Exception as exc:
+            error_log.show_error(parent, 'app.free_navigation.start', exc, title='无法开始自由导航')
+            return
+        finally:
+            if self.nav is None:
+                target.close()
+        self.root.withdraw()
+        if getattr(self, 'home', None) and self.home.winfo_exists():
+            self.home.withdraw()
 
     @staticmethod
-    def catalog_route(area,name,selected):
+    def catalog_route(area,name,selected,mode=ROUTE_FOLLOWING):
         m={k:area[k] for k in ('id','version','width','height')}
         points=[]
         for entry in selected:
@@ -324,20 +809,22 @@ class App:
             if entry.get('type')=='waypoint':p.update(type='waypoint',note='自定义路径点')
             else:p['resource_id']=str(entry['id'])
             p.update(x=entry['x'], y=entry['y']);points.append(p)
-        return dict(id=uuid4().hex,name=name,map=m,points=points,progress=[])
+        return dict(id=uuid4().hex,name=name,map=m,mode=mode,points=points,progress=[])
 
-    def create_catalog_route(self,area,name,selected):
-        route = self.catalog_route(area, name, selected)
+    def create_catalog_route(self,area,name,selected,mode=ROUTE_FOLLOWING):
+        route = self.catalog_route(area, name, selected, mode)
         self.lib.save(route);self.items.append(route);self.select(len(self.items)-1)
 
     def new(self):
-        name=simpledialog.askstring('新建路线','路线名称',parent=self.root)
+        from point_editor import ask_route_name
+
+        name=ask_route_name(self.root)
         if name and name.strip():
-            route=dict(id=uuid4().hex,name=name.strip(),map=self.map_info.copy(),points=[],progress=[]);self.lib.save(route);self.items.append(route);self.select(len(self.items)-1);self.set_mode('resource')
+            route=dict(id=uuid4().hex,name=name.strip(),map=self.map_info.copy(),mode=ROUTE_FOLLOWING,points=[],progress=[]);self.lib.save(route);self.items.append(route);self.select(len(self.items)-1);self.set_mode('resource')
 
     def edit(self):
         i=self.index()
-        if i is None:return
+        if i is None or self._progress_error():return
         def commit(p):self.route['points'][i]=p;self.save(i)
         edit_point(self.root,self.route['points'][i],self.lib,commit)
 
@@ -357,6 +844,8 @@ class App:
         if start is not None and start!=end:self.shift(start,end)
 
     def shift(self,start,end):
+        if self.route is None:
+            return
         pts=self.route['points']
         if 0<=end<len(pts) and self.permit_structure():pts.insert(end,pts.pop(start));self.save(end)
 
@@ -369,58 +858,135 @@ class App:
         if self.start_xy is None:self.set_mode('start');self.status.set('先在地图上点出发位置，再点击最近邻排序。');return
         if messagebox.askyesno('重排路线','按距出发位置最近的点依次访问，替换当前顺序？',parent=self.root):self.route['points']=nearest(self.route['points'],self.start_xy);self.save(0)
 
-    def progress(self,action):
+    def progress(self, action):
+        """Manual progress from the planner, outside a navigation session."""
+        if feedback := self._progress_error():
+            return feedback
+        hist = self.route['progress']
+        route_id = self.route['id']
+        steps = self.planner_undo.get(route_id)
+        if action == 'undo' and hist:
+            if steps:
+                index, change = steps[-1]
+            elif route_id in self.ambiguous_progress or None in hist:
+                feedback = '无法确定上次操作的点位；未撤销路线进度。'
+                self.status.set(feedback)
+                return feedback
+            else:
+                # With no in-memory provenance (e.g. after a restart), a dense
+                # saved history has no indication of an earlier gap or action order.
+                index, change = len(hist)-1, (None, False)
+            success, feedback, _ = self.navigation_progress(action, index, change, planner=True)
+            if success and steps:
+                steps.pop()
+                if not steps:
+                    self.planner_undo.pop(route_id)
+        elif action in ('done', 'skip'):
+            index = next((i for i, value in enumerate(hist) if value is None), len(hist))
+            if index >= len(self.route['points']):
+                return
+            success, feedback, change = self.navigation_progress(action, index, None, planner=True)
+            if success:
+                # Planner actions fill an empty slot, so at most one token per point.
+                self.planner_undo.setdefault(route_id, []).append((index, change))
+        else:
+            return
+        return feedback
+
+    def navigation_progress(self, action, index, change, *, planner=False):
+        """Apply an indexed manual change and return its undo token on success."""
         from contextlib import nullcontext
         import sqlite3
         from route_symbols import symbols_for
-        hist = self.route['progress']
-        if action == 'undo' and hist:
-            index, previous, updated = len(hist)-1, hist[-1], hist[:-1]
-        elif action in ('done', 'skip') and len(hist) < len(self.route['points']):
-            index, previous, updated = len(hist), action, hist + [action]
-        else:
-            return
+
+        if feedback := self._progress_error():
+            return False, feedback, None
+        history = self.route['progress']
+        previous = history[index] if index < len(history) else None
+        # An already confirmed point can be revisited after an automatic gap.
+        # Skipping it again must not erase prior confirmation or its source.
+        current = change[0] if action == 'undo' else 'done' if previous == 'done' else action
         p = self.route['points'][index]
         area = self.area_by_id.get(self.route['map']['id'])
-        symbol = symbols_for(self.route, area).get(p['id']) if previous == 'done' else None
-        transaction = nullcontext()
+        symbol = symbols_for(self.route, area).get(p['id']) if 'done' in (previous, current) else None
+        source = self.route['id']+'/'+p['id']
         feedback = {'done': '已完成', 'skip': '已跳过', 'undo': '已撤销'}[action]
-        if symbol:
-            transaction = self.exploration.changing(area['id'], symbol['id'], action == 'done', self.route['id']+'/'+p['id'])
-            if action == 'done':
-                feedback = '已完成 · 已探索'
+        if symbol and action == 'done':
+            feedback += ' · 已探索'
+        feedback += ' · ' + p['name']
+
+        # Gaps represent the absence of manual action, not saved arrivals.
+        updated = history.copy()
+        updated.extend([None] * (index+1-len(updated)))
+        updated[index] = current
+        while updated and updated[-1] is None:
+            updated.pop()
         saved = False
+        had_mark = False
+        source_changed = False
         try:
+            transaction = nullcontext()
+            if symbol and action == 'done':
+                had_mark = self.exploration.contains_source(area['id'], symbol['id'], source)
+                source_changed = not had_mark
+                transaction = self.exploration.changing(area['id'], symbol['id'], True, source)
+            elif symbol and action == 'undo' and previous == 'done' and change is not None and change[1] is not None:
+                source_changed = True
+                transaction = self.exploration.changing(area['id'], symbol['id'], change[1], source)
             with transaction:
-                self.lib.save(dict(self.route, progress=updated))
-                saved = True
+                if updated != history:
+                    self.lib.save(dict(self.route, progress=updated))
+                    saved = True
         except (OSError, ValueError, sqlite3.Error) as exc:
+            entry = error_log.record_error('app.progress', exc)
+            feedback = '保存失败；可在本机错误日志中查看安全详情。'
             if saved:  # SQLite commit failed after the route file was replaced.
-                self.lib.save(self.route)
-            feedback = f'保存失败：{exc}'
+                try:
+                    self.lib.save(self.route)
+                except (OSError, ValueError, sqlite3.Error) as rollback_exc:
+                    entry = error_log.record_error('app.progress.rollback', rollback_exc)
+                    feedback = '路线进度与探索记录可能不一致；已暂停手动推进，请先备份并核对路线与探索库。'
+                    self.progress_errors[self.route['id']] = feedback
+            if planner:
+                error_log.show_details(self.root, entry, message=feedback)
+            elif self.nav is not None:
+                self.nav.pending_error_details = entry
             self.status.set(feedback)
-            return feedback
-        self.route['progress'] = updated
-        self.refresh(len(updated))
+            return False, feedback, None
+        route_id = self.route['id']
+        if not planner and (saved or source_changed):
+            if self.planner_undo.pop(route_id, None):
+                self.ambiguous_progress.add(route_id)
+        if not updated:
+            self.ambiguous_progress.discard(route_id)
+        elif None in history or None in updated:
+            self.ambiguous_progress.add(route_id)
+        if saved:
+            self.route['progress'] = updated
+            self.refresh(index if action == 'undo' else index+1)
         if symbol and getattr(self, 'home', None) and self.home.winfo_exists():
             self.home.refresh_explored()
-        feedback += ' · ' + p['name']
         self.status.set(feedback)
-        return feedback
+        return True, feedback, (previous, had_mark if action == 'done' else None)
 
     def reset(self):
-        if messagebox.askyesno('重置进度','重新开始这条路线的采集？',parent=self.root):self.route['progress']=[];self.save(0)
+        if self._progress_error():
+            return
+        if messagebox.askyesno('重置路线进度', '清除这条路线的完成和跳过记录，下次导航从第 1 点开始。\n地图上的探索标记不会清除。确定重置？', parent=self.root):
+            self.route['progress'] = []
+            self.save(0)
 
     def export(self):
-        self.export_route(self.route, self.root)
+        if self.route is not None:
+            self.export_route(self.route, self.root)
 
-    def export_home_route(self, area, name, selected):
-        self.export_route(self.catalog_route(area, name, selected), self.home)
+    def export_home_route(self, area, name, selected, mode=ROUTE_FOLLOWING):
+        self.export_route(self.catalog_route(area, name, selected, mode), self.home)
 
     def export_route(self, route, parent):
         pts = route['points']
         n = sum(len(p['images']) for p in pts)
-        summary = (f"{route['name']}\n{len(pts)} 个有序点位，{n} 张关联参考图\n地图包 "
+        summary = (f"{route['name']}\n{MODE_LABELS[route['mode']]}\n{len(pts)} 个有序点位，{n} 张关联参考图\n地图包 "
                    f"{route['map']['id']} @ {route['map']['version']}\n\n请检查附图内的个人信息，并确认具有分享权限。")
         if not messagebox.askokcancel('分享预览', summary, parent=parent):
             return
@@ -430,7 +996,7 @@ class App:
         try:
             self.lib.export_zip(route, path)
         except (OSError, ValueError) as exc:
-            messagebox.showerror('导出失败', str(exc), parent=parent)
+            error_log.show_error(parent, 'app.export', exc, title='导出失败')
             return
         self.status.set('已导出路线 ZIP。')
 
@@ -451,7 +1017,8 @@ class App:
                 return False
             route = self.lib.import_zip(path)
         except (ValueError, OSError) as exc:
-            messagebox.showerror('导入失败', str(exc), parent=parent)
+            error_log.show_error(parent, 'app.import', exc, title='导入失败',
+                                 message='请检查 ZIP 是否完整，且与当前地图版本兼容。')
             return False
         self.items.append(route)
         self.select(len(self.items)-1)
@@ -460,28 +1027,105 @@ class App:
 
     def configure(self, parent=None):
         from settings_ui import configure
-        configure(self.root if parent is None else parent, self.settings, self.save_settings)
+        win = getattr(self, '_settings_window', None)
+        if win is not None and win.winfo_exists():
+            win.lift()
+        else:
+            nav = getattr(self, 'nav', None)
+            diagnostic_session = getattr(nav, 'diagnostic_session', None)
+            # The dialog stages and rolls back its fields in the first map;
+            # runtime diagnostics are read from the separate fallback map.
+            settings_for_ui = ChainMap(self.settings, {
+                '_diagnostics_directory': str(DIAGNOSTICS_DIR),
+                '_diagnostics_errors': diagnostic_session.errors if diagnostic_session else None,
+                '_diagnostics_migration_failed': bool(getattr(self, 'diagnostics_migration', None)
+                                                      and self.diagnostics_migration.failed),
+                # Guided calibration reuses the same explicit window chooser;
+                # private runtime hooks never reach settings.json.
+                '_choose_target': getattr(self, '_choose_live_target', None),
+            })
+            win = self._settings_window = configure(
+                self.root if parent is None else parent, settings_for_ui, self.save_settings)
 
-    def navigate(self,replay,return_home=False):
-        from overlay import Navigator
+            def refresh_after_settings(event):
+                # The rare-kibo lock or a saved capture choice may have changed.
+                if event.widget is win:
+                    refresh = getattr(self, '_refresh_capture_button', None)
+                    if refresh is not None:
+                        refresh()
+            win.bind('<Destroy>', refresh_after_settings, add='+')
+        return win
+
+    def _persist_navigation_positions(self, settings, baseline=None):
+        baseline = self.settings if baseline is None else baseline
+        positions = {key: settings[key] for key in ('geometry', 'stop_position')
+                     if key in settings and settings[key] != baseline.get(key)}
+        if not positions:
+            return False
+        self.settings.update(positions)
+        try:
+            self.save_settings()
+        except OSError as exc:
+            error_log.record_error_async('app.settings', exc)
+            return False
+        return True
+
+    def navigate(self, return_home=False, *, target=None, capture_mode=None):
+        if self.nav is not None or self._progress_error():
+            return
+        from overlay import Navigator, effective_capture_mode
         if not self.route['points']:self.status.set('先添加至少一个点位。');return
+        self._refresh_capture_button()
         area=self.area_by_id.get(self.route['map']['id'])
         if self.route['map'].get('image') or (area is None and self.route['map']['id']!=self.map_info['id']):
             messagebox.showinfo('导航区域','此自定义地图尚未校准。',parent=self.root);return
         cfg=dict(self.settings)
+        # A path saved by an older replay build is ignored, not forwarded.
+        cfg.pop('video', None)
+        initial_positions = {key: cfg.get(key) for key in ('geometry', 'stop_position')}
+        cfg['_diagnostics_root'] = str(DIAGNOSTICS_DIR)
         if area:
             cfg['susu_area']=area
             cfg['route_symbols']=self.route_symbols
-        if replay:
-            path=VIDEO if VIDEO and Path(VIDEO).is_file() else filedialog.askopenfilename(parent=self.root,filetypes=[('录屏','*.mp4')])
-            if not path:return
-            cfg['video']=path
-        elif not area and not messagebox.askokcancel('确认游戏区域','请确认角色位于随附地图的沿岸试用区，游戏为 1920×1080 无边框。点击确定后切回游戏。',parent=self.root):return
+        cfg['capture_mode'] = effective_capture_mode(
+            {**self.settings, 'capture_mode': capture_mode or self.settings.get('capture_mode', FIXED)})
+        if not area and not messagebox.askokcancel('确认游戏区域','请确认角色位于随附地图的沿岸试用区，游戏为 1920×1080 无边框。',parent=self.root):return
+        if target is None:
+            target = self._choose_live_target(self.root)
+            if target is None:
+                return
         def back():
-            self.nav=None;self.refresh()
+            self.nav = None
+            self._persist_navigation_positions(cfg, initial_positions)
+            self.refresh()
+            if self.route is not None:
+                self.archive_button.state(['!disabled'])
             if return_home:self.search_catalog()
             else:self.root.deiconify()
-        self.nav=Navigator(self.root,self.route,self.img,self.lib.image_path,self.progress,back,cfg)
+        try:
+            self.nav=Navigator(self.root,self.route,self.img,self.lib.image_path,None,back,cfg,
+                               on_indexed_progress=self.navigation_progress, progress_error=self._progress_error,
+                               target=target)
+        except TargetLost as exc:
+            if target is not None and not return_home:
+                target.close()
+            parent = self.home if return_home else self.root
+            if isinstance(exc, ObserverFailed):
+                error_log.show_details(parent, exc.details, title='无法开始导航',
+                                       message='无法验证所选窗口；请重新选择游戏窗口。')
+            else:
+                messagebox.showinfo('无法开始导航', '所选游戏窗口已失效；请重新选择。', parent=parent)
+            return
+        except Exception as exc:
+            if target is not None and not return_home:
+                try:
+                    target.close()
+                except Exception as cleanup_exc:
+                    error_log.record_error_async('navigation.cleanup', cleanup_exc)
+            error_log.show_error(self.home if return_home else self.root, 'navigation.start', exc,
+                                 title='无法开始导航')
+            return
+        self.archive_button.state(['disabled'])
         self.root.withdraw()
 
     def close(self):
@@ -491,16 +1135,43 @@ class App:
 
 def main():
     import ctypes
+    error_log.initialize(DATA)
+    error_log.install_hooks()
     try: ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
-    except (AttributeError,OSError):pass
-    root=tk.Tk()
-    def error(exc,value,tb):
-        import traceback
-        traceback.print_exception(exc,value,tb);messagebox.showerror('操作未完成',str(value),parent=root)
-    root.report_callback_exception=error
-    root.withdraw()
-    planner=App(root)
-    planner.search_catalog()
-    root.mainloop()
+    except (AttributeError,OSError):pass  # optional compatibility step
+    try:
+        root = tk.Tk()
+    except Exception as exc:
+        error_log.record_error('startup.tk', exc)
+        return 1
 
-if __name__=='__main__':main()
+    def error_parent():
+        nav = getattr(planner, 'nav', None)
+        for win in (getattr(nav, 'hud', None), getattr(planner, 'home', None), root):
+            if win is not None and win.winfo_exists() and win.winfo_viewable():
+                return win
+        return root
+
+    planner = None
+    try:
+        error_log.install_tk_hook(root, error_parent)
+        root.withdraw()
+        planner = App(root)
+        planner.search_catalog()
+        # Import only the current mode's historical diagnostics. Never call
+        # this during module import or redirect a failed write to AppData.
+        # Migration is best-effort; failures remain visible through the local
+        # diagnostics status and must not interrupt normal startup with a modal.
+        if getattr(sys, 'frozen', False) or BASE.name.casefold() == 'loftr-runtime':
+            planner.diagnostics_migration = import_legacy_sessions(DATA/'diagnostics', DIAGNOSTICS_DIR)
+        root.mainloop()
+    except Exception as exc:
+        error_log.show_error(root, 'startup.app', exc, title='导航应用启动失败')
+        try:
+            root.destroy()
+        except tk.TclError:
+            pass
+        return 1
+    return 0
+
+if __name__=='__main__':raise SystemExit(main())

@@ -1,13 +1,46 @@
 import tkinter as tk
-from tkinter import ttk, filedialog, messagebox
+from tkinter import ttk, filedialog, messagebox, simpledialog
 from pathlib import Path
 from PIL import Image, ImageTk, ImageOps
+
+from theme import theme_manager
+
+
+class _RouteNameDialog(simpledialog.Dialog):
+    """Keep Tk's stock modal lifecycle but use the shared ttk controls."""
+
+    def body(self, master):
+        def apply_theme(theme):
+            self.configure(background=theme.paper)
+            master.configure(background=theme.paper)
+
+        theme_manager(self.parent).bind(self, apply_theme)
+        ttk.Label(master, text='路线名称', justify='left').grid(row=0, padx=5, sticky='w')
+        self.entry = ttk.Entry(master, name='entry')
+        self.entry.grid(row=1, padx=5, sticky='ew')
+        return self.entry
+
+    def buttonbox(self):
+        box = ttk.Frame(self)
+        ttk.Button(box, text='OK', width=10, style='Accent.TButton', command=self.ok).pack(side='left', padx=5, pady=5)
+        ttk.Button(box, text='Cancel', width=10, command=self.cancel).pack(side='left', padx=5, pady=5)
+        self.bind('<Return>', self.ok)
+        self.bind('<Escape>', self.cancel)
+        box.pack()
+
+    def apply(self):
+        self.result = self.entry.get()
+
+
+def ask_route_name(parent):
+    return _RouteNameDialog(parent, '新建路线').result
 
 
 def preview(parent, paths, index=0):
     if not paths:
         return
     win = tk.Toplevel(parent)
+    theme_manager(parent).bind(win, lambda theme: win.configure(background=theme.paper))
     win.title('路径点参考图')
     label = ttk.Label(win)
     label.pack(padx=10, pady=10)
@@ -33,6 +66,7 @@ def preview(parent, paths, index=0):
 
 def edit_point(parent, point, library, commit):
     win = tk.Toplevel(parent)
+    theme_manager(parent).bind(win, lambda theme: win.configure(background=theme.paper))
     win.title('编辑点位')
     win.transient(parent)
     panel = ttk.Frame(win,padding=16)
@@ -60,7 +94,9 @@ def edit_point(parent, point, library, commit):
             for path in paths:
                 files.append(library.add_image(path))
         except (OSError,ValueError) as exc:
-            messagebox.showerror('图片读取失败',str(exc),parent=win)
+            from error_log import show_error
+            show_error(win, 'app.reference_image', exc, title='图片读取失败',
+                       message='请确认参考图为可读取的 PNG 或 JPEG 文件。')
         refresh()
     def change(op):
         if not box.curselection():

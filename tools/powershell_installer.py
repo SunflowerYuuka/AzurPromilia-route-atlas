@@ -1,4 +1,5 @@
 """Second installer stage, run by the newly extracted private CPython (no pip)."""
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass
 from http.client import HTTPException
@@ -20,7 +21,7 @@ import sys
 import threading
 import time
 from urllib.parse import unquote, urldefrag, urljoin, urlsplit
-from urllib.request import build_opener, HTTPRedirectHandler, Request
+from urllib.request import build_opener, HTTPRedirectHandler, ProxyHandler, Request
 from uuid import uuid4
 import zipfile
 
@@ -32,7 +33,44 @@ OFFICIAL_MODEL = 'https://huggingface.co' + MODEL_PATH
 MIRROR_MODEL = 'https://hf-mirror.com' + MODEL_PATH
 CVUT_MODEL = 'https://cmp.felk.cvut.cz/~mishkdmy/models/loftr_outdoor.ckpt'
 ALTERNATES = {'cvut': CVUT_MODEL, 'hf-mirror': MIRROR_MODEL}
-CHECKPOINT_SOURCES = ('official', 'cvut', 'hf-mirror', 'official-then-cvut', 'official-then-hf-mirror')
+CHECKPOINT_SOURCES = ('official', 'cvut', 'hf-mirror', 'official-then-cvut', 'official-then-hf-mirror', 'auto')
+# Preset, reviewed HTTPS origins. Only exact lock-matched files are fetched from them.
+TRUSTED_PYPI_MIRRORS = (
+    ('TUNA', 'https://pypi.tuna.tsinghua.edu.cn/simple'),
+    ('USTC', 'https://mirrors.ustc.edu.cn/pypi/simple'),
+    ('Aliyun', 'https://mirrors.aliyun.com/pypi/simple'),
+    ('Huawei', 'https://repo.huaweicloud.com/repository/pypi/simple'),
+)
+TRUSTED_MODEL_MIRRORS = (
+    ('HF-Mirror', MIRROR_MODEL),
+    ('CVUT', CVUT_MODEL),
+)
+# Only the measured CUDA 12.6 wheel has reviewed mainland copies; the same filename
+# is served under each mirror's own path. Every byte is still checked against the lock.
+OFFICIAL_TORCH_CUDA = ('https://download-r2.pytorch.org/whl/cu126/'
+                       'torch-2.13.0%2Bcu126-cp312-cp312-win_amd64.whl')
+TORCH_MIRRORS = {
+    'cu126': (
+        ('Aliyun', 'https://mirrors.aliyun.com/pytorch-wheels/cu126/'
+                   'torch-2.13.0%2Bcu126-cp312-cp312-win_amd64.whl'),
+        ('SJTU', 'https://mirror.sjtu.edu.cn/pytorch-wheels/cu126/'
+                 'torch-2.13.0%2Bcu126-cp312-cp312-win_amd64.whl'),
+    ),
+}
+# Measured host pairs for the one authorised Torch hop: SJTU hands the same file to
+# its object store. Nothing else may redirect a Torch download.
+TORCH_HOPS = {(('mirror.sjtu.edu.cn', 443), ('s3.jcloud.sjtu.edu.cn', 443))}
+# Exactly these measured mainland origins are fetched directly; everything else
+# follows the installer's proxy choice, and a redirect re-decides per hop.
+MAINLAND_HOSTS = frozenset({
+    'mirrors.tuna.tsinghua.edu.cn', 'pypi.tuna.tsinghua.edu.cn', 'mirrors.ustc.edu.cn',
+    'mirrors.nju.edu.cn', 'mirrors.aliyun.com', 'repo.huaweicloud.com',
+    'mirror.sjtu.edu.cn', 's3.jcloud.sjtu.edu.cn',
+})
+# A bounded probe reads one small sample and never the whole artifact.
+PROBE_BYTES = 64 * 1024
+PROBE_WORKERS = 3
+PROBE_TIMEOUT = 6.0
 # Observed mirror routes: directly to Xet or through the official resolver to the AWS CDN.
 MIRROR_REDIRECTS = {'huggingface.co', 'us.aws.cdn.hf.co', 'cas-bridge.xethub.hf.co'}
 FORBIDDEN = re.compile(r'[<>:"\\|?*\x00-\x1f]|[. ]$|^(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[0-9¹²³]) *(?:\.|$)', re.I)
@@ -81,6 +119,11 @@ def validate_redirect(original, destination, source='pypi'):
     target = origin(destination)
     initial = origin(original)
     if target != initial:
+        if source == 'torch' and target[1] == 443:
+            # One measured hop, and only to the same mirrored path.
+            if ((initial, target) in TORCH_HOPS
+                    and urlsplit(destination).path == urlsplit(original).path):
+                return destination
         allowed = set()
         if source == 'checkpoint' and target[1] == 443:
             if initial == ('huggingface.co', 443):
@@ -90,6 +133,19 @@ def validate_redirect(original, destination, source='pypi'):
         if target[0] not in allowed:
             raise ValueError('Redirect changed the allowed HTTPS origin')
     return destination
+
+
+def torch_mirrors(item):
+    """Reviewed mirror copies of exactly one locked artifact, or no candidate.
+
+    Identity is the lock's own source/name/version/URL, so a forged or remapped
+    artifact can never borrow a mirror and the locked record is never edited.
+    """
+    if item.source != 'torch' or item.name != 'torch':
+        return ()
+    if item.version != '2.13.0+cu126' or item.url != OFFICIAL_TORCH_CUDA:
+        return ()
+    return tuple(TORCH_MIRRORS['cu126'])
 
 
 class Links(HTMLParser):
@@ -114,9 +170,275 @@ def index_link(index, html, filename):
     raise ValueError(f'Mirror index does not list the pinned wheel: {filename}')
 
 
-def open_url(url, source):
-    origin(url)
+class InstallCancelled(RuntimeError):
+    """The user declined the only remaining (official) source; nothing was changed."""
 
+
+def _proxy_url(value):
+    """Accept only the proxy form every layer can honour: an HTTP CONNECT proxy.
+
+    Windows PowerShell 5.1 cannot negotiate TLS with the proxy itself, so an
+    https:// proxy would work in urllib and fail in the same install later.
+    Rejecting it here keeps the two stages on one protocol instead of failing
+    halfway with a misleading network error.
+    """
+    text = str(value).strip()
+    if not text:
+        return ''
+    parts = urlsplit(text)
+    if parts.scheme not in ('http', 'https') or not parts.hostname:
+        raise ValueError('代理地址必须是 http://host:port')
+    if parts.username is not None or parts.password is not None:
+        raise ValueError('代理地址不能包含凭据')
+    if parts.path not in ('', '/') or parts.query or parts.fragment:
+        raise ValueError('代理地址不能包含路径、查询或片段')
+    if parts.scheme == 'https':
+        raise ValueError('Windows PowerShell 5.1 不支持与代理之间再建立 TLS；请使用 http://host:port')
+    host = parts.hostname
+    if ':' in host:
+        host = f'[{host}]'
+    return f'http://{host}:{parts.port or 80}'
+
+
+def proxy_settings():
+    """Read only this process's proxy environment; never the Windows registry.
+
+    An empty mapping is handed to ProxyHandler, which disables every proxy. That is
+    how the installer's "force direct" choice is enforced for downloads and probes.
+    """
+    proxies = {}
+    for scheme in ('http', 'https'):
+        for name in (f'{scheme}_proxy', f'{scheme.upper()}_PROXY'):
+            value = os.environ.get(name)
+            if value:
+                proxies[scheme] = value
+                break
+    if not proxies:
+        # ALL_PROXY is the one variable a user-set proxy is most likely to live in.
+        for name in ('all_proxy', 'ALL_PROXY'):
+            value = os.environ.get(name)
+            if value:
+                proxies['http'] = proxies['https'] = value
+                break
+    if not proxies:
+        return {}
+    normalized = {scheme: _proxy_url(value) for scheme, value in proxies.items()}
+    # One installer-only proxy serves both schemes unless the user set them differently.
+    for scheme in ('http', 'https'):
+        normalized.setdefault(scheme, next(iter(normalized.values())))
+    return normalized
+
+
+def is_mainland_origin(url):
+    """True only for the measured mainland hosts; unknown origins are not assumed."""
+    return urlsplit(url).hostname in MAINLAND_HOSTS
+
+
+class RouteProxyHandler(ProxyHandler):
+    """Route each request by its own destination, including after a redirect.
+
+    urllib restarts the handler chain for a redirected request, so this is the one
+    place that decides: a measured mainland origin is fetched directly even when a
+    proxy was selected, and every other origin follows that selection.
+    """
+
+    def __init__(self, selected):
+        super().__init__(selected)
+        self.selected = dict(selected)
+
+    def proxy_open(self, req, proxy, type):
+        if is_mainland_origin(req.full_url):
+            return None  # Fall through to the direct HTTP(S) handler.
+        return super().proxy_open(req, proxy, type)
+
+
+def build_installer_opener(*handlers, url=None):
+    """One opener for probes and downloads, so both use the same proxy decision."""
+    selected = proxy_settings()
+    if url is not None and is_mainland_origin(url):
+        selected = {}
+    return build_opener(RouteProxyHandler(selected), *handlers)
+
+
+def probe_speed(url, timeout=PROBE_TIMEOUT, source='pypi'):
+    """Return bytes/second for a small ranged sample, or 0 when the probe fails.
+
+    The probe reuses the download redirect policy, so a route it measures is one
+    the download would actually accept; an unlisted hop scores 0 and is dropped.
+    """
+    request = Request(url, headers={'Accept': '*/*', 'Range': f'bytes=0-{PROBE_BYTES - 1}',
+                                    'User-Agent': 'AzurPromilia-LoFTR-Installer/1'})
+    try:
+        with build_installer_opener(redirect_guard(url, source), url=url).open(request, timeout=timeout) as response:
+            start = time.monotonic()
+            deadline = start + timeout
+            count = 0
+            while count < PROBE_BYTES:
+                # One total budget, not just a per-read socket timeout: a trickling
+                # server must not stretch the whole probe round past its deadline.
+                if time.monotonic() >= deadline:
+                    break
+                block = response.read(PROBE_BYTES - count)
+                if not block:
+                    break
+                count += len(block)
+            elapsed = min(time.monotonic() - start, timeout)
+    except (OSError, HTTPException, ValueError):
+        return 0.0
+    return count / elapsed if count and elapsed > 0 else 0.0
+
+
+def order_mirrors(candidates, probe=None):
+    """Order (name, base, probe_url) candidates fastest-first with bounded workers."""
+    probe = probe or probe_speed
+
+    def measure(candidate):
+        name, base, target = candidate
+        try:
+            speed = float(probe(target))
+        except Exception:
+            speed = 0.0
+        return name, base, speed
+
+    with ThreadPoolExecutor(max_workers=PROBE_WORKERS) as pool:
+        measured = list(pool.map(measure, candidates))
+    # A failed sample only says the probe did not finish quickly. The mirror is
+    # still a valid fallback attempt; it just sorts behind the measured ones.
+    measured.sort(key=lambda row: row[2], reverse=True)
+    return [(name, base) for name, base, speed in measured]
+
+
+_ORDER_CACHE = {}
+_SPEED_CACHE = {}
+_ORDER_LOCK = threading.Lock()
+
+
+def clear_mirror_cache():
+    with _ORDER_LOCK:
+        _ORDER_CACHE.clear()
+        _SPEED_CACHE.clear()
+
+
+def _order_key(kind, sample):
+    # A PyPI ordering depends on which pinned wheel was found, and a Torch ordering
+    # exists only for one locked file: neither may inherit another item's failure.
+    if kind in ('pypi', 'torch') and sample is not None:
+        return kind, wheel_filename(sample)
+    return kind, None
+
+
+def speed_order(kind, probe=None):
+    """Probe the preset origins once per family; a host's speed is not per-file."""
+    with _ORDER_LOCK:
+        if kind in _SPEED_CACHE:
+            return list(_SPEED_CACHE[kind])
+    if kind == 'pypi':
+        candidates = [(name, base, base) for name, base in TRUSTED_PYPI_MIRRORS]
+        ordered = order_mirrors(candidates, probe=probe or probe_speed)
+    elif kind == 'checkpoint':
+        checkpoint_probe = probe or (lambda target: probe_speed(target, source='checkpoint'))
+        ordered = order_mirrors([(name, url, url) for name, url in TRUSTED_MODEL_MIRRORS],
+                                probe=checkpoint_probe)
+    else:
+        raise ValueError(f'Unknown mirror family: {kind}')
+    with _ORDER_LOCK:
+        _SPEED_CACHE.setdefault(kind, ordered)
+        return list(_SPEED_CACHE[kind])
+
+
+def mirror_order(kind, *, sample=None, probe=None, resolver=None):
+    """Return mirrors usable for this artifact, fastest first.
+
+    The Torch family has a reviewed preset order and only measures when a probe is
+    supplied, so the default path never touches the network before a download.
+    """
+    if kind == 'pypi' and sample is None:
+        raise ValueError('PyPI mirror ordering needs a lock-matched sample artifact')
+    key = _order_key(kind, sample)
+    with _ORDER_LOCK:
+        if key in _ORDER_CACHE:
+            return list(_ORDER_CACHE[key])
+    if kind == 'torch':
+        candidates = [(name, url, url) for name, url in torch_mirrors(sample)]
+        if not candidates:
+            return []
+        if probe is None:
+            ordered = [(name, url) for name, url, _ in candidates]
+        else:
+            ordered = order_mirrors(
+                candidates, probe=lambda target: probe(target, source='torch'))
+        with _ORDER_LOCK:
+            if ordered:
+                _ORDER_CACHE.setdefault(key, ordered)
+            return list(ordered)
+    candidates = speed_order(kind, probe=probe)
+    if kind == 'pypi':
+        resolver = resolver or resolve_mirror_wheel
+
+        def usable(entry):
+            name, base = entry
+            try:
+                resolver(base, sample)
+            except (OSError, HTTPException, ValueError):
+                return None
+            return name, base
+
+        with ThreadPoolExecutor(max_workers=PROBE_WORKERS) as pool:
+            ordered = [row for row in pool.map(usable, candidates) if row]
+    else:
+        ordered = candidates
+    with _ORDER_LOCK:
+        # Never remember an empty ordering: that is a failure of this one
+        # artifact's lookup, not proof that no mirror can serve later items.
+        if ordered:
+            _ORDER_CACHE.setdefault(key, ordered)
+        return list(ordered)
+
+
+class OfficialGate:
+    """Ask once per source family before falling back to the official origin."""
+
+    LABELS = {'pypi': 'PyPI 普通依赖', 'checkpoint': '模型', 'torch': 'PyTorch'}
+
+    def __init__(self, ask=None):
+        self._ask = ask or input
+        self._decisions = {}
+
+    def __call__(self, kind):
+        if kind not in self._decisions:
+            prompt = (f'{self.LABELS.get(kind, kind)} 没有可用的可信镜像：'
+                      f'是否改用官方源下载锁定的文件？（y/N） ')
+            try:
+                answer = self._ask(prompt)
+            except EOFError:
+                answer = ''
+            self._decisions[kind] = str(answer).strip().lower() in ('y', 'yes', '1', 'install')
+        return self._decisions[kind]
+
+
+def wheel_filename(item):
+    return unquote(urlsplit(item.url).path.rsplit('/', 1)[-1])
+
+
+def project_index_url(mirror, item):
+    project = re.sub(r'[-_.]+', '-', item.name).lower()
+    if not re.fullmatch(r'[a-z0-9]+(?:-[a-z0-9]+)*', project):
+        raise ValueError('Invalid PyPI project name')
+    return validate_mirror(mirror) + project + '/'
+
+
+def resolve_mirror_wheel(mirror, item):
+    """Resolve only the exact pinned wheel; a mirror without it is not a candidate."""
+    index = project_index_url(mirror, item)
+    with open_url(index, 'pypi') as page:
+        html = page.read(32 * CHUNK + 1)
+        if len(html) > 32 * CHUNK:
+            raise ValueError('Mirror project index too large')
+        return index_link(page.geturl(), html.decode('utf-8'), wheel_filename(item))
+
+
+def redirect_guard(url, source):
+    """The one redirect policy for probes and downloads: no unlisted HTTPS origin."""
     class Guard(HTTPRedirectHandler):
         def redirect_request(self, req, fp, code, msg, headers, newurl):
             validate_redirect(url, newurl, source)
@@ -126,8 +448,13 @@ def open_url(url, source):
                     redirected.remove_header(header)
             return redirected
 
-    response = build_opener(Guard()).open(Request(url, headers={'Accept': 'text/html, */*;q=0.1',
-                                               'User-Agent': 'AzurPromilia-LoFTR-Installer/1'}), timeout=300)
+    return Guard()
+
+
+def open_url(url, source):
+    origin(url)
+    response = build_installer_opener(redirect_guard(url, source), url=url).open(Request(url, headers={'Accept': 'text/html, */*;q=0.1',
+                                                        'User-Agent': 'AzurPromilia-LoFTR-Installer/1'}), timeout=300)
     # urllib uses this socket timeout for every read; PyPI hosts sometimes stall between chunks.
     response.fp.raw._sock.settimeout(300)
     validate_redirect(url, response.geturl(), source)
@@ -316,9 +643,73 @@ def network_errors(item, url=None):
         raise TransferError(f'{item.name}: {hint} Network error: {exc}') from exc
 
 
-def acquire(item, cache, mirror, *, checkpoint_source='official'):
+def _promote_verified_partial(item, cache, target):
+    """Promote only a complete, hash-matched partial left by the failed attempt."""
+    partial = find_partial(cache, item)
+    if partial:
+        os.replace(partial, check_path(target))
+        return True
+    return False
+
+
+def acquire_pypi_from_mirrors(item, cache, target, gate):
+    for name, base in mirror_order('pypi', sample=item):
+        try:
+            candidate = resolve_mirror_wheel(base, item)
+        except (OSError, HTTPException, ValueError):
+            print(f'镜像 {name} 未提供锁定的 {wheel_filename(item)}；尝试下一个。', flush=True)
+            continue
+        try:
+            return download_artifact(item, cache, target, candidate)
+        except (TransferError, ValueError):
+            # A mirror that redirects off-policy, truncates, or serves wrong bytes
+            # is simply not usable; the next mirror may still be correct.
+            print(f'镜像 {name} 下载校验失败；尝试下一个。', flush=True)
+            if _promote_verified_partial(item, cache, target):
+                return target
+            free_space(cache, item.size)
+    if gate('pypi'):
+        return download_artifact(item, cache, target, item.url)
+    raise InstallCancelled('没有可用的 PyPI 镜像，且未授权改用官方源；安装已停止。')
+
+
+def acquire_checkpoint_from_mirrors(item, cache, target, gate):
+    if item.name != 'loftr-checkpoint' or item.url != OFFICIAL_MODEL:
+        raise ValueError('Alternate transport is only for the canonical LoFTR checkpoint')
+    for name, candidate in mirror_order('checkpoint'):
+        try:
+            return download_artifact(item, cache, target, candidate)
+        except (TransferError, ValueError):
+            print(f'模型镜像 {name} 下载校验失败；尝试下一个。', flush=True)
+            if _promote_verified_partial(item, cache, target):
+                return target
+            free_space(cache, item.size)
+    if gate('checkpoint'):
+        return download_artifact(item, cache, target, OFFICIAL_MODEL)
+    raise InstallCancelled('没有可用的模型镜像，且未授权改用官方源；安装已停止。')
+
+
+def acquire_torch_from_mirrors(item, cache, target, gate):
+    """Try reviewed copies in order; only fully verified bytes are kept."""
+    for name, candidate in mirror_order('torch', sample=item):
+        try:
+            return download_artifact(item, cache, target, candidate)
+        except (TransferError, ValueError):
+            print(f'镜像 {name} 下载校验失败；尝试下一个。', flush=True)
+            if _promote_verified_partial(item, cache, target):
+                return target
+            free_space(cache, item.size)
+    if gate('torch'):
+        return download_artifact(item, cache, target, item.url)
+    raise InstallCancelled('没有可用的 PyTorch 镜像，且未授权改用官方源；安装已停止。')
+
+
+def acquire(item, cache, mirror, *, checkpoint_source='official', mirror_mode='official', official_gate=None):
     if checkpoint_source not in CHECKPOINT_SOURCES:
         raise ValueError('Unknown checkpoint source')
+    if mirror_mode not in ('official', 'auto'):
+        raise ValueError('Unknown mirror mode')
+    gate = official_gate or OfficialGate()
     target = check_path(cache / item.sha256)
     partial = find_partial(cache, item)
     if partial:
@@ -335,17 +726,19 @@ def acquire(item, cache, mirror, *, checkpoint_source='official'):
     free_space(cache, item.size)
     if item.source == 'checkpoint' and item.name == 'loftr-checkpoint' and import_hub_checkpoint(item, cache, target):
         return target
+    if item.source == 'pypi' and mirror_mode == 'auto' and not mirror:
+        return acquire_pypi_from_mirrors(item, cache, target, gate)
+    if item.source == 'torch' and mirror_mode == 'auto':
+        if torch_mirrors(item):
+            return acquire_torch_from_mirrors(item, cache, target, gate)
+        # No reviewed mirror for this line: the lock URL stays authoritative.
+        if not gate('torch'):
+            raise InstallCancelled('PyTorch 没有可验证的镜像，且未授权改用官方源；安装已停止。')
     url = item.url
     if mirror and item.source == 'pypi':
-        project = re.sub(r'[-_.]+', '-', item.name).lower()
-        if not re.fullmatch(r'[a-z0-9]+(?:-[a-z0-9]+)*', project):
-            raise ValueError('Invalid PyPI project name')
-        index = validate_mirror(mirror) + project + '/'
-        with Progress(f'query mirror {item.name}'), network_errors(item), open_url(index, 'pypi') as page:
-            html = page.read(32 * CHUNK + 1)
-            if len(html) > 32 * CHUNK:
-                raise ValueError('Mirror project index too large')
-            url = index_link(page.geturl(), html.decode('utf-8'), unquote(urlsplit(item.url).path.rsplit('/', 1)[-1]))
+        url = resolve_mirror_wheel(mirror, item)
+    if item.source == 'checkpoint' and checkpoint_source == 'auto':
+        return acquire_checkpoint_from_mirrors(item, cache, target, gate)
     urls = [url]
     if item.source == 'checkpoint' and checkpoint_source != 'official':
         if item.name != 'loftr-checkpoint' or url != OFFICIAL_MODEL:
@@ -359,15 +752,18 @@ def acquire(item, cache, mirror, *, checkpoint_source='official'):
             if index + 1 == len(urls):
                 raise
             print(f'Model connection failed; retrying this checkpoint only via {urlsplit(urls[index+1]).hostname} as authorized.', flush=True)
-            partial = find_partial(cache, item)
-            if partial:  # All bytes may already have arrived before a disconnect.
-                os.replace(partial, check_path(target))
+            if _promote_verified_partial(item, cache, target):
                 return target
             free_space(cache, item.size)
 
 
 def download_artifact(item, cache, target, url):
     part = check_path(cache / (item.sha256 + '.part'))
+    if part.exists():
+        # A complete partial was already promoted by the caller. Anything left
+        # now is an interrupted earlier attempt (another mirror), and opening it
+        # exclusively would abort the whole retry chain.
+        os.replace(part, check_path(part.with_name(part.name + '-' + uuid4().hex + '.corrupt')))
     count = 0
     digest = hashlib.sha256()
     with Progress('download ' + item.name, item.size) as progress:
@@ -542,12 +938,15 @@ def load_install_lock(lock_path, mirror_url=None):
     return load_lock(lock_path, mirror_url=mirror_url)
 
 
-def install(lock_path, digest, root, build, mirror=None, *, checkpoint_source='official'):
+def install(lock_path, digest, root, build, mirror=None, *, checkpoint_source='official',
+            mirror_mode='official', official_gate=None):
     # -I excludes the source tree: load only the shipped sibling parser.
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     from loftr_requirements_lock import PROFILE_FILES, parse_lock
     if lock_path.name not in PROFILE_FILES:
         raise ValueError('Unknown distributed lock profile')
+    if mirror_mode not in ('official', 'auto'):
+        raise ValueError('Unknown mirror mode')
     lock_bytes = lock_path.read_bytes()
     actual_digest = hashlib.sha256(lock_bytes).hexdigest()
     if actual_digest != digest:
@@ -563,12 +962,14 @@ def install(lock_path, digest, root, build, mirror=None, *, checkpoint_source='o
     if Path(sys.executable) != build / 'python.exe' or sys.version_info[:3] != (3, 12, 10):
         raise ValueError('Expected verified private CPython 3.12.10')
     cache = check_path(root / 'cache')
+    gate = official_gate or OfficialGate()
     # The preceding run's build is deliberately left intact; create a distinct build for retry.
     for index, item in enumerate(items, 1):
         if item.source == 'python':
             continue  # Verified and extracted by PowerShell before running this program.
         print(f'[{index}/{len(items)}] {item.name} {item.version} ({item.source}, {item.size} bytes)', flush=True)
-        path = acquire(item, cache, mirror, checkpoint_source=checkpoint_source)
+        path = acquire(item, cache, mirror, checkpoint_source=checkpoint_source,
+                       mirror_mode=mirror_mode, official_gate=gate)
         if item.source == 'checkpoint':
             target = check_path(build / 'models' / 'loftr_outdoor.ckpt')
             target.parent.mkdir(exist_ok=True)
@@ -596,7 +997,9 @@ if __name__ == '__main__':
         cli.add_argument('build', type=Path)
         cli.add_argument('mirror', nargs='?')
         cli.add_argument('--checkpoint-source', choices=CHECKPOINT_SOURCES, default='official')
+        cli.add_argument('--mirror-mode', choices=('official', 'auto'), default='official')
         args = cli.parse_args()
-        install(args.lock, args.digest, args.root, args.build, args.mirror, checkpoint_source=args.checkpoint_source)
+        install(args.lock, args.digest, args.root, args.build, args.mirror,
+                checkpoint_source=args.checkpoint_source, mirror_mode=args.mirror_mode)
     except Exception as exc:
         sys.exit(f'Installation stopped: {exc}')

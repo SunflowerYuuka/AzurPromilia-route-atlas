@@ -24,6 +24,11 @@ class DenseTests(unittest.TestCase):
         subprocess.run([sys.executable, '-c', code], cwd=Path(__file__).resolve().parents[1], check=True)
         self.assertEqual(self.v.verify(self.mini, self.terrain, [(260, 260)], .5), (None, 0))
 
+    def test_ready_reports_only_a_loaded_local_model(self):
+        self.assertFalse(self.v.ready)
+        self.v._model = object()
+        self.assertTrue(self.v.ready)
+
     def test_explicit_missing_checkpoint_reports_load_problem(self):
         from dense_verify import DenseModelError, DenseVerifier
         with self.assertRaises(DenseModelError):
