@@ -2,7 +2,7 @@
 
 《蓝色星原：旅谣》的非官方 Windows 路线规划工具。在离线地图上查资源，把采集点和自由途经点连成路线，给难找的点附上参考图，再把路线分享给朋友。无需启动游戏也能规划。
 
-**[下载 v0.2.6.2 本地测试版（Windows x64）](https://github.com/SunflowerYuuka/AzurPromilia-route-atlas/releases/download/v0.2.6.2/AzurPromilia-LoFTR-Installer-0.2.6.2.zip)** · **[新手教程：从选点到跑完第一条路线](docs/tutorial.md)** · [v0.2.6.2 更新日志与 SHA-256](CHANGELOG.md) · [v0.2.3 正式版](https://github.com/SunflowerYuuka/AzurPromilia-route-atlas/releases/tag/v0.2.3)
+**[下载 v0.2.3（Windows x64）](https://github.com/SunflowerYuuka/AzurPromilia-route-atlas/releases/download/v0.2.3/AzurPromilia-LoFTR-Installer-0.2.3.zip)** · **[新手教程：从选点到跑完第一条路线](docs/tutorial.md)** · [发布说明与 SHA-256 清单](https://github.com/SunflowerYuuka/AzurPromilia-route-atlas/releases/tag/v0.2.3)
 
 ## v0.2.6.2 本地试用说明（非正式发布）
 
@@ -61,10 +61,6 @@ local12 的独立「停止导航」按钮可按住拖动，松手不会停止导
 3. 反馈时写明 v0.2.4c、普通／LoFTR、Windows 版本、游戏显示模式与分辨率，以及切换前／后台／切回后的状态。区分「无新帧」「重复画面」「无候选」「复核失败」，并记下 HUD 给出的取景和定位耗时（如有）。截图请先脱敏。
 
 此包未启用 Boss 整头像遮罩、蛋闪烁遮罩、多分辨率粗搜或 DXGI 显示器取景。已知实机原生布局仍可使用轻量白／金色遮罩；旧逐图标校准的 `icons` 会被忽略，有效的朝向校准仍可使用。
-
-## v0.2.6.2 本地试用说明（非正式发布）
-
-v0.2.6.2 是本地测试版，不是正式发布。按“关于”页及 `assets/susu/NOTICE.md` 所载：本项目未获游戏素材授权；相关素材标注来源于官方游戏资源。来源标注只是说明来源，不构成复制或再分发许可。
 
 ## 第一次用：选哪个入口？
 

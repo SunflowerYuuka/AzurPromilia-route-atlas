@@ -533,3 +533,4 @@ class DiagnosticSession:
             with self._emit_lock:
                 self.stop.set()
             self.worker.join(max(0, timeout))
+

@@ -427,3 +427,4 @@ def install_tk_hook(root, parent_for_error=None):
             parent = None
         show_details(parent, entry)
     root.report_callback_exception = report
+
