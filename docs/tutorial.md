@@ -2,9 +2,15 @@
 
 第一次建议用普通模式。下面以「两个资源点，中间经过一个桥头」为例；没有可用桥头时，选一个你认识的岔路即可。前四步不用打开游戏。
 
+## v0.2.6.2 公开预发布测试版
+
+v0.2.6.2 为公开预发布测试版（GitHub Pre-release），不是正式稳定版。关于素素地图和游戏素材的来源及许可说明，请查看 [素材声明](../assets/susu/NOTICE.md)：项目未获游戏素材授权；来源标注不代表许可。
+
+> **文档与包的差异：**标签 `v0.2.6.2` 与 Release 附件 ZIP 是发布时的固定快照；`main` 分支文档在打标签后仍有修订，可能比包内更新，不保证逐字节一致。包内 NOTICE、README 与教程以 ZIP 附件中的实际内容为准。
+
 ## 1. 打开路线首页
 
-如已拿到 **v0.2.6.2 Windows x64 本地测试 ZIP**，请用该包；否则可从 [v0.2.3 正式版发布页](https://github.com/SunflowerYuuka/AzurPromilia-route-atlas/releases/tag/v0.2.3) 的 **Assets** 下载 Windows 程序包，不要选 `Source code`。下文标注 v0.2.6.2 的操作不适用于旧包；该本地测试版不是正式发布，覆盖干扰复核只经过离线验证，未确认原失锁地点的实机效果。
+如已拿到 **v0.2.6.2 Windows x64 公开预发布测试 ZIP**，请用该包；否则可从 [v0.2.3 正式版发布页](https://github.com/SunflowerYuuka/AzurPromilia-route-atlas/releases/tag/v0.2.3) 的 **Assets** 下载 Windows 程序包，不要选 `Source code`。下文标注 v0.2.6.2 的操作不适用于旧包；该公开预发布测试版不是正式稳定版，覆盖干扰复核只经过离线验证，未确认原失锁地点的实机效果。
 
 1. 右键 ZIP → **全部解压**，选一个新的文件夹，不覆盖旧版本，也不要在压缩包内直接启动。
 2. 优先双击 `AzurPromilia-Route-Atlas-Windows-x64.exe`。看到 **素素地图 · 路线首页** 就可以开始，普通版不必安装 Python 或运行脚本。已配置可用 LoFTR 环境的用户可双击 `AzurPromilia-LoFTR-Trial.exe`；需要配置时参看 [LoFTR 安装说明](#loftr)。
