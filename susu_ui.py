@@ -1,5 +1,6 @@
 """Pick a local 素素地图 resource itinerary in the planner's Tk window."""
 import tkinter as tk
+from dataclasses import replace
 from pathlib import Path
 from tkinter import messagebox, ttk
 import webbrowser
@@ -7,7 +8,8 @@ from uuid import uuid4
 
 from PIL import Image, ImageTk
 
-from layout_metrics import dpi_scale, geometry_for, metrics_for_screen
+from layout_metrics import (dpi_scale, geometry_for, metrics_for_screen,
+                            resolve_saved_geometry)
 from marker_style import MarkerRenderer
 from routes import MODE_LABELS, ROUTE_FOLLOWING, TARGET_NAVIGATION
 from theme import HomeGlass, theme_manager
@@ -107,10 +109,17 @@ class _Picker(tk.Toplevel):
         screen_width, screen_height = self.winfo_screenwidth(), self.winfo_screenheight()
         self.metrics = metrics_for_screen(screen_width, screen_height,
                                           scale=dpi_scale(self.winfo_fpixels('1i')))
-        width, height, min_width, min_height = geometry_for(
+        window_width, window_height, min_width, min_height = geometry_for(
             screen_width, screen_height, self.metrics.scale,
             base=(1060, 700), minsize=(760, 570), maxsize=(1680, 1050))
-        self.geometry(f'{width}x{height}')
+        # Picker 的默认尺寸来自自己的 base，而 self.metrics 带着原规划器预设；
+        # 居中解析必须按 Picker 的尺寸与最小尺寸计算，否则默认窗口会变成 1160x750。
+        placement = replace(self.metrics, window=(window_width, window_height),
+                            minimum=(min_width, min_height))
+        width, height, x, y = resolve_saved_geometry(
+            None, metrics=placement,
+            work_areas=[(0, 0, screen_width, screen_height)])
+        self.geometry(f'{width}x{height}+{x}+{y}')
         self.minsize(min_width, min_height)
         self.height_guard = self.metrics.height_guard
         self.areas, self.on_create = areas, on_create

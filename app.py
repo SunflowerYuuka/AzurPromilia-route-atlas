@@ -20,7 +20,7 @@ try:
     from uuid import uuid4
     from PIL import Image, ImageTk
     from capture_target import FIXED, FOREGROUND_COMPAT, ObserverFailed, TargetLost
-    from layout_metrics import apply_window_metrics, dpi_scale, metrics_for_screen
+    from layout_metrics import dpi_scale, metrics_for_screen, resolve_saved_geometry
     from routes import Library, MODE_LABELS, ROUTE_FOLLOWING
     from susu_ui import RouteModeControl, planner_surface
     from point_editor import edit_point, preview
@@ -56,10 +56,14 @@ class App:
     def __init__(self, root):
         self.root = root
         root.title('蓝色星原 · 探索导航')
-        self.metrics = metrics_for_screen(root.winfo_screenwidth(),
-                                          root.winfo_screenheight(),
+        screen_width, screen_height = root.winfo_screenwidth(), root.winfo_screenheight()
+        self.metrics = metrics_for_screen(screen_width, screen_height,
                                           scale=dpi_scale(root.winfo_fpixels('1i')))
-        apply_window_metrics(root, self.metrics)
+        width, height, x, y = resolve_saved_geometry(
+            None, metrics=self.metrics,
+            work_areas=[(0, 0, screen_width, screen_height)])
+        root.geometry(f'{width}x{height}+{x}+{y}')
+        root.minsize(*self.metrics.minimum)
         self.default_map = Image.open(ASSETS / 'map.png').convert('RGB')
         metadata = json.loads((ASSETS / 'map-source.json').read_text('utf-8'))
         self.map_info = dict(id=metadata['map_id'],version=metadata['version'],width=self.default_map.width,height=self.default_map.height)

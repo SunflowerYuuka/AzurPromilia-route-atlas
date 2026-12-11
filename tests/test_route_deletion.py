@@ -59,11 +59,18 @@ class RouteDeletion(unittest.TestCase):
             root.winfo_screenwidth.return_value = 1920
             root.winfo_screenheight.return_value = 1080
             root.winfo_fpixels.return_value = 96
+            self.window = root              # 供几何断言读取最后一次 geometry/minsize 调用
             planner = app.App(root)
         return planner, buttons
 
     def manifest(self, route_id):
         return self.lib.routes / (hashlib.sha256(route_id.encode()).hexdigest() + '.json')
+
+    def test_planner_window_is_centred_on_the_screen_work_area(self):
+        self.planner()
+        # geometry_for(1920,1080) 给出 1160x750；默认居中偏移为 (1920-1160)//2、(1080-750)//2。
+        self.assertEqual(self.window.geometry.call_args.args, ('1160x750+380+165',))
+        self.assertEqual(self.window.minsize.call_args.args, (860, 580))
 
     def test_button_cancel_does_not_write_and_defaults_to_no(self):
         self.lib.save(make_route('keep'))
