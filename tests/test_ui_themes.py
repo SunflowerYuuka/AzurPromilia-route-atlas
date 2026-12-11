@@ -87,7 +87,11 @@ class PlannerThemeFixture(unittest.TestCase):
               patch('susu_data.areas', return_value=[]), patch.object(app, 'theme_manager'),
               patch.object(app, 'tk', SimpleNamespace(StringVar=Mock())),
               patch.object(app.App, 'build', build), patch.object(app.App, '_paint_basemap')):
-            planner = app.App(Mock())
+            root = Mock()
+            root.winfo_screenwidth.return_value = 1920
+            root.winfo_screenheight.return_value = 1080
+            root.winfo_fpixels.return_value = 96
+            planner = app.App(root)
 
         self.assertIsNotNone(planner.route, 'theme fixture must provide an explicit saved route')
         self.assertEqual([route['id'] for route in planner.items], ['theme-fixture'])

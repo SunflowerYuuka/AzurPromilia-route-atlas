@@ -55,7 +55,11 @@ class RouteDeletion(unittest.TestCase):
             for kind in ('Panedwindow', 'Frame', 'Label', 'Combobox'):
                 mocks.enter_context(patch.object(app.ttk, kind, side_effect=lambda *a, **k: Mock()))
             mocks.enter_context(patch.object(app.ttk, 'Button', side_effect=button))
-            planner = app.App(Mock())
+            root = Mock()
+            root.winfo_screenwidth.return_value = 1920
+            root.winfo_screenheight.return_value = 1080
+            root.winfo_fpixels.return_value = 96
+            planner = app.App(root)
         return planner, buttons
 
     def manifest(self, route_id):

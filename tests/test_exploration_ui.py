@@ -45,10 +45,11 @@ class _PickerExplorationMixin:
         self.factories(susu_ui.tk, 'Canvas Listbox StringVar BooleanVar')
         self.factories(susu_ui.ttk, 'Frame Label Combobox Button Notebook Entry Scrollbar Checkbutton')
         for name in ('__init__', 'configure', 'title', 'protocol', 'bind', 'geometry', 'minsize',
-                     'winfo_screenwidth', 'winfo_screenheight', 'destroy'):
+                     'winfo_screenwidth', 'winfo_screenheight', 'winfo_fpixels', 'destroy'):
             self.stack.enter_context(patch.object(
                 susu_ui.tk.Toplevel, name,
-                return_value=1200 if 'screen' in name else None))
+                return_value=96 if name == 'winfo_fpixels' else
+                (1200 if 'screen' in name else None)))
         self.stack.enter_context(patch.object(susu_ui, 'RouteModeControl'))
         self.stack.enter_context(patch.object(susu_ui, 'MarkerRenderer'))
         self.stack.enter_context(patch.object(susu_ui._Picker, '_switch'))

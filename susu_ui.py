@@ -7,6 +7,7 @@ from uuid import uuid4
 
 from PIL import Image, ImageTk
 
+from layout_metrics import dpi_scale, geometry_for, metrics_for_screen
 from marker_style import MarkerRenderer
 from routes import MODE_LABELS, ROUTE_FOLLOWING, TARGET_NAVIGATION
 from theme import HomeGlass, theme_manager
@@ -103,10 +104,15 @@ class _Picker(tk.Toplevel):
         close = on_exit or self.destroy
         self.protocol('WM_DELETE_WINDOW', close)
         self.bind('<Escape>', lambda _: close())
-        available_width = self.winfo_screenwidth() - 40
-        available_height = self.winfo_screenheight() - 100
-        self.minsize(min(760, available_width), min(570, available_height))
-        self.geometry(f'{min(1060, available_width)}x{min(700, available_height)}')
+        screen_width, screen_height = self.winfo_screenwidth(), self.winfo_screenheight()
+        self.metrics = metrics_for_screen(screen_width, screen_height,
+                                          scale=dpi_scale(self.winfo_fpixels('1i')))
+        width, height, min_width, min_height = geometry_for(
+            screen_width, screen_height, self.metrics.scale,
+            base=(1060, 700), minsize=(760, 570), maxsize=(1680, 1050))
+        self.geometry(f'{width}x{height}')
+        self.minsize(min_width, min_height)
+        self.height_guard = self.metrics.height_guard
         self.areas, self.on_create = areas, on_create
         self.area = None
         self.drafts = {}
