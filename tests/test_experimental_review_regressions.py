@@ -277,7 +277,7 @@ class ResultScopedDiagnosticsTests(unittest.TestCase):
                 s.emit(DiagnosticEvent(event='lost', elapsed_ms=1., sample_id='5', captured_at=2.5))
                 s.close(timeout=2)
                 rows = [json.loads(x) for x in next(Path(tmp).rglob('*.jsonl')).read_text().splitlines()]
-                self.assertEqual(rows[0], {'record_type': 'session', 'version': '0.2.6.2', 'capture_mode': mode,
+                self.assertEqual(rows[0], {'record_type': 'session', 'version': '0.2.6.3', 'capture_mode': mode,
                     'flags': {'experimental_coarse': True,
                               'experimental_recovery': False}})
                 self.assertEqual((rows[1]['sample_id'], rows[1]['captured_at']), ('5', 2.5))

@@ -331,7 +331,7 @@ class TelemetryTests(unittest.TestCase):
             self.assertNotIn('canonical_scale', header)  # non-square crop
             self.assertIs(header['terrain_mask'], False)
             self.assertEqual(header['record_type'], 'session')
-            self.assertEqual(header['version'], '0.2.6.2')
+            self.assertEqual(header['version'], '0.2.6.3')
 
     def test_plain_session_header_stays_backward_compatible(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -341,7 +341,7 @@ class TelemetryTests(unittest.TestCase):
             session.worker.join(2.0)
             header = self._rows(tmp)[0]
             self.assertEqual(header['record_type'], 'session')
-            self.assertEqual(header['version'], '0.2.6.2')
+            self.assertEqual(header['version'], '0.2.6.3')
             self.assertIn('capture_mode', header)
             self.assertIn('flags', header)
             for key in ('area_id', 'map_size', 'capture_snapshot', 'crop_size',

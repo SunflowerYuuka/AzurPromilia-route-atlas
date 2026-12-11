@@ -2,15 +2,17 @@
 
 《蓝色星原：旅谣》的非官方 Windows 路线规划工具。在离线地图上查资源，把采集点和自由途经点连成路线，给难找的点附上参考图，再把路线分享给朋友。无需启动游戏也能规划。
 
-> **v0.2.6.2 是公开预发布测试版（GitHub Pre-release），不是正式稳定版。** 它用于公开测试，部分功能仍需实机验收；只想稳定规划路线时请使用 v0.2.3。
+> **v0.2.6.3 是公开预发布测试版（GitHub Pre-release），不是正式稳定版。** 它用于公开测试，部分功能仍需实机验收；只想稳定规划路线时请使用 v0.2.3。
 
-**[下载 v0.2.6.2 公开预发布测试版（Windows x64）](https://github.com/SunflowerYuuka/AzurPromilia-route-atlas/releases/download/v0.2.6.2/AzurPromilia-LoFTR-Installer-0.2.6.2.zip)** · [v0.2.6.2 发布说明、SHA-256 清单与素材声明](https://github.com/SunflowerYuuka/AzurPromilia-route-atlas/releases/tag/v0.2.6.2) · **[新手教程：从选点到跑完第一条路线](docs/tutorial.md)** · [v0.2.3 正式版](https://github.com/SunflowerYuuka/AzurPromilia-route-atlas/releases/tag/v0.2.3)
+**[下载 v0.2.6.3 公开预发布测试版（Windows x64）](https://github.com/SunflowerYuuka/AzurPromilia-route-atlas/releases/download/v0.2.6.3/AzurPromilia-LoFTR-Installer-0.2.6.3.zip)** · [v0.2.6.3 发布说明、SHA-256 清单与素材声明](https://github.com/SunflowerYuuka/AzurPromilia-route-atlas/releases/tag/v0.2.6.3) · **[新手教程：从选点到跑完第一条路线](docs/tutorial.md)** · [v0.2.3 正式版](https://github.com/SunflowerYuuka/AzurPromilia-route-atlas/releases/tag/v0.2.3)
 
-## v0.2.6.2 公开预发布测试版
+## v0.2.6.3 公开预发布测试版
 
-> **文档与包的差异：**GitHub 标签 `v0.2.6.2` 与 Release 附件 ZIP 是本次发布的固定快照；`main` 分支上的 README、教程和素材声明在打标签后仍有修订，可能比包内更新，两者不保证逐字节一致。包内 `assets/susu/NOTICE.md`、README 与教程以 ZIP 附件中的实际内容为准。
+> **本版主要修正素材声明。** 上一版 `v0.2.6.2` 的 ZIP 内两份素材声明仍是旧文案，缺少明确的未授权说法；本版重新打包，包内 `assets/susu/NOTICE.md` 与 `NOTICES/Susu-Map.md` 都已写明「本项目未获游戏权利人授权……该标注只说明来源，不构成复制或再分发许可」。除声明、版本号与文档外，功能与 `v0.2.6.2` 相同。
+>
+> **文档与包的差异：**GitHub 标签 `v0.2.6.3` 与 Release 附件 ZIP 是本次发布的固定快照；`main` 分支上的 README、教程和素材声明在打标签后仍可能修订，两者不保证逐字节一致。包内 `assets/susu/NOTICE.md`、README 与教程以 ZIP 附件中的实际内容为准。
 
-本节供拿到 **v0.2.6.2 Windows x64 公开预发布测试 ZIP** 后使用；稳定版仍是 v0.2.3。local12 的覆盖干扰复核经过离线验证，未在原失锁地点完成实机验收；固定窗口取景也未在游戏原生窗口验收。先从窗口化或无边框开始，游戏小地图设为「锁定方向」。独占全屏、最小化、后台能否供新帧及原生小地图布局均待实测，不保证独占全屏可显示悬浮窗。本包相对 local16 修正褪色线稿图标遮罩，不降低定位、二帧复核或到达门槛。local16 实拍中原先被拒的 9 帧已通过离线地形验证；原路线仍需实机复测。local18 仅调整报告导出：点击后保存到软件目录下的 logs，不自动打开资源管理器。local20 安装器下载来源改动沿用：优先镜像时先并发测速（每次只读取一小段样本，不代表完整下载速度），再按速度顺序获取 Python、普通 PyPI 包和模型；镜像连接失败、重定向、大小或 SHA-256 不符时自动换下一个，全部失败才询问是否改用官方源。另新增本次安装专用代理，只接受 `http://主机:端口`，仅设置本进程环境变量，不改系统设置，安装结束恢复；官方直连模式不使用该代理，也不允许同时指定镜像。
+本节供拿到 **v0.2.6.3 Windows x64 公开预发布测试 ZIP** 后使用；稳定版仍是 v0.2.3。local12 的覆盖干扰复核经过离线验证，未在原失锁地点完成实机验收；固定窗口取景也未在游戏原生窗口验收。先从窗口化或无边框开始，游戏小地图设为「锁定方向」。独占全屏、最小化、后台能否供新帧及原生小地图布局均待实测，不保证独占全屏可显示悬浮窗。本包相对 local16 修正褪色线稿图标遮罩，不降低定位、二帧复核或到达门槛。local16 实拍中原先被拒的 9 帧已通过离线地形验证；原路线仍需实机复测。local18 仅调整报告导出：点击后保存到软件目录下的 logs，不自动打开资源管理器。local20 安装器下载来源改动沿用：优先镜像时先并发测速（每次只读取一小段样本，不代表完整下载速度），再按速度顺序获取 Python、普通 PyPI 包和模型；镜像连接失败、重定向、大小或 SHA-256 不符时自动换下一个，全部失败才询问是否改用官方源。另新增本次安装专用代理，只接受 `http://主机:端口`，仅设置本进程环境变量，不改系统设置，安装结束恢复；官方直连模式不使用该代理，也不允许同时指定镜像。
 
 1. 将测试 ZIP **完整解压到新目录**，不要直接从 ZIP 启动，不要覆盖旧版本。双击 `AzurPromilia-Route-Atlas-Windows-x64.exe` 启动普通版，无需另装 Python。已有可用 LoFTR 环境时可双击 `AzurPromilia-LoFTR-Trial.exe`；未配置时参看 [LoFTR 安装教程](docs/tutorial.md#loftr)，也可只试普通版。
 2. 普通版和 LoFTR 使用下文各自的 `%LOCALAPPDATA%` 资料库；**新目录不隔离同模式的旧数据**。只做测试时，先在应用关闭后备份对应资料库，或不更改路线和探索记录。若要在两种模式间试同一条路线，用路线 ZIP 导出／导入，不要覆盖资料库。
