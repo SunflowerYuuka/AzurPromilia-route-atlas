@@ -19,6 +19,40 @@ CREATE, DESTROY, LOCATION = 0x8000, 0x8001, 0x800B
 DISCOVERY_SECONDS = 3.0
 
 
+@dataclass(frozen=True)
+class CaptureState:
+    """Effective capture mode plus whether the user can still change it."""
+    mode: str
+    locked: bool
+    reason: str
+
+
+def capture_state(settings):
+    """Effective capture state of ``settings`` without mutating it.
+
+    Rare-kibo monitoring reads the screen, so it locks the live session to
+    foreground compatibility while the stored preference keeps the user's
+    choice for when the alert is switched off again.
+    """
+    if not isinstance(settings, dict):
+        return CaptureState(FIXED, False, '')
+    if settings.get('rare_kibo_enabled') is True:
+        return CaptureState(FOREGROUND_COMPAT, True, '稀有奇波提醒开启时使用前台兼容')
+    mode = settings.get('capture_mode', FIXED)
+    if mode not in CAPTURE_MODES:
+        mode = FIXED
+    return CaptureState(mode, False, '')
+
+
+def capture_button_text(state):
+    """Exact toggle label for ``state``."""
+    if state.locked:
+        return '取景：前台兼容 · 已锁定'
+    if state.mode == FOREGROUND_COMPAT:
+        return '取景：前台兼容（点击切换）'
+    return '取景：固定窗口（点击切换）'
+
+
 class TargetLost(ValueError):
     """This selection cannot be proven; only a new explicit selection can recover."""
 

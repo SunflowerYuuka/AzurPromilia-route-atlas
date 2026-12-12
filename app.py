@@ -20,7 +20,8 @@ try:
     from tkinter import ttk, messagebox, filedialog
     from uuid import uuid4
     from PIL import Image, ImageTk
-    from capture_target import FIXED, FOREGROUND_COMPAT, ObserverFailed, TargetLost
+    from capture_target import (FIXED, FOREGROUND_COMPAT, ObserverFailed, TargetLost,
+                                capture_button_text, capture_state)
     from layout_metrics import dpi_scale, metrics_for_screen, resolve_saved_geometry
     from routes import Library, MODE_LABELS, ROUTE_FOLLOWING
     from susu_ui import RouteModeControl, planner_surface
@@ -259,42 +260,54 @@ class App:
         self.import_exploration_button.pack(side='left', fill='x', expand=True)
         return row
 
-    def _capture_preference(self):
-        settings = getattr(self, 'settings', None)
-        mode = settings.get('capture_mode', FIXED) if isinstance(settings, dict) else FIXED
-        return mode if mode in (FIXED, FOREGROUND_COMPAT) else FIXED
-
-    def _rare_capture_locked(self):
-        settings = getattr(self, 'settings', None)
-        return isinstance(settings, dict) and settings.get('rare_kibo_enabled') is True
+    def _capture_state(self):
+        """Effective capture state shared with the Susu picker (read-only)."""
+        return capture_state(getattr(self, 'settings', None))
 
     def _capture_button_text(self):
-        if self._rare_capture_locked():
-            return '取景：前台兼容 · 已锁定'
-        if self._capture_preference() == FOREGROUND_COMPAT:
-            return '取景：前台兼容（点击切换）'
-        return '取景：固定窗口（点击切换）'
+        return capture_button_text(self._capture_state())
 
-    def _refresh_capture_button(self):
+    def _refresh_capture_button(self, state=None):
         control = getattr(self, 'capture_button', None)
         if control is None:
             return
-        control.configure(text=self._capture_button_text())
-        control.state(['disabled'] if self._rare_capture_locked() else ['!disabled'])
+        state = self._capture_state() if state is None else state
+        control.configure(text=capture_button_text(state))
+        control.state(['disabled'] if state.locked else ['!disabled'])
+
+    def _refresh_capture_controls(self):
+        """Refresh both planners' capture controls; absent surfaces are skipped.
+
+        `settings` is the only state read besides the two guards, so a headless
+        `App.__new__` stand-in (no `capture_button`) and a destroyed picker
+        (`home = None`) must not raise `AttributeError`.
+        """
+        self._refresh_capture_button()
+        home = getattr(self, 'home', None)
+        refresh = getattr(home, 'refresh_capture', None) if home is not None else None
+        if refresh is not None:
+            refresh()
 
     def toggle_capture_mode(self):
-        """Switch the stored capture preference; the rare-kibo alert locks it."""
-        if self._rare_capture_locked() or not isinstance(getattr(self, 'settings', None), dict):
-            return
-        self.settings['capture_mode'] = (FOREGROUND_COMPAT if self._capture_preference() == FIXED
+        """Switch the stored capture preference; the rare-kibo alert locks it.
+
+        Returns the fresh effective state so the picker can reuse this method
+        as its ``on_capture_toggle``; a locked session never writes the
+        preference, it only reports the lock.
+        """
+        state = self._capture_state()
+        if state.locked or not isinstance(getattr(self, 'settings', None), dict):
+            return state
+        self.settings['capture_mode'] = (FOREGROUND_COMPAT if state.mode == FIXED
                                          else FIXED)
-        self._refresh_capture_button()
+        self._refresh_capture_controls()
         self.status.set('取景模式：' + ('前台兼容（屏幕取景）' if self.settings['capture_mode'] == FOREGROUND_COMPAT
                                      else '固定窗口'))
         try:
             self.save_settings()
         except OSError as exc:
             error_log.record_error_async('app.settings', exc)
+        return self._capture_state()
 
     def save_settings(self):
         persisted = {key: value for key, value in self.settings.items()
@@ -675,7 +688,10 @@ class App:
                 # Picker 自己的两个回调显式锚定 Picker，不依赖 _dialog_parent() 去猜。
                 on_export_exploration=lambda: self.export_exploration(parent=self.home),
                 on_import_exploration=lambda: self.import_exploration(parent=self.home),
-                on_settings=lambda: self.configure(self.home), include_mode=True)
+                on_settings=lambda: self.configure(self.home), include_mode=True,
+                # 取景 UI 与规划器共用同一状态源：捕获的是本 App 的读/切换方法，
+                # 不在 Picker 里另存一份偏好，避免两处取景标签不同步。
+                capture=self._capture_state, on_capture_toggle=self.toggle_capture_mode)
             if self.home is None:
                 # 空目录：choose_points 已提示且不建窗口。不能留下没有任何可见窗口的
                 # 死锁态，交给调用方按现有表面（hub 或 root）恢复。
@@ -1264,12 +1280,9 @@ class App:
             dismissed.append(True)
             if getattr(self, '_settings_window', None) is win:
                 self._settings_window = None
-            # The rare-kibo lock or a saved capture choice may have changed.
-            # Task 6 widens this to _refresh_capture_controls; until then the
-            # existing capture-button path is the shared refresh.
+            # The rare-kibo lock or a saved capture choice may have changed, and
+            # the Susu picker reads the same state through its own callback.
             refresh_capture = getattr(self, '_refresh_capture_controls', None)
-            if refresh_capture is None:
-                refresh_capture = getattr(self, '_refresh_capture_button', None)
             if refresh_capture is not None:
                 refresh_capture()
             hub = getattr(self, 'hub', None)

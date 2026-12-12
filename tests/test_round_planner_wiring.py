@@ -159,14 +159,20 @@ class RoundPlannerWiring(TestCase):
         heading, = (widget for widget in self.widgets if widget.kind == 'Label'
                     and widget.options.get('text') == '素素地图')
         self.assertEqual(self.paints[heading.master], 'match')
-        actions = [self.button(title) for title in ('原规划器', '导入ZIP', '导出ZIP', '设置')]
+        order = ('导入ZIP', '导出ZIP', '导入探索进度', '导出探索进度', '原规划器', '设置')
+        actions = [self.button(title) for title in order]
         cells = [(control.grid.call_args.kwargs['row'], control.grid.call_args.kwargs['column'])
                  for control in (heading, *actions) if control.grid.called]
-        self.assertEqual(cells, [(0, col) for col in range(5)])
+        self.assertEqual(cells, [(0, col) for col in range(len(order) + 1)])
         self.assertTrue(all(button.master is heading.master for button in actions))
         heading.master.columnconfigure.assert_any_call(0, weight=1)
         self.assertEqual([control.options['command'] for control in actions],
-                         [legacy, import_zip, picker._export, settings])
+                         [import_zip, picker._export, picker._import_exploration,
+                          picker._export_exploration, legacy, settings])
+        self.assertIs(picker.export_button, self.button('导出ZIP'))
+        self.assertIs(picker.import_exploration_button, self.button('导入探索进度'))
+        self.assertIs(picker.export_exploration_button, self.button('导出探索进度'))
+        self.assertIs(picker.legacy_button, self.button('原规划器'))
         self.assertEqual(self.paints.get(picker.navigate_button), 'button')
         route_actions = (picker.undo_button, picker.remove_button, picker.mark_route_button, picker.unmark_route_button)
         self.assertTrue(all(control.grid.called for control in route_actions))

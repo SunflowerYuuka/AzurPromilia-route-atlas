@@ -8,6 +8,8 @@ from uuid import uuid4
 
 from PIL import Image, ImageTk
 
+from capture_target import (FIXED, FOREGROUND_COMPAT, CaptureState,
+                            capture_button_text)
 from layout_metrics import (dpi_scale, geometry_for, metrics_for_screen,
                             resolve_saved_geometry)
 from marker_style import MarkerRenderer
@@ -30,7 +32,7 @@ def choose_points(parent, areas, on_create, *, on_navigate=None, on_legacy=None,
                   is_explored=None, on_explored=None, on_mark_route=None, on_unmark_route=None,
                   on_import=None, on_export=None, on_settings=None, include_mode=False,
                   on_free_navigate=None, on_export_exploration=None, on_import_exploration=None,
-                  on_home=None):
+                  on_home=None, capture=None, on_capture_toggle=None):
     """Pass area, name and ordered points to route actions, plus mode if requested.
 
     ``on_export_exploration``/``on_import_exploration`` are separate from the
@@ -39,13 +41,18 @@ def choose_points(parent, areas, on_create, *, on_navigate=None, on_legacy=None,
 
     ``on_home`` is the close/Esc destination; ``None`` falls back to ``on_exit``
     so existing callers keep their previous close semantics.
+
+    ``capture`` reads the effective :class:`CaptureState`; ``on_capture_toggle``
+    returns the next one.  Without either callback the picker shows no capture
+    button, so the stored preference stays the app's business.
     """
     if not areas:
         messagebox.showinfo('素素地图', '暂无可用区域。', parent=parent)
         return None
     return _Picker(parent, areas, on_create, on_navigate, on_legacy, on_exit, is_explored, on_explored, on_mark_route,
                    on_unmark_route, on_import, on_export, on_settings, include_mode, on_free_navigate,
-                   on_export_exploration, on_import_exploration, on_home=on_home)
+                   on_export_exploration, on_import_exploration, on_home=on_home,
+                   capture=capture, on_capture_toggle=on_capture_toggle)
 
 
 class RouteModeControl(ttk.Frame):
@@ -90,10 +97,18 @@ def _listbox(glass, parent, height):
 class _Picker(tk.Toplevel):
     def __init__(self, parent, areas, on_create, on_navigate, on_legacy, on_exit, is_explored, on_explored, on_mark_route,
                  on_unmark_route, on_import, on_export, on_settings, include_mode, on_free_navigate,
-                 on_export_exploration=None, on_import_exploration=None, *, on_home=None):
+                 on_export_exploration=None, on_import_exploration=None, *, on_home=None,
+                 capture=None, on_capture_toggle=None):
         super().__init__(parent)
+        # The capture callbacks are stored before the theme binding paints for
+        # the first time: ``refresh_capture`` reads them through these
+        # attributes, and the initial bind renders immediately.
+        self.capture = capture
+        self.on_capture_toggle = on_capture_toggle
+        self.capture_button = None
+        self.capture_reason_text = ''
         manager = theme_manager(self)
-        manager.bind(self, lambda t: self.configure(background=t.paper))
+        manager.bind(self, lambda t: self._paint_and_refresh_capture(t))
         self.include_mode = include_mode
         self.title('素素地图 · 路线首页')
         self.on_navigate = on_navigate
@@ -164,14 +179,18 @@ class _Picker(tk.Toplevel):
         self.on_export = on_export
         # Exploration progress is shared separately from route ZIPs: both
         # controls only forward to the injected callbacks.
-        actions = [('原规划器', on_legacy or self.destroy, 'legacy_button', True),
-                   ('导入ZIP', on_import, None, on_import is not None),
+        # Left-to-right order is part of the agreed surface: the four
+        # transfer actions stay adjacent and in this exact sequence, every
+        # other control follows them.  ZIP routes and exploration JSON are
+        # separate payloads, so each control only forwards to its callback.
+        actions = [('导入ZIP', on_import, None, on_import is not None),
                    ('导出ZIP', self._export, 'export_button', True),
-                   ('设置', on_settings, None, on_settings is not None),
+                   ('导入探索进度', self._import_exploration, 'import_exploration_button',
+                    on_import_exploration is not None),
                    ('导出探索进度', self._export_exploration, 'export_exploration_button',
                     on_export_exploration is not None),
-                   ('导入探索进度', self._import_exploration, 'import_exploration_button',
-                    on_import_exploration is not None)]
+                   ('原规划器', on_legacy or self.destroy, 'legacy_button', True),
+                   ('设置', on_settings, None, on_settings is not None)]
         for column, (title, callback, attr, available) in enumerate(actions, 1):
             options = {} if available else {'state': 'disabled'}
             control = button(toolbar, kind='toolbar_button', text=title, command=callback, **options)
@@ -190,10 +209,18 @@ class _Picker(tk.Toplevel):
                                       values=[area['name'] for area in areas])
         self.area_menu.pack(fill='x')
         self.area_menu.bind('<<ComboboxSelected>>', self._switch)
-        label(map_panel, text='单击添加点　·　左 / 右键拖动　·　滚轮缩放', style='Muted.TLabel').pack(
-            side='bottom', anchor='w', pady=(6, 0))
-        label(map_panel, text='↑ 高处　 ↓ 低处　 ✓ 已探索　 ① 路线顺序').pack(
-            side='bottom', anchor='w', pady=(4, 0))
+        # 图例容器只用 pack（与 map_panel 的布局管理器一致），两行图例在容器内
+        # 用 grid：这样 height_guard 可以用 grid_remove() 隐藏它们。
+        self.legend_frame = ttk.Frame(map_panel)
+        self.legend_frame.pack(fill='x', pady=(0, 4))
+        self.legend_hint = label(self.legend_frame, style='Muted.TLabel',
+                                 text='单击添加点　·　左 / 右键拖动　·　滚轮缩放')
+        self.legend_hint.grid(row=0, column=0, sticky='w')
+        self.legend_high = label(self.legend_frame, text='↑ 高处　 ↓ 低处　 ✓ 已探索　 ① 路线顺序')
+        self.legend_high.grid(row=1, column=0, sticky='w', pady=(4, 0))
+        if self.height_guard:
+            self.legend_hint.grid_remove()
+            self.legend_high.grid_remove()
         self.canvas = tk.Canvas(map_panel, width=240, height=180, highlightthickness=0)
         self.canvas.pack(fill='both', expand=True)
 
@@ -276,12 +303,27 @@ class _Picker(tk.Toplevel):
         else:
             self.route_mode.grid_remove()
         # Route-free live view for the selected area: no draft points or name needed.
+        # 取景区放在自由导航/创建路线/开始导航这一组按钮上方；整块只在有取景回调时
+        # 出现，容器内一律用 grid，理由标签才能 grid_remove()。按钮在只给 ``capture``
+        # 时也建出来：状态文案本来就来自它，点击则因没有 toggle 回调而按锁定处理。
+        if capture is not None or on_capture_toggle is not None:
+            capture_bar = planner_surface(glass, side)
+            capture_bar.grid(row=6, column=0, sticky='ew', pady=(4, 2))
+            capture_bar.columnconfigure(0, weight=1)
+            self.capture_button = button(capture_bar, text=capture_button_text(self._capture_state_now()),
+                                         command=self._toggle_capture)
+            self.capture_button.grid(row=0, column=0, sticky='ew')
+            self.capture_mode_label = label(capture_bar, text='取景模式：固定窗口')
+            self.capture_mode_label.grid(row=1, column=0, sticky='w', pady=(2, 0))
+            self.capture_reason_label = label(capture_bar, text='', style='Muted.TLabel')
+            self.capture_reason_label.grid(row=2, column=0, sticky='w')
+            self.capture_reason_label.grid_remove()
         free_bar = planner_surface(glass, side)
-        free_bar.grid(row=6, column=0, sticky='ew', pady=(4, 2))
+        free_bar.grid(row=7, column=0, sticky='ew', pady=(4, 2))
         self.free_button = button(free_bar, text='自由导航 · 仅定位', command=self._free_navigate)
         self.free_button.pack(fill='x')
         actions = planner_surface(glass, side)
-        actions.grid(row=7, column=0, sticky='ew')
+        actions.grid(row=8, column=0, sticky='ew')
         self.create_button = button(actions, text='创建路线', command=self._create)
         self.create_button.pack(side='left', expand=True, fill='x', padx=(0, 4))
         self.navigate_button = button(actions, text='开始导航', style='Accent.TButton', command=self._navigate)
@@ -305,6 +347,64 @@ class _Picker(tk.Toplevel):
         self.canvas.bind('<B3-Motion>', self._pan)
         self.area_menu.current(0)
         self._switch()
+        # A locked picker must be disabled from construction, not only after the
+        # first external refresh.
+        self.refresh_capture()
+
+    def _capture_state_now(self):
+        """Read the injected capture callback, falling back to the fixed mode.
+
+        The callback is read on every call instead of being cached so the picker
+        never holds a settings copy of its own.
+        """
+        read = getattr(self, 'capture', None)
+        state = read() if read is not None else None
+        return state if isinstance(state, CaptureState) else CaptureState(FIXED, False, '')
+
+    def _paint_and_refresh_capture(self, theme):
+        """Theme repaint; it must not change the capture mode or the rare-kibo switch."""
+        self.configure(background=theme.paper)
+        self.refresh_capture()
+
+    def refresh_capture(self, state=None):
+        """Repaint the capture controls from ``state``, or from the current state.
+
+        Every control is guarded: a ``_Picker.__new__`` stand-in and a picker
+        built without a capture callback have no capture widgets at all.
+        """
+        state = self._capture_state_now() if state is None else state
+        mode_control = getattr(self, 'capture_mode_label', None)
+        if mode_control is not None:
+            mode_control.configure(text='取景模式：前台兼容' if state.mode == FOREGROUND_COMPAT
+                                        else '取景模式：固定窗口')
+        control = getattr(self, 'capture_button', None)
+        if control is not None:
+            control.configure(text=capture_button_text(state))
+            control.state(['disabled'] if state.locked else ['!disabled'])
+        self.capture_reason_text = state.reason
+        reason = getattr(self, 'capture_reason_label', None)
+        if reason is not None:
+            reason.configure(text=state.reason)
+            reason.grid() if state.reason else reason.grid_remove()
+
+    def _toggle_capture(self):
+        """Forward one click to the injected toggle and repaint from its result.
+
+        A locked picker (rare-kibo alert) or a picker without a toggle callback
+        only repaints: the click never reaches the callback and never writes the
+        stored preference.
+        """
+        state = self._capture_state_now()
+        toggle = getattr(self, 'on_capture_toggle', None)
+        if state.locked or toggle is None:
+            self.refresh_capture(state)
+            return
+        self.refresh_capture(toggle())
+
+    def deiconify(self):
+        """Show the picker and pick up a capture change made while it was hidden."""
+        super().deiconify()
+        self.refresh_capture()
 
     def _switch(self, *_):
         if self.area is not None:

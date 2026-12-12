@@ -63,7 +63,8 @@ class HomeActions(unittest.TestCase):
         return {p.relative_to(self.data): p.read_bytes() for p in self.data.rglob('*') if p.is_file()}
 
     def test_toolbar_exports_current_area_mixed_order_without_selecting_or_saving(self):
-        actions = [self.button(name) for name in ('原规划器', '导入ZIP', '导出ZIP', '设置')]
+        actions = [self.button(name) for name in ('导入ZIP', '导出ZIP', '导入探索进度',
+                                                 '导出探索进度', '原规划器', '设置')]
         for button in actions:
             self.assertTrue(button.winfo_viewable())
             self.assertLess(button.winfo_rooty(), self.w.canvas.winfo_rooty())
