@@ -29,7 +29,7 @@ class DiagnosticMigrationTests(unittest.TestCase):
             def __init__(self, _root):
                 made.append(self)
                 self.home = type('Home', (), {'winfo_exists': lambda self: True})()
-            def search_catalog(self):
+            def show_hub(self):
                 return None
         result = SimpleNamespace(failed=1)
         with patch.object(app, 'DATA', Path(tempfile.gettempdir())/'diagnostic-migration-test'), \

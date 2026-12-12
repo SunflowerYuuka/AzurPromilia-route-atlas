@@ -29,19 +29,23 @@ def planner_surface(glass, parent, kind='match', **options):
 def choose_points(parent, areas, on_create, *, on_navigate=None, on_legacy=None, on_exit=None,
                   is_explored=None, on_explored=None, on_mark_route=None, on_unmark_route=None,
                   on_import=None, on_export=None, on_settings=None, include_mode=False,
-                  on_free_navigate=None, on_export_exploration=None, on_import_exploration=None):
+                  on_free_navigate=None, on_export_exploration=None, on_import_exploration=None,
+                  on_home=None):
     """Pass area, name and ordered points to route actions, plus mode if requested.
 
     ``on_export_exploration``/``on_import_exploration`` are separate from the
     route ZIP callbacks: the picker only invokes them, so the transfer document
     and file handling stay outside this module.
+
+    ``on_home`` is the close/Esc destination; ``None`` falls back to ``on_exit``
+    so existing callers keep their previous close semantics.
     """
     if not areas:
         messagebox.showinfo('素素地图', '暂无可用区域。', parent=parent)
         return None
     return _Picker(parent, areas, on_create, on_navigate, on_legacy, on_exit, is_explored, on_explored, on_mark_route,
                    on_unmark_route, on_import, on_export, on_settings, include_mode, on_free_navigate,
-                   on_export_exploration, on_import_exploration)
+                   on_export_exploration, on_import_exploration, on_home=on_home)
 
 
 class RouteModeControl(ttk.Frame):
@@ -86,7 +90,7 @@ def _listbox(glass, parent, height):
 class _Picker(tk.Toplevel):
     def __init__(self, parent, areas, on_create, on_navigate, on_legacy, on_exit, is_explored, on_explored, on_mark_route,
                  on_unmark_route, on_import, on_export, on_settings, include_mode, on_free_navigate,
-                 on_export_exploration=None, on_import_exploration=None):
+                 on_export_exploration=None, on_import_exploration=None, *, on_home=None):
         super().__init__(parent)
         manager = theme_manager(self)
         manager.bind(self, lambda t: self.configure(background=t.paper))
@@ -103,7 +107,11 @@ class _Picker(tk.Toplevel):
         self.hide_explored = tk.BooleanVar(self)
         self.category_popup = None
         self.left_origin = None
-        close = on_exit or self.destroy
+        # ``on_home`` is the close/Esc destination; it defaults to the legacy
+        # ``on_exit`` so an old caller keeps its previous close semantics.
+        self.on_exit = on_exit
+        self.on_home = on_exit if on_home is None else on_home
+        close = self.on_home or self.destroy
         self.protocol('WM_DELETE_WINDOW', close)
         self.bind('<Escape>', lambda _: close())
         screen_width, screen_height = self.winfo_screenwidth(), self.winfo_screenheight()

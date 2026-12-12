@@ -1,17 +1,57 @@
+import sys
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-import pytest
+import pytest  # noqa: E402
 
-from headless_fixtures import (AppCase, HubCase, RecordingWidget,  # noqa: F401
-                               setUpModule, tearDownModule)
+from headless_fixtures import (AppCase, HubCase, PickerCase,  # noqa: F401
+                               RecordingWidget, setUpModule, tearDownModule)
 
+import app
 import launch_hub
+import settings_ui
+import susu_ui
+
+
+class FakeSettingsWindow:
+    """``settings_ui.configure`` 真正返回的 Toplevel：可被 headless 销毁。
+
+    ``destroy()`` 按 Tk 语义投递 ``<Destroy>``：真实 Tk 会先销毁子控件，事件
+    沿子控件的 bindtags 冒泡到 Toplevel，因此测试必须能伪造 ``event.widget``。
+    """
+
+    def __init__(self):
+        self.exists = True
+        self.bindings = []
+        self.lifts = 0
+
+    def winfo_exists(self):
+        return self.exists
+
+    def bind(self, sequence, callback, add=None):
+        self.bindings.append((sequence, callback, add))
+
+    def lift(self):
+        self.lifts += 1
+
+    def destroy(self):
+        self.exists = False
+        for sequence, callback, _add in self.bindings:
+            if sequence == '<Destroy>':
+                callback(SimpleNamespace(widget=self))
 
 
 def test_module_guard_replaces_the_tk_interpreter_factory():
-    """The module guard must be installed for the whole run and refuse to create Tk."""
+    """The module guard must be installed for the whole run and refuse to create Tk.
+
+    The guard itself lives in ``headless_fixtures.setUpModule`` (restored by
+    ``tearDownModule``) and every verification command installs the same
+    blocker before importing pytest, so a normal full-suite collection is not
+    poisoned by this module's import. This test only proves the guard is live
+    while it runs.
+    """
     import _tkinter
 
     import headless_fixtures
@@ -442,8 +482,9 @@ class _AppFixtureCases(AppCase):
         assert planner.metrics.scale == 1.0
         assert planner.metrics.breakpoint == 'regular'
         assert planner.metrics.height_guard is False
+        # Task 4：窗口关闭协议改为回面板方法，而不是 App.close。
         planner.root.protocol.assert_called_once_with(
-            'WM_DELETE_WINDOW', planner.close)
+            'WM_DELETE_WINDOW', planner.close_planner)
 
     def test_screen_root_can_vary_size_and_dpi(self):
         root = self.screen_root(screen=(1024, 768), fpixels=144)
@@ -454,4 +495,474 @@ class _AppFixtureCases(AppCase):
 
 
 class AppFixture(_AppFixtureCases, unittest.TestCase):
+    pass
+
+
+def test_main_shows_the_hub_instead_of_the_picker(monkeypatch):
+    calls = []
+
+    class Planner:                      # 替代 app.App：只记录启动路由
+        def __init__(self, root):
+            self.root = root
+
+        def show_hub(self):
+            calls.append('show_hub')
+
+        def search_catalog(self):
+            calls.append('search_catalog')
+
+    root = Mock()
+    monkeypatch.setattr(app.tk, 'Tk', Mock(return_value=root))
+    monkeypatch.setattr(app, 'App', Planner)
+    monkeypatch.setattr(app.error_log, 'initialize', Mock())
+    monkeypatch.setattr(app.error_log, 'install_hooks', Mock())
+    monkeypatch.setattr(app.error_log, 'install_tk_hook', Mock())
+    assert app.main() == 0              # root.mainloop() 是 Mock，不会阻塞
+    assert calls == ['show_hub']
+    assert 'search_catalog' not in calls
+
+
+class _AppSurfaceCases(AppCase):
+    def test_show_hub_reuses_the_existing_panel(self):
+        existing = Mock()
+        planner = self.make_app(hub=existing)
+        self.fake_launch_hub()
+        planner.show_hub()
+        existing.deiconify.assert_called_once()
+        existing.lift.assert_called_once()
+
+    def test_show_hub_injects_the_single_version_value(self):
+        # Task 4 不得假定 DIAGNOSTIC_VERSION 已是 1.0.0：常量提升属于 Task 8。
+        # 这里只断言注入值来自唯一来源（当前源码值），并把「单一来源」证成：
+        # 改常量后注入值随之改变，说明 show_hub() 没有第二份硬编码。
+        import tracking_diagnostics
+
+        current = tracking_diagnostics.DIAGNOSTIC_VERSION
+        planner = self.make_app(hub=None)
+        factory = self.fake_launch_hub()
+        planner.show_hub()
+        assert factory.call_args.kwargs['version'] == current
+
+        planner.hub = None
+        factory.reset_mock()
+        with patch.object(tracking_diagnostics, 'DIAGNOSTIC_VERSION', '9.9.9'):
+            planner.show_hub()
+        assert factory.call_args.kwargs['version'] == '9.9.9'
+
+    def test_show_hub_stops_navigation_first(self):
+        planner = self.make_app(nav=Mock(), hub=Mock())
+        planner.show_hub()
+        planner.nav.close.assert_called_once()
+
+    def test_show_catalog_is_a_wrapper_around_search_catalog(self):
+        planner = self.make_app(hub=Mock())
+        planner.search_catalog = Mock()
+        planner.show_catalog()
+        planner.hub.withdraw.assert_called_once()
+        planner.search_catalog.assert_called_once()
+
+    def test_show_legacy_is_the_only_wrapper_that_hides_the_hub(self):
+        planner = self.make_app(hub=Mock())
+        planner.show_legacy()
+        planner.hub.withdraw.assert_called_once()     # 包装是隐藏 hub 的唯一负责者
+        planner.home.withdraw.assert_called_once()
+        planner.root.deiconify.assert_called_once()
+        planner.root.lift.assert_called_once()
+
+    def test_real_import_error_falls_back_to_the_picker(self):
+        planner = self.make_app()
+        planner.search_catalog = Mock()
+        recorded = []
+        with patch.dict(sys.modules, {'launch_hub': None}), \
+             patch.object(app.error_log, 'record_error',
+                          side_effect=lambda key, exc: recorded.append(key)):
+            planner.show_hub()
+        planner.search_catalog.assert_called_once()
+        assert recorded == ['app.hub']
+
+    def test_empty_catalog_restores_the_existing_hub_instead_of_losing_every_surface(self):
+        # P3：choose_points 返回 None（空目录）时，hub→Picker 路径必须把面板放回来，
+        # 不能让 root/hub/home 三个表面同时不可见。
+        planner = self.make_app(hub=Mock(), home=None)
+        self.stack.enter_context(
+            patch.object(susu_ui, 'choose_points', Mock(return_value=None)))
+        planner.show_catalog()
+        assert planner.home is None                     # 确实没有建 Picker
+        planner.hub.withdraw.assert_called_once()
+        planner.hub.deiconify.assert_called_once()      # 恢复原面板
+        planner.hub.lift.assert_called_once()
+        planner.hub.refresh.assert_called_once()
+        planner.root.deiconify.assert_not_called()      # 面板可见，root 仍隐藏
+
+    def test_empty_catalog_falls_back_to_the_legacy_planner_when_no_hub_exists(self):
+        # P3 另一半：没有可恢复的面板时退回原型规划器（root），而不是留下空桌面。
+        planner = self.make_app(hub=None, home=None)
+        self.stack.enter_context(
+            patch.object(susu_ui, 'choose_points', Mock(return_value=None)))
+        planner.show_catalog()
+        assert planner.home is None
+        planner.root.deiconify.assert_called_once()
+        planner.root.lift.assert_called_once()
+        planner.root.destroy.assert_not_called()
+
+    def test_empty_catalog_never_retries_the_hub_import(self):
+        # P6 回归：恢复路径不得再走 show_hub 的延迟导入（否则 ImportError 会递归重试）。
+        planner = self.make_app(hub=None, home=None)
+        self.stack.enter_context(
+            patch.object(susu_ui, 'choose_points', Mock(return_value=None)))
+        planner.show_hub = Mock(side_effect=AssertionError('recursive import retry'))
+        planner.show_catalog()
+        planner.show_hub.assert_not_called()
+
+    def test_real_import_error_marks_the_hub_unavailable_and_stops_retrying(self):
+        # P6：真实 ImportError 记一次并置标志；之后显示面板不再重复尝试导入。
+        planner = self.make_app(home=None)
+        pickers = self.fake_picker()
+        recorded = []
+        with patch.dict(sys.modules, {'launch_hub': None}), \
+             patch.object(app.error_log, 'record_error',
+                          side_effect=lambda key, exc: recorded.append(key)):
+            planner.show_hub()
+            assert planner._hub_unavailable is True
+            assert recorded == ['app.hub']
+            picker = pickers[0]
+            # 面板不可用时 Picker 的关闭/Esc 直接走退出，而不是回到不存在的首页。
+            # 绑定方法每次取值都是新对象，所以用相等而不是同一性比较。
+            assert picker.on_home == planner.close
+            assert picker.on_exit == planner.close
+            planner.search_catalog = Mock(return_value=Mock())
+            planner.show_hub()
+        assert recorded == ['app.hub']
+
+    def test_import_error_with_an_empty_catalog_leaves_a_window_that_can_exit(self):
+        # P6 组合回归：ImportError + 空目录 → 退回原型规划器；关闭窗口仍能退出。
+        planner = self.make_app(home=None)
+        self.stack.enter_context(
+            patch.object(susu_ui, 'choose_points', Mock(return_value=None)))
+        with patch.dict(sys.modules, {'launch_hub': None}), \
+             patch.object(app.error_log, 'record_error', Mock()):
+            planner.show_hub()
+        planner.root.deiconify.assert_called_once()
+        planner.root.lift.assert_called_once()
+        planner.close = Mock()
+        planner.show_hub = Mock()
+        planner.close_planner()                          # 窗口关闭 / Esc
+        planner.close.assert_called_once()
+        planner.show_hub.assert_not_called()             # 没有可回的面板，不再导入
+
+    def test_legacy_close_exits_when_the_hub_could_not_be_imported(self):
+        # P6：没有面板可回时关闭窗口必须退出；否则用户无法关闭唯一可见窗口。
+        planner = self.make_app()
+        planner._hub_unavailable = True
+        planner.close = Mock()
+        planner.show_hub = Mock()
+        planner.close_planner()
+        planner.close.assert_called_once()
+        planner.show_hub.assert_not_called()
+
+    def test_dialog_parent_falls_back_through_hud_to_root_and_never_returns_none(self):
+        planner = self.make_app(hub=Mock(), home=Mock())
+        for win in (planner.hub, planner.home):
+            win.winfo_exists.return_value = True
+            win.winfo_viewable.return_value = False
+        planner.root.winfo_exists.return_value = True
+        planner.root.winfo_viewable.return_value = False   # root 已 withdraw，仍必须兜底
+        planner.nav = Mock()
+        planner.nav.hud.winfo_exists.return_value = True
+        planner.nav.hud.winfo_viewable.return_value = True
+        assert planner._dialog_parent() is planner.nav.hud
+        planner.nav.hud.winfo_viewable.return_value = False
+        assert planner._dialog_parent() is planner.root
+        planner.nav = None
+        assert planner._dialog_parent() is planner.root
+
+    def test_make_app_distinguishes_an_omitted_home_from_an_explicit_none(self):
+        default = self.make_app()
+        assert default.home is not None            # 未传 home → 便利 Mock
+        assert default.hub is None                 # 未传 hub → 真实降级态（从未建面板）
+        explicit = self.make_app(hub=None, home=None)
+        assert explicit.home is None               # 显式 None 必须原样保留
+        assert explicit.hub is None
+
+    def test_dialog_parent_falls_back_to_root_when_hub_and_home_are_none(self):
+        # ImportError 降级（hub 从未创建）与 Picker 已销毁：两者都是真的 None。
+        # AppCase 用哨兵区分未传与显式 None，因此这里不会悄悄换成 Mock。
+        planner = self.make_app(hub=None, home=None)
+        assert (planner.hub, planner.home) == (None, None)
+        planner.nav = None
+        # 若 _dialog_parent 对缺失表面调用 .winfo_exists()，这里会直接 AttributeError
+        assert planner._dialog_parent() is planner.root
+        planner.root.winfo_viewable.return_value = False
+        assert planner._dialog_parent() is planner.root   # withdrawn 的 root 仍是兜底
+
+    def test_closing_the_planner_returns_to_the_hub_without_destroying_it(self):
+        planner = self.make_app()
+        # 委托回归：close_planner 只调用 show_hub，root 的隐藏由 show_hub 负责。
+        planner.show_hub = Mock(side_effect=lambda: planner.root.withdraw())
+        planner.close_planner()
+        planner.show_hub.assert_called_once()
+        planner.root.withdraw.assert_called_once()   # 恰好一次，委托没有重复隐藏
+        planner.root.destroy.assert_not_called()
+
+    def test_close_planner_accepts_the_escape_event_argument(self):
+        # Esc 与 WM_DELETE_WINDOW 共用同一处理器；Tk 会把事件对象传进来。
+        planner = self.make_app()
+        planner.show_hub = Mock()
+        planner.close_planner(Mock())
+        planner.show_hub.assert_called_once()
+
+    def test_show_hub_withdraws_root_after_nav_close(self):
+        # nav.close() 的回调可能同步恢复 root（back() 走 deiconify / search_catalog），
+        # 因此 show_hub 必须在它之后隐藏 root，否则面板与原型规划器会同时可见。
+        order = []
+        planner = self.make_app(nav=Mock(), hub=Mock())
+        planner.nav.close.side_effect = lambda: (
+            order.append('nav.close'), planner.root.deiconify())
+        planner.root.withdraw.side_effect = lambda: order.append('root.withdraw')
+        planner.show_hub()
+        assert order == ['nav.close', 'root.withdraw']
+
+    def test_real_app_init_binds_the_window_close_protocol_to_close_planner(self):
+        # 上面只调用 close_planner() 的方法体，证明不了生产接线。这里跑真实
+        # App.__init__ 的注册路径（build/select/磁盘由 AppCase.init_app 替换），
+        # 断言 root.protocol 收到的 handler 是回面板方法而不是 App.close。
+        # root 用 screen_root()：真实 __init__ 需要数值屏幕尺寸/DPI。
+        root = self.screen_root()
+        planner = self.init_app(root=root)
+        root.protocol.assert_called_once_with('WM_DELETE_WINDOW', planner.close_planner)
+        handler = root.protocol.call_args.args[1]
+        assert handler == planner.close_planner
+        assert handler != planner.close
+
+    def test_real_app_init_binds_legacy_escape_to_the_same_close_handler(self):
+        # 规格 §12.2 把自定义地图规划器的 Esc 也改为回面板，与关闭窗口同一处理器。
+        root = self.screen_root()
+        planner = self.init_app(root=root)
+        binds = [call for call in root.bind.call_args_list
+                 if call.args and call.args[0] == '<Escape>']
+        assert len(binds) == 1
+        assert binds[0].args[1] == planner.close_planner
+        # 且它不是退出路径：Esc 不销毁窗口。
+        assert planner.close_planner != planner.close
+
+    def test_search_catalog_passes_on_home_to_the_fresh_picker(self):
+        # 生产接线：Picker 关闭/Esc 回面板由 search_catalog() 的 on_home 保证，
+        # 与 Task 4 的 on_home 可选参数同任务落地，不把该行为推迟到 Task 6。
+        planner = self.make_app(home=None)
+        pickers = self.fake_picker()
+        planner.search_catalog()
+        picker = pickers[0]
+        assert picker.options['on_home'] == planner.show_hub
+        assert picker.on_home == planner.show_hub
+        assert picker.options['on_exit'] == planner.close     # 旧回退参数保留
+        planner.root.withdraw.assert_called_once()
+        picker.deiconify.assert_called_once()
+        picker.lift.assert_called_once()
+
+    def test_home_action_row_is_one_packed_row_after_navigation_bound_to_show_hub(self):
+        # 「返回启动面板」必须是动作区里单独一行、pack 在导航行之后、command 绑定 show_hub。
+        # 这里用假 surface/button 调 helper，不建控件、不执行 build()；
+        # 「不在顶栏容器/顶栏按钮列表」由 Task 7 的真实 build() 用例断言。
+        planner = self.make_app()
+        actions, nav_row = Mock(), Mock()
+        surfaces, created = [], []
+
+        def surface(parent):
+            made = Mock()
+            surfaces.append((parent, made))
+            return made
+
+        def button(parent, **options):
+            widget = Mock(master=parent, options=options)
+            created.append(widget)
+            return widget
+
+        row = planner._home_action_row(actions, surface, button, after=nav_row)
+        assert surfaces[-1] == (actions, row)                  # 行建在动作区里
+        assert row.pack.call_args.kwargs == {'fill': 'x', 'pady': (5, 1), 'after': nav_row}
+        row.grid.assert_not_called()                           # pack 容器不混 grid
+        assert [widget.options['text'] for widget in created] == ['返回启动面板']
+        assert created[0].options['command'] == planner.show_hub
+        assert created[0].master is row
+        assert created[0].pack.call_args.kwargs == {'fill': 'x'}
+        assert planner.home_button is created[0]               # 属性契约
+
+    def test_import_route_success_switches_to_legacy_and_hides_the_hub(self):
+        planner = self.make_app()
+        planner.import_route = Mock(return_value=True)
+        # 用 side_effect 模拟包装自身的隐藏动作：回调若再调一次 hub.withdraw()，
+        # 下面的 assert_called_once 就会变成两次而失败（双调用回归）。
+        planner.show_legacy = Mock(side_effect=lambda: planner.hub.withdraw())
+        factory = self.fake_launch_hub()
+        planner.show_hub()
+        factory.call_args.args[1]['import_route']()
+        planner.import_route.assert_called_once_with(parent=planner.hub)
+        planner.show_legacy.assert_called_once()
+        planner.hub.withdraw.assert_called_once()
+
+    def test_import_route_cancel_keeps_the_hub_visible(self):
+        planner = self.make_app()
+        planner.import_route = Mock(return_value=False)
+        planner.show_legacy = Mock()
+        factory = self.fake_launch_hub()
+        planner.show_hub()
+        factory.call_args.args[1]['import_route']()
+        planner.show_legacy.assert_not_called()
+        planner.hub.withdraw.assert_not_called()
+
+    def test_hub_export_route_forwards_the_selected_route_and_the_hub_as_parent(self):
+        # 不 mock export_route 本身：走真实方法体与真实签名 (route, parent)，
+        # 只替换对话框 API，证明它收到的是 self.route 且 parent 就是 hub。
+        planner = self.make_app()
+        planner.route = {'name': '山谷采集练习', 'mode': 'route_following',
+                         'points': [], 'map': {'id': '100000', 'version': '1'}}
+        factory = self.fake_launch_hub()
+        planner.show_hub()
+        with patch.object(app.messagebox, 'askokcancel', return_value=False) as ask:
+            factory.call_args.args[1]['export_route']()
+        ask.assert_called_once()
+        assert ask.call_args.args[0] == '分享预览'
+        assert '山谷采集练习' in ask.call_args.args[1]      # 摘要用到的 route 就是 self.route
+        assert '路线跟随' in ask.call_args.args[1]          # MODE_LABELS[route['mode']] 可解析
+        assert ask.call_args.kwargs['parent'] is planner.hub
+
+    def test_existing_dialog_methods_keep_their_parent_signature(self):
+        # Task 4 只改调用侧：三个方法已能接收 parent，签名与默认值都不许变。
+        import inspect
+
+        assert str(inspect.signature(app.App.export_route)) == '(self, route, parent)'
+        assert str(inspect.signature(app.App.import_route)) == '(self, parent=None)'
+        assert str(inspect.signature(app.App.configure)) == '(self, parent=None)'
+
+    def test_settings_refresh_runs_after_the_returned_window_is_destroyed(self):
+        # P4：configure 在用户关闭前就返回 Toplevel，所以打开时不能刷新；
+        # 刷新必须由该窗口真正的 <Destroy> 触发一次。
+        planner = self.make_app(hub=Mock())
+        planner.hub.winfo_exists.return_value = True
+        planner.settings = {'active': 'route-1'}
+        planner.route = {'id': 'route-1'}
+        planner._refresh_capture_button = Mock()
+        planner.refresh = Mock()
+        win = FakeSettingsWindow()
+        with patch.object(settings_ui, 'configure', return_value=win):
+            assert planner.configure(parent=planner.hub) is win
+        planner._refresh_capture_button.assert_not_called()   # 打开时不动
+        planner.hub.refresh.assert_not_called()
+        planner.refresh.assert_not_called()
+        win.destroy()
+        planner._refresh_capture_button.assert_called_once_with()
+        planner.hub.refresh.assert_called_once()
+        planner.refresh.assert_not_called()                   # 选择没变
+        assert planner._settings_window is None               # 关闭后可再开
+
+    def test_settings_dismissal_refreshes_the_route_only_when_the_real_selection_changed(self):
+        # P4：比较真实 route/settings 数据（生产没有 self.active）。
+        planner = self.make_app(hub=Mock())
+        planner.hub.winfo_exists.return_value = True
+        planner.settings = {'active': 'route-1'}
+        planner.route = {'id': 'route-1'}
+        planner.active = 'stale-and-ignored'
+        planner.refresh = Mock()
+        win = FakeSettingsWindow()
+        with patch.object(settings_ui, 'configure', return_value=win):
+            planner.configure(parent=planner.hub)
+        planner.route = {'id': 'route-2'}
+        planner.settings['active'] = 'route-2'
+        win.destroy()
+        planner.refresh.assert_called_once_with()
+
+    def test_settings_cancel_without_changes_does_not_refresh_the_route(self):
+        # 取消/未改动：仍刷新捕获控件，但不重绘路线。
+        planner = self.make_app(hub=Mock())
+        planner.hub.winfo_exists.return_value = True
+        planner.settings = {'active': 'route-1'}
+        planner.route = {'id': 'route-1'}
+        planner.active = 'stale-and-ignored'
+        planner._refresh_capture_button = Mock()
+        planner.refresh = Mock()
+        win = FakeSettingsWindow()
+        with patch.object(settings_ui, 'configure', return_value=win):
+            planner.configure(parent=None)                     # 默认父窗口
+        win.destroy()
+        planner._refresh_capture_button.assert_called_once_with()
+        planner.refresh.assert_not_called()
+
+    def test_settings_destroy_ignores_child_widgets_and_double_delivery(self):
+        # <Destroy> 会沿子控件 bindtags 冒泡：event.widget 不是该 Toplevel 时忽略；
+        # 同一窗口的重复投递也只刷新一次。
+        planner = self.make_app(hub=Mock())
+        planner.hub.winfo_exists.return_value = True
+        planner._refresh_capture_button = Mock()
+        win = FakeSettingsWindow()
+        with patch.object(settings_ui, 'configure', return_value=win):
+            planner.configure(parent=planner.hub)
+        handler = next(callback for sequence, callback, _add in win.bindings
+                       if sequence == '<Destroy>')
+        handler(SimpleNamespace(widget=object()))             # 子控件销毁
+        planner._refresh_capture_button.assert_not_called()
+        handler(SimpleNamespace(widget=win))
+        planner._refresh_capture_button.assert_called_once_with()
+        handler(SimpleNamespace(widget=win))                  # 重复投递
+        planner._refresh_capture_button.assert_called_once_with()
+
+    def test_repeated_settings_click_lifts_the_same_window_and_binds_destroy_once(self):
+        # 去重：设置窗口已打开时再次点击只 lift，不建第二个窗口、不绑第二个观察者。
+        planner = self.make_app(hub=Mock())
+        planner.hub.winfo_exists.return_value = True
+        planner._refresh_capture_button = Mock()
+        win = FakeSettingsWindow()
+        with patch.object(settings_ui, 'configure', return_value=win) as factory:
+            first = planner.configure(parent=planner.hub)
+            second = planner.configure(parent=planner.hub)
+        assert first is second is win
+        factory.assert_called_once()
+        assert win.lifts == 1
+        destroys = [callback for sequence, callback, _add in win.bindings
+                    if sequence == '<Destroy>']
+        assert len(destroys) == 1
+        win.destroy()
+        planner._refresh_capture_button.assert_called_once_with()
+
+    def test_hub_settings_callback_defers_refresh_to_the_dialog_destroy(self):
+        # 接线回归：hub 的 settings 回调只打开对话框，刷新发生在关闭时。
+        planner = self.make_app()
+        planner._refresh_capture_button = Mock()
+        win = FakeSettingsWindow()
+        factory = self.fake_launch_hub()
+        planner.show_hub()
+        with patch.object(settings_ui, 'configure', return_value=win):
+            factory.call_args.args[1]['settings']()
+            planner._refresh_capture_button.assert_not_called()
+            win.destroy()
+        planner._refresh_capture_button.assert_called_once_with()
+        planner.hub.refresh.assert_called_once()
+
+    def test_hub_exit_calls_the_single_close_path(self):
+        planner = self.make_app()
+        planner.close = Mock()
+        factory = self.fake_launch_hub()
+        planner.show_hub()
+        factory.call_args.args[1]['exit']()
+        planner.close.assert_called_once()
+
+
+class AppSurfaceState(_AppSurfaceCases, unittest.TestCase):
+    pass
+
+
+class _PickerCloseCases(PickerCase):
+    """Task 4 引入 on_home 的控件级验收；Task 6 只在其上增加取景 UI。"""
+
+    def test_on_home_defaults_to_on_exit_when_not_supplied(self):
+        picker = self.build_picker()              # 不传 on_home
+        assert picker.on_home is picker.on_exit   # 旧调用方关闭语义不变
+
+    def test_picker_close_uses_on_home_when_supplied(self):
+        home = Mock()
+        picker = self.build_picker(on_home=home)
+        assert picker.on_home is home
+        assert picker.protocol.call_args.args == ('WM_DELETE_WINDOW', home)
+
+
+class PickerClose(_PickerCloseCases, unittest.TestCase):
     pass

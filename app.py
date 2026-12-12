@@ -12,6 +12,7 @@ try:
     import math
     import os
     import sys
+    from functools import partial
     from tracking_diagnostics import diagnostics_root, import_legacy_sessions
     from collections import ChainMap
     from pathlib import Path
@@ -98,6 +99,7 @@ class App:
                              if not key.startswith('_diagnostics_') and key != 'show_character_heading'}
         theme_manager(root).set_theme(self.settings.get('theme'))
         self.nav=None
+        self._hub_unavailable = False   # set once launch_hub really fails to import
         self.progress_errors = {}
         self.planner_undo = {}
         self.ambiguous_progress = set()
@@ -114,11 +116,14 @@ class App:
         self.build()
         idx=next((i for i,r in enumerate(self.items) if r['id']==self.settings.get('active')),0)
         self.select(idx if self.items else None, persist=False)
-        root.protocol('WM_DELETE_WINDOW',self.close)
+        root.protocol('WM_DELETE_WINDOW',self.close_planner)
+        # 规格 §12.2：自定义地图规划器的关闭与 Esc 都回启动面板，同一处理器。
+        root.bind('<Escape>',self.close_planner)
 
     def build(self):
         manager = theme_manager(self.root)
         glass = HomeGlass(self.root, ASSETS)
+        surface = partial(planner_surface, glass)   # 等价于 lambda parent: planner_surface(glass, parent)
         self.route_buttons = []
 
         def button(parent, *, kind='button', needs_route=False, **options):
@@ -232,6 +237,14 @@ class App:
                                      command=self.toggle_capture_mode)
         self.capture_button.pack(side='left', fill='x', expand=True)
         self._refresh_capture_button()
+        self._home_action_row(actions, surface, button, after=nav_row)
+
+    def _home_action_row(self, parent, surface, button, *, after):
+        row = surface(parent)
+        row.pack(fill='x', pady=(5, 1), after=after)     # after= 明确锚在导航行之后
+        self.home_button = button(row, text='返回启动面板', command=self.show_hub)
+        self.home_button.pack(fill='x')
+        return row
 
     def _capture_preference(self):
         settings = getattr(self, 'settings', None)
@@ -618,17 +631,116 @@ class App:
         from susu_ui import choose_points
         home=getattr(self,'home',None)
         if home is None or not home.winfo_exists():
+            hub_unavailable = getattr(self, '_hub_unavailable', False)
             self.home = choose_points(
                 self.root, self.catalog, self.save_home_route, on_navigate=self.navigate_home,
                 on_free_navigate=self.free_navigate_home,
-                on_legacy=self.show_legacy, on_exit=self.close, is_explored=self.is_explored,
+                on_legacy=self.show_legacy, on_exit=self.close,
+                # 面板不可用时没有「首页」可回：关闭/Esc 直接退出，保留退路。
+                on_home=self.close if hub_unavailable else self.show_hub,
+                is_explored=self.is_explored,
                 on_explored=self.mark_explored, on_mark_route=self.mark_route,
                 on_unmark_route=self.unmark_route,
                 on_import=self.import_home_route, on_export=self.export_home_route,
                 on_export_exploration=self.export_exploration,
                 on_import_exploration=self.import_exploration,
                 on_settings=lambda: self.configure(self.home), include_mode=True)
+            if self.home is None:
+                # 空目录：choose_points 已提示且不建窗口。不能留下没有任何可见窗口的
+                # 死锁态，交给调用方按现有表面（hub 或 root）恢复。
+                return None
         self.root.withdraw();self.home.deiconify();self.home.lift()
+        return self.home
+
+    def show_catalog(self):
+        """Hide the launch panel, then show (or reuse) the SuSu picker."""
+        hub = getattr(self, 'hub', None)
+        if hub is not None and hub.winfo_exists():
+            hub.withdraw()
+        if self.search_catalog() is not None:
+            return
+        # 空目录无法建 Picker：恢复原面板；面板也不在才退回原型规划器。
+        # 这里绝不重新走 show_hub 的延迟导入，避免 ImportError 路径递归重试。
+        if hub is not None and hub.winfo_exists():
+            hub.deiconify()
+            hub.lift()
+            refresh = getattr(hub, 'refresh', None)
+            if refresh is not None:
+                refresh()
+            return
+        self.show_legacy()
+
+    def show_hub(self):
+        """Show the launch panel, lazily importing it so a missing module degrades.
+
+        The panel imports are deliberately inside this method: ``app`` is
+        imported by every test and by the module-level startup guard, so
+        ``launch_hub`` must never be a module-level dependency. A real
+        ``ImportError`` falls back to the picker and is recorded once; the
+        ``_hub_unavailable`` flag then keeps every later close on the exit path.
+        """
+        if self.nav is not None:
+            self.nav.close()
+        # nav.close() 的回调会同步恢复 root（back() 走 deiconify / search_catalog），
+        # 因此必须在它之后再隐藏 root，否则面板与原型规划器会同时可见。
+        self.root.withdraw()
+        home = getattr(self, 'home', None)
+        if home is not None and home.winfo_exists():
+            home.withdraw()
+        hub = getattr(self, 'hub', None)
+        if hub is not None and hub.winfo_exists():
+            hub.deiconify()
+            hub.lift()
+            hub.refresh()
+            buttons = getattr(hub, 'buttons', None)
+            if isinstance(buttons, dict) and 'susu_planner' in buttons:
+                buttons['susu_planner'].focus_set()
+            return
+        if getattr(self, '_hub_unavailable', False):
+            # 已知导入失败：不再重试，直接留在可关闭的表面上。
+            if self.search_catalog() is None:
+                self.show_legacy()
+            return
+        try:
+            from launch_hub import LaunchHub, hub_actions
+            from tracking_diagnostics import DIAGNOSTIC_VERSION
+        except ImportError as exc:
+            self._hub_unavailable = True
+            error_log.record_error('app.hub', exc)
+            if self.search_catalog() is None:
+                # 面板与 Picker 都不可用：恢复原型规划器，root 仍可关闭退出。
+                self.show_legacy()
+            return
+
+        def state():
+            route = getattr(self, 'route', None)
+            name = route['name'] if route else ''
+            return hub_actions(has_route=route is not None), name
+
+        def import_route():
+            if self.import_route(parent=self.hub):
+                self.show_legacy()
+
+        def settings():
+            # configure() returns the dialog before the user dismisses it; the
+            # hub and capture state are refreshed by that window's own Destroy
+            # observer, never at open time.
+            self.configure(parent=self.hub)
+
+        callbacks = {
+            'susu_planner': self.show_catalog,
+            'legacy_planner': self.show_legacy,
+            'settings': settings,
+            'exit': self.close,
+            'import_route': import_route,
+            'export_route': lambda: self.export_route(self.route, self.hub),
+            'import_exploration': lambda: self.import_exploration(parent=self.hub),
+            'export_exploration': lambda: self.export_exploration(parent=self.hub),
+        }
+        self.hub = LaunchHub(self.root, callbacks, state, metrics=self.metrics,
+                             version=DIAGNOSTIC_VERSION)
+        self.hub.deiconify()
+        self.hub.lift()
 
     def is_explored(self, area, point):
         return self.exploration.contains(area['id'], point['id'])
@@ -706,8 +818,42 @@ class App:
         return msg
 
     def show_legacy(self):
-        if getattr(self,'home',None) and self.home.winfo_exists():self.home.withdraw()
+        """Show the original planner; this wrapper is the hub's only hider."""
+        hub = getattr(self, 'hub', None)
+        if hub is not None and hub.winfo_exists():
+            hub.withdraw()
+        home = getattr(self, 'home', None)
+        if home is not None and home.winfo_exists():self.home.withdraw()
         self.root.deiconify();self.root.lift()
+
+    def close_planner(self, _event=None):
+        """Window-close / Esc handler for the original planner: return to the panel.
+
+        It delegates entirely to :meth:`show_hub`, which already hides ``root``
+        after ``nav.close()``; withdrawing here too would hide it twice. The
+        optional argument lets ``<Escape>`` bind this same handler, since Tk
+        passes the event to every key binding. When the panel itself could not
+        be imported there is no home to return to, so closing exits instead of
+        leaving a planner window the user cannot dismiss.
+        """
+        if getattr(self, '_hub_unavailable', False):
+            self.close()
+            return
+        self.show_hub()
+
+    def _dialog_parent(self):
+        """Return the visible surface dialogs should anchor to; never ``None``."""
+        for name in ('hub', 'home'):
+            window = getattr(self, name, None)
+            if window is not None and window.winfo_exists() and window.winfo_viewable():
+                return window
+        if self.root.winfo_exists() and self.root.winfo_viewable():
+            return self.root
+        nav = getattr(self, 'nav', None)
+        hud = getattr(nav, 'hud', None) if nav is not None else None
+        if hud is not None and hud.winfo_exists() and hud.winfo_viewable():
+            return hud
+        return self.root
 
     def save_home_route(self,area,name,selected,mode=ROUTE_FOLLOWING):
         self.create_catalog_route(area,name,selected,mode)
@@ -1032,35 +1178,75 @@ class App:
         self.status.set('已导入独立路线，采集进度从零开始。')
         return True
 
+    def _selection_key(self):
+        """The active selection as the app actually stores it.
+
+        Production has no ``self.active`` attribute: the in-memory choice is
+        ``self.route`` and the persisted one is ``settings['active']``. Use the
+        real pair so a settings dismissal can tell whether anything changed.
+        """
+        route = getattr(self, 'route', None)
+        route_id = route.get('id') if isinstance(route, dict) else None
+        settings = getattr(self, 'settings', None)
+        active = settings.get('active') if isinstance(settings, dict) else None
+        return route_id, active
+
     def configure(self, parent=None):
+        """Open (or lift) the settings window and refresh only on its dismissal.
+
+        ``settings_ui.configure`` returns the Toplevel while it is still open,
+        so nothing here may refresh at open time. The refresh is driven by the
+        returned window's real ``Destroy``: Tk delivers that event through every
+        descendant's bindtags, hence the ``event.widget is win`` identity guard,
+        and a repeated Settings click only lifts this window instead of binding
+        a second observer.
+        """
         from settings_ui import configure
         win = getattr(self, '_settings_window', None)
         if win is not None and win.winfo_exists():
             win.lift()
-        else:
-            nav = getattr(self, 'nav', None)
-            diagnostic_session = getattr(nav, 'diagnostic_session', None)
-            # The dialog stages and rolls back its fields in the first map;
-            # runtime diagnostics are read from the separate fallback map.
-            settings_for_ui = ChainMap(self.settings, {
-                '_diagnostics_directory': str(DIAGNOSTICS_DIR),
-                '_diagnostics_errors': diagnostic_session.errors if diagnostic_session else None,
-                '_diagnostics_migration_failed': bool(getattr(self, 'diagnostics_migration', None)
-                                                      and self.diagnostics_migration.failed),
-                # Guided calibration reuses the same explicit window chooser;
-                # private runtime hooks never reach settings.json.
-                '_choose_target': getattr(self, '_choose_live_target', None),
-            })
-            win = self._settings_window = configure(
-                self.root if parent is None else parent, settings_for_ui, self.save_settings)
+            return win
+        nav = getattr(self, 'nav', None)
+        diagnostic_session = getattr(nav, 'diagnostic_session', None)
+        # The dialog stages and rolls back its fields in the first map;
+        # runtime diagnostics are read from the separate fallback map.
+        settings_for_ui = ChainMap(self.settings, {
+            '_diagnostics_directory': str(DIAGNOSTICS_DIR),
+            '_diagnostics_errors': diagnostic_session.errors if diagnostic_session else None,
+            '_diagnostics_migration_failed': bool(getattr(self, 'diagnostics_migration', None)
+                                                  and self.diagnostics_migration.failed),
+            # Guided calibration reuses the same explicit window chooser;
+            # private runtime hooks never reach settings.json.
+            '_choose_target': getattr(self, '_choose_live_target', None),
+        })
+        before = self._selection_key()
+        win = self._settings_window = configure(
+            self.root if parent is None else parent, settings_for_ui, self.save_settings)
+        dismissed = []
 
-            def refresh_after_settings(event):
-                # The rare-kibo lock or a saved capture choice may have changed.
-                if event.widget is win:
-                    refresh = getattr(self, '_refresh_capture_button', None)
-                    if refresh is not None:
-                        refresh()
-            win.bind('<Destroy>', refresh_after_settings, add='+')
+        def after_dismissal(event):
+            # <Destroy> bubbles through the dialog's children too; only the
+            # Toplevel's own destruction counts. The list also collapses a
+            # duplicate delivery into a single refresh.
+            if event.widget is not win or dismissed:
+                return
+            dismissed.append(True)
+            if getattr(self, '_settings_window', None) is win:
+                self._settings_window = None
+            # The rare-kibo lock or a saved capture choice may have changed.
+            # Task 6 widens this to _refresh_capture_controls; until then the
+            # existing capture-button path is the shared refresh.
+            refresh_capture = getattr(self, '_refresh_capture_controls', None)
+            if refresh_capture is None:
+                refresh_capture = getattr(self, '_refresh_capture_button', None)
+            if refresh_capture is not None:
+                refresh_capture()
+            hub = getattr(self, 'hub', None)
+            if hub is not None and hub.winfo_exists():
+                hub.refresh()
+            if self._selection_key() != before:
+                self.refresh()
+        win.bind('<Destroy>', after_dismissal, add='+')
         return win
 
     def _persist_navigation_positions(self, settings, baseline=None):
@@ -1153,6 +1339,9 @@ def main():
         return 1
 
     def error_parent():
+        planner_parent = getattr(planner, '_dialog_parent', None)
+        if planner_parent is not None:
+            return planner_parent()
         nav = getattr(planner, 'nav', None)
         for win in (getattr(nav, 'hud', None), getattr(planner, 'home', None), root):
             if win is not None and win.winfo_exists() and win.winfo_viewable():
@@ -1164,7 +1353,7 @@ def main():
         error_log.install_tk_hook(root, error_parent)
         root.withdraw()
         planner = App(root)
-        planner.search_catalog()
+        planner.show_hub()
         # Import only the current mode's historical diagnostics. Never call
         # this during module import or redirect a failed write to AppData.
         # Migration is best-effort; failures remain visible through the local
