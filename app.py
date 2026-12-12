@@ -237,6 +237,7 @@ class App:
                                      command=self.toggle_capture_mode)
         self.capture_button.pack(side='left', fill='x', expand=True)
         self._refresh_capture_button()
+        self._exploration_action_row(actions, surface, button, before=nav_row)
         self._home_action_row(actions, surface, button, after=nav_row)
 
     def _home_action_row(self, parent, surface, button, *, after):
@@ -244,6 +245,18 @@ class App:
         row.pack(fill='x', pady=(5, 1), after=after)     # after= 明确锚在导航行之后
         self.home_button = button(row, text='返回启动面板', command=self.show_hub)
         self.home_button.pack(fill='x')
+        return row
+
+    def _exploration_action_row(self, parent, surface, button, *, before):
+        """One packed row of exploration transfer buttons before navigation."""
+        row = surface(parent)
+        row.pack(fill='x', pady=1, before=before)        # before= 明确锚在导航行之前
+        self.export_exploration_button = button(
+            row, text='导出探索进度', command=self.export_exploration)
+        self.export_exploration_button.pack(side='left', fill='x', expand=True)
+        self.import_exploration_button = button(
+            row, text='导入探索进度', command=self.import_exploration)
+        self.import_exploration_button.pack(side='left', fill='x', expand=True)
         return row
 
     def _capture_preference(self):
@@ -567,11 +580,12 @@ class App:
                 if (p['x'],p['y'])!=origin:self.save(i)
         self.drag=None
 
-    def export_exploration(self):
+    def export_exploration(self, parent=None):
         import exploration_transfer
 
+        parent = parent or self._dialog_parent()
         path = filedialog.asksaveasfilename(
-            parent=self.root, title='导出探索进度', defaultextension='.json',
+            parent=parent, title='导出探索进度', defaultextension='.json',
             filetypes=[('探索进度 JSON', '*.json')])
         if not path:
             return False
@@ -579,18 +593,20 @@ class App:
             document = exploration_transfer.build_document(self.exploration.marked)
             Path(path).write_text(exploration_transfer.dumps(document), encoding='utf-8')
         except (OSError, ValueError, TypeError) as exc:
-            error_log.show_error(self.root, 'app.exploration.export', exc,
+            error_log.show_error(parent, 'app.exploration.export', exc,
                                  title='探索进度导出失败')
             return False
         self.status.set('探索进度已导出。')
-        messagebox.showinfo('导出探索进度', '探索进度已导出。', parent=self.root)
+        messagebox.showinfo('导出探索进度', '探索进度已导出。', parent=parent)
+        self._refresh_data_surfaces()
         return True
 
-    def import_exploration(self):
+    def import_exploration(self, parent=None):
         import exploration_transfer
 
+        parent = parent or self._dialog_parent()
         path = filedialog.askopenfilename(
-            parent=self.root, title='导入探索进度',
+            parent=parent, title='导入探索进度',
             filetypes=[('探索进度 JSON', '*.json')])
         if not path:
             return False
@@ -604,28 +620,42 @@ class App:
             preview = exploration_transfer.preview_import(
                 self.exploration.marked, known_points, document)
         except (OSError, ValueError, TypeError, KeyError) as exc:
-            error_log.show_error(self.root, 'app.exploration.import', exc,
+            error_log.show_error(parent, 'app.exploration.import', exc,
                                  title='探索进度导入失败')
             return False
         report = exploration_transfer.format_report(preview)
         if not preview.new or not messagebox.askokcancel(
-                '导入探索进度', report, parent=self.root):
+                '导入探索进度', report, parent=parent):
             return False
         try:
             result = exploration_transfer.commit_import(self.exploration, preview)
         except (OSError, ValueError, TypeError) as exc:
-            error_log.show_error(self.root, 'app.exploration.import', exc,
+            error_log.show_error(parent, 'app.exploration.import', exc,
                                  title='探索进度导入失败')
             return False
         if result.added:
-            home = getattr(self, 'home', None)
-            if home is not None and home.winfo_exists():
-                home.refresh_explored()
-            self.refresh()
+            self._refresh_data_surfaces()
         self.status.set(f'探索进度已合并，新增 {result.added} 项。')
         messagebox.showinfo(
-            '导入探索进度', f'探索进度已合并，新增 {result.added} 项。', parent=self.root)
+            '导入探索进度', f'探索进度已合并，新增 {result.added} 项。', parent=parent)
         return bool(result.added)
+
+    def _refresh_data_surfaces(self):
+        """Re-read exploration marks on every surface a transfer may touch."""
+        home = getattr(self, 'home', None)
+        if home is not None and home.winfo_exists():
+            home.refresh_explored()     # 勾选图标与计数就地更新，不重建窗口
+        draw = getattr(self, 'draw', None)
+        if draw is not None:
+            draw()
+        refresh = getattr(self, 'refresh', None)
+        if refresh is not None:
+            refresh()
+        hub = getattr(self, 'hub', None)
+        if hub is not None and hub.winfo_exists():
+            footer = getattr(hub, 'refresh_footer', None)
+            if footer is not None:
+                footer()
 
     def search_catalog(self):
         from susu_ui import choose_points
@@ -642,8 +672,9 @@ class App:
                 on_explored=self.mark_explored, on_mark_route=self.mark_route,
                 on_unmark_route=self.unmark_route,
                 on_import=self.import_home_route, on_export=self.export_home_route,
-                on_export_exploration=self.export_exploration,
-                on_import_exploration=self.import_exploration,
+                # Picker 自己的两个回调显式锚定 Picker，不依赖 _dialog_parent() 去猜。
+                on_export_exploration=lambda: self.export_exploration(parent=self.home),
+                on_import_exploration=lambda: self.import_exploration(parent=self.home),
                 on_settings=lambda: self.configure(self.home), include_mode=True)
             if self.home is None:
                 # 空目录：choose_points 已提示且不建窗口。不能留下没有任何可见窗口的
