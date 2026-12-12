@@ -8,6 +8,11 @@ from dataclasses import dataclass
 import math
 
 
+#: Logical (96-DPI) window height below which a surface drops its secondary row.
+#: Every window family shares this one threshold; only the input height differs.
+HEIGHT_GUARD_HEIGHT = 620
+
+
 @dataclass(frozen=True)
 class LayoutMetrics:
     scale: float
@@ -34,6 +39,17 @@ def dpi_scale(fpixels_per_inch: float) -> float:
     if not math.isfinite(fpixels) or fpixels <= 0:
         return 1.0
     return _clamp(fpixels / 96.0, 1.0, 2.5)
+
+
+def height_guard_for(window_height: float, scale: float = 1.0) -> bool:
+    """Return whether ``window_height`` in device pixels is below the guard.
+
+    This is the single definition of the ``logical height < 620`` rule. The
+    planners feed it their size from ``metrics_for_screen``; the launch hub
+    feeds it its own placed height because it uses a different window preset.
+    Neither caller repeats the comparison or the threshold.
+    """
+    return (float(window_height) / _normalized_scale(scale)) < HEIGHT_GUARD_HEIGHT
 
 
 def breakpoint_for(window_width: int, scale: float) -> str:
@@ -83,7 +99,7 @@ def metrics_for_screen(screen_w: int, screen_h: int, *,
         sidebar=sidebar,
         hub_columns=4,
         content_max=round_half_up(1120 * scale),
-        height_guard=(window_h / scale) < 620,
+        height_guard=height_guard_for(window_h, scale),
     )
 
 

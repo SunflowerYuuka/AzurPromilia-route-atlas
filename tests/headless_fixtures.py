@@ -1,11 +1,15 @@
 """Headless fixture base and widget factories. Never creates a Tk interpreter."""
 import _tkinter
 from contextlib import ExitStack
+from dataclasses import replace
 from unittest.mock import Mock, patch
 
+import launch_hub
 import susu_ui
+from layout_metrics import metrics_for_screen
 
 _ORIGINAL_CREATE = None
+_UNSET = object()
 
 
 def _forbidden_create(*args, **kwargs):
@@ -44,6 +48,24 @@ class Widget(Mock):
 
     def _get_child_mock(self, **kwargs):
         return Mock(**kwargs)
+
+
+class RecordingWidget(Widget):
+    """Widget whose `configure` keeps `options` current instead of going stale.
+
+    按钮与标签的文本会随状态/主题变化；用 `options` 快照而不是 Mock 调用记录，
+    才能断言「下排第 2 项仍然是逐字标签」「页脚仍然是注入版本」。其余几何方法
+    `grid`/`grid_configure`/`state`/`focus_set` 仍是 Mock，可断言调用。
+    """
+
+    def __init__(self, kind=None, parent=None, **options):
+        super().__init__(kind, parent, **options)
+        self.configure_calls = []
+
+    def configure(self, **options):
+        self.options.update(options)
+        self.configure_calls.append(options)
+        return None
 
 
 class FakeVar:
@@ -100,11 +122,11 @@ class HeadlessCase:
                 return callback
         raise AssertionError('no theme callback bound to %r' % (widget,))
 
-    def factories(self, module, names):
+    def factories(self, module, names, *, base=Widget):
         widgets = self.widgets
 
         def factory(kind):
-            class Native(Widget):
+            class Native(base):
                 def __init__(self, parent=None, **options):
                     super().__init__(kind, parent, **options)
                     self.winfo_children = lambda: [w for w in widgets if w.master is self]
@@ -115,6 +137,211 @@ class HeadlessCase:
 
         for name in names.split():
             self.stack.enter_context(patch.object(module, name, factory(name)))
+
+
+class HubCase(HeadlessCase):
+    """`launch_hub.LaunchHub` 的假控件工厂：不建 Tk，Toplevel 只留调用记录。
+
+    真实 `tk.Toplevel` 的方法全部 patch 成 `return_value=None`，因此
+    `Toplevel.rowconfigure`/`columnconfigure` 等仍可被断言「从未调用」——
+    假控件工厂不补这些方法，面板误调 Toplevel 会立刻留痕。
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.state = {'has_route': True, 'route_name': '山谷采集练习'}
+        self.calls = []
+        self.failing = set()
+
+    #: Screen heights (logical px) that make the hub's own 980x560 placement land
+    #: under / at the shared 620 px height guard. `_place()` derives the flag with
+    #: the shared `height_guard_for` for its own window height, so a guard state is
+    #: chosen by the screen, not by the planner metrics field.
+    GUARDED_SCREEN_HEIGHT = 1073      # 0.55 * 1073 -> 590 logical px, < 620
+    UNGUARDED_SCREEN_HEIGHT = 1273    # 0.55 * 1273 -> 700 logical px, >= 620
+
+    def build_hub(self, *, has_route=True, route_name=None, compact=False,
+                  height_guard=None, failing=(), version='1.0.0',
+                  screen=(1920, 1080), scale=1.0, button_base=None,
+                  planner_height_guard=None):
+        """构造假控件面板；档位与 DPI 由参数注入，不建 Tk。
+
+        `height_guard=True/False` 只改屏幕高度：面板的 `_place()` 用共享纯函数
+        `height_guard_for` 按自己 980x560 放置后的高度重算并替换 metrics 的
+        `height_guard`，面板随后只读该字段（不读 planner metrics 的原值——那正是
+        被审查指出的串档）。`None` 表示按给定 screen 原样。
+
+        `planner_height_guard` 只写进注入的 metrics 字段，用来证明面板**不**读它；
+        `button_base` 换成自定义按钮替身（例如让 `width` 抛 `TclError`）。
+        """
+        self.state['has_route'] = has_route
+        if route_name is not None:
+            self.state['route_name'] = route_name
+        self.failing = set(failing)
+        if height_guard is not None:
+            logical = (self.GUARDED_SCREEN_HEIGHT if height_guard
+                       else self.UNGUARDED_SCREEN_HEIGHT)
+            screen = (screen[0], round(logical * scale))
+        # 面板按钮/标签的文本会随状态变化，用 RecordingWidget 让 options 保持最新，
+        # 才能断言「逐字标签」「页脚只有注入版本」；几何方法仍是 Mock。
+        self.factories(launch_hub.ttk, 'Frame Label Button',
+                       base=button_base or RecordingWidget)
+        for name in ('__init__', 'title', 'protocol', 'bind', 'geometry', 'minsize',
+                     'configure', 'deiconify', 'lift', 'winfo_exists',
+                     'winfo_viewable', 'destroy', 'rowconfigure', 'columnconfigure',
+                     'grid_rowconfigure', 'grid_columnconfigure'):
+            self.stack.enter_context(
+                patch.object(launch_hub.tk.Toplevel, name, return_value=None))
+        self.stack.enter_context(
+            patch.object(launch_hub.tk.Toplevel, 'winfo_screenwidth', return_value=screen[0]))
+        self.stack.enter_context(
+            patch.object(launch_hub.tk.Toplevel, 'winfo_screenheight', return_value=screen[1]))
+        self.stack.enter_context(
+            patch.object(launch_hub.tk.Toplevel, 'winfo_fpixels', return_value=96))
+        self.stack.enter_context(patch.object(launch_hub, 'HomeGlass', return_value=self.glass))
+        self.stack.enter_context(
+            patch.object(launch_hub, 'theme_manager', return_value=self.manager))
+        metrics = metrics_for_screen(*screen, scale=scale)
+        if compact:
+            metrics = replace(metrics, breakpoint='compact')
+        if planner_height_guard is not None:
+            metrics = replace(metrics, height_guard=planner_height_guard)
+        callbacks = {action.id: self._callback(action.id)
+                     for action in launch_hub.HUB_ACTIONS}
+        hub = launch_hub.LaunchHub(Mock(), callbacks, self._state,
+                                   metrics=metrics, version=version)
+        self.hub = hub
+        return hub, self.calls
+
+    def _state(self):
+        return (launch_hub.hub_actions(has_route=self.state['has_route']),
+                self.state['route_name'])
+
+    def _callback(self, action_id):
+        def run():
+            if action_id in self.failing:
+                raise RuntimeError(f'{action_id} failed')
+            self.calls.append(action_id)
+        return run
+
+
+class FakePicker:
+    """`susu_ui.choose_points` 的替身：记录构造关键字与关闭回调，不建 Tk 控件。
+
+    `on_home` 的缺省回退与生产 `_Picker.__init__` 一致（`on_home=None` → `on_exit`），
+    因此 `search_catalog()` 是否真的传了 `on_home=self.show_hub` 可直接断言。
+    """
+
+    def __init__(self, **options):
+        self.options = options
+        self.on_exit = options.get('on_exit')
+        self.on_home = self.on_exit if options.get('on_home') is None else options['on_home']
+        self.withdraw = Mock()
+        self.deiconify = Mock()
+        self.lift = Mock()
+        self.destroy = Mock()
+
+    def winfo_exists(self):
+        return True
+
+
+class AppCase(HeadlessCase):
+    """`test_launch_hub.py` / `test_planner_reflow.py` 的 App 替身。
+
+    `hub` / `home` 用哨兵 `_UNSET` 区分「调用方没传」与「显式传 None」：
+
+    - 未传 `home` → 便利构造的 `Mock()`（多数表面用例需要一个可见 Picker）；
+    - 显式 `home=None` → 真的是 `None`（ImportError 降级后从未建面板、Picker 已销毁）。
+
+    若默认值写成 `home=None` 再 `home if home is not None else Mock()`，
+    `make_app(hub=None, home=None)` 会把 home 换成 Mock，于是「缺失表面回退 root」
+    的用例实际测的是可见 Mock，分支没被覆盖。
+    """
+
+    def make_app(self, *, hub=_UNSET, home=_UNSET, nav=None, root=None):
+        import app
+
+        planner = app.App.__new__(app.App)
+        planner.root = root if root is not None else Mock()
+        planner.root.winfo_exists.return_value = True
+        planner.root.winfo_viewable.return_value = True
+        planner.hub = None if hub is _UNSET else hub
+        planner.home = Mock() if home is _UNSET else home
+        planner.nav = nav
+        planner.active = None
+        planner.settings = {}
+        planner.catalog = []          # search_catalog() 真实方法读它；空目录足够
+        planner.metrics = Mock(window=(1160, 750), minimum=(860, 580), sidebar=315,
+                               breakpoint='regular', scale=1.0, hub_columns=4,
+                               content_max=1120, height_guard=False)
+        return planner
+
+    def screen_root(self, *, screen=(1920, 1080), fpixels=96):
+        """带数值屏幕尺寸/DPI 的 root 替身。
+
+        `App.__init__` 会做 `screen_width, screen_height = root.winfo_screenwidth(), ...`
+        并把它们送进 `resolve_saved_geometry` 的算术；裸 `Mock()` 在这里返回 Mock，
+        于是 `width - 64` 抛 `TypeError: unsupported operand type(s) for -: 'Mock' and 'int'`。
+        默认给 1920x1080@96（即 scale=1.0），Task 4 的真实 `App.__init__` 用例可直接用。
+        """
+        root = Mock()
+        root.winfo_screenwidth.return_value = screen[0]
+        root.winfo_screenheight.return_value = screen[1]
+        root.winfo_fpixels.return_value = fpixels
+        root.winfo_exists.return_value = True
+        root.winfo_viewable.return_value = True
+        return root
+
+    def init_app(self, *, root=None):
+        """真实 `App.__init__` 的注册路径；只替换 build/select、磁盘与外部协作者。
+
+        这条工厂让 `app.py:110` 的 `root.protocol(...)` 真正执行，用于验收「窗口关闭
+        绑定回面板方法」；不创建 Tk、不读写用户数据。若实现把绑定挪进 `build()`，
+        本工厂（patch 了 build）不再覆盖，Task 4 必须改用 `LegacyCase.build_planner`
+        的补丁集跑真实 build()。
+        """
+        import tempfile
+        from pathlib import Path
+
+        import app
+        import exploration
+        import susu_data
+
+        root = root if root is not None else self.screen_root()
+        tempdir = tempfile.TemporaryDirectory()
+        self.addCleanup(tempdir.cleanup)
+        data = Path(tempdir.name)
+        lib = Mock(archived_routes=data / 'archived.json')
+        lib.all.return_value = [{'id': 'route-1', 'name': '示例', 'progress': [], 'points': []}]
+        self.stack.enter_context(patch.object(app.App, 'build'))
+        self.stack.enter_context(patch.object(app.App, 'select'))
+        self.stack.enter_context(patch.object(app, 'Image'))
+        self.stack.enter_context(patch.object(app, 'Library', return_value=lib))
+        self.stack.enter_context(patch.object(app, 'theme_manager', return_value=self.manager))
+        self.stack.enter_context(patch.object(app, 'DATA', data))
+        self.stack.enter_context(patch.object(app.tk, 'StringVar', FakeVar))
+        self.stack.enter_context(patch.object(app.tk, 'BooleanVar', FakeVar))
+        self.stack.enter_context(patch.object(exploration, 'Exploration'))
+        self.stack.enter_context(patch.object(susu_data, 'areas', return_value=[]))
+        return app.App(root)
+
+    def fake_picker(self):
+        """把 `susu_ui.choose_points` 换成返回 `FakePicker` 的工厂，返回已建列表。"""
+        created = []
+
+        def choose_points(*args, **kwargs):
+            created.append(FakePicker(**kwargs))
+            return created[-1]
+
+        self.stack.enter_context(patch.object(susu_ui, 'choose_points', choose_points))
+        return created
+
+    def fake_launch_hub(self):
+        """截获 `show_hub()` 的延迟导入：返回构造 `LaunchHub` 的那个假类。"""
+        factory = Mock()
+        self.stack.enter_context(
+            patch.dict('sys.modules', {'launch_hub': Mock(LaunchHub=factory)}))
+        return factory
 
 
 class PickerCase(HeadlessCase):

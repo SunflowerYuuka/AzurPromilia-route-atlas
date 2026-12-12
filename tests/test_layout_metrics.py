@@ -2,8 +2,9 @@ from unittest.mock import Mock
 
 from headless_fixtures import setUpModule, tearDownModule  # noqa: F401  Tk 守卫，见测试骨架
 
-from layout_metrics import (breakpoint_for, dpi_scale, geometry_for, metrics_for_screen,
-                            apply_window_metrics, resolve_saved_geometry, round_half_up)
+from layout_metrics import (HEIGHT_GUARD_HEIGHT, breakpoint_for, dpi_scale, geometry_for,
+                            height_guard_for, metrics_for_screen, apply_window_metrics,
+                            resolve_saved_geometry, round_half_up)
 
 
 def test_4k_at_200_percent_is_regular_with_a_2320x1500_window():
@@ -53,6 +54,20 @@ def test_short_windows_enable_height_guard():
     tiny = metrics_for_screen(800, 600, scale=1.0)
     assert (tiny.window, tiny.minimum) == ((736, 480), (736, 480))
     assert (tiny.breakpoint, tiny.height_guard) == ('compact', True)
+
+def test_height_guard_for_is_the_single_shared_rule():
+    """The threshold lives in one place: the helper both planners and hub call."""
+    assert HEIGHT_GUARD_HEIGHT == 620
+    assert height_guard_for(619, 1.0) is True
+    assert height_guard_for(620, 1.0) is False        # 恰好 620 不触发
+    assert height_guard_for(620 * 1.5, 1.5) is False  # 逻辑高 620
+    assert height_guard_for(900, 1.5) is True         # 逻辑高 600
+    assert height_guard_for(480, 1.0) is True
+
+def test_metrics_for_screen_delegates_its_flag_to_the_helper():
+    for screen in ((1280, 720), (1024, 768), (1920, 1080), (800, 600)):
+        m = metrics_for_screen(*screen, scale=1.0)
+        assert m.height_guard is height_guard_for(m.window[1], m.scale)
 
 def test_half_up_rounding_is_not_bankers_rounding():
     assert round_half_up(409.5) == 410
