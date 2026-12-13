@@ -1,3 +1,5 @@
+from pathlib import Path
+import re
 from unittest.mock import Mock
 
 from headless_fixtures import setUpModule, tearDownModule  # noqa: F401  Tk 守卫，见测试骨架
@@ -133,3 +135,163 @@ def test_partially_visible_saved_geometry_is_clamped():
            (1400, 900, 0, 0)
     assert resolve_saved_geometry('3000x2000+10+10', metrics=m, work_areas=WORK_AREA) == \
            (1920, 1040, 0, 0)                # W/H 夹到可用区
+
+
+# --- Task 8: 版本边界、构建白名单与面向用户文档（静态断言，不建 Tk） ---
+
+REPO_ROOT = Path(__file__).resolve().parents[1]   # tests/ 的上一级＝仓库根，不依赖 CWD
+
+
+def test_build_whitelist_and_version_boundaries():
+    import error_log
+    import tools.build_windows as build
+    import tracking_diagnostics
+
+    assert {'launch_hub', 'layout_metrics'} <= set(build.MODULES)
+    assert 'capture_target' in build.MODULES
+    assert build.VERSION == '1.0.0'
+    assert tracking_diagnostics.DIAGNOSTIC_VERSION == '1.0.0'
+    # 数据/日志格式版本不是产品版本，必须保持原样。
+    assert error_log.VERSION == '0.2.6'
+    assert error_log._FILENAME == 'errors-v026.json'
+
+
+def _section(text, heading):
+    """取 `## heading` 这一节的正文，到下一个 `## ` 标题为止；不跨节命中。"""
+    start = text.index(heading)
+    rest = text[start + len(heading):]
+    end = rest.find('\n## ')
+    return heading + (rest if end < 0 else rest[:end])
+
+
+def test_docs_mark_1_0_0_unreleased_and_keep_the_last_download_link():
+    """文档写 1.0.0，但不得声称已发布；README 下载入口仍是 v0.2.6.3。"""
+    changelog = (REPO_ROOT / 'CHANGELOG.md').read_text(encoding='utf-8')
+    tutorial = (REPO_ROOT / 'docs' / 'tutorial.md').read_text(encoding='utf-8')
+    readme = (REPO_ROOT / 'README.md').read_text(encoding='utf-8')
+
+    heading = '## 1.0.0（尚未发布）'
+    assert changelog.count(heading) == 1
+    new = _section(changelog, heading)          # 只看新增段，历史段落不参与
+    for phrase in ('启动面板', '导入探索进度', '导出探索进度', '取景', '关闭'):
+        assert phrase in new
+    assert '尚未发布' in new
+    # 只禁明确肯定宣称；`Release` 是流程词（如「不建 Release」），不作负断言。
+    for claim in ('已发布', '可下载', '已上传', '下载 v1.0.0'):
+        assert claim not in new
+
+    assert tutorial.count('## 关闭与返回') == 1
+    assert tutorial.count('## 分辨率与显示') == 1
+    assert tutorial.index('## 5. 在游戏中试走') < tutorial.index('## 关闭与返回')
+    assert tutorial.index('## 关闭与返回') < tutorial.index('## 分辨率与显示')
+    assert tutorial.index('## 分辨率与显示') < tutorial.index('## 设置：调整外观、取景与快捷键')
+    close = _section(tutorial, '## 关闭与返回')
+    resolution = _section(tutorial, '## 分辨率与显示')
+    assert '启动面板' in close and '返回' in close
+    for fact in ('1024×768', '4K', '4:3'):
+        assert fact in resolution
+    assert 'compact' in resolution and 'wide' in resolution
+
+    legend_text = new + close
+    assert '图例' in legend_text and '有意' in legend_text
+    assert '顺序' in legend_text and '提示' in legend_text and '高处' in legend_text
+    for internal in ('legend_frame', 'grid', 'grid_configure', 'pack', 'row=0', 'row=1',
+                     '_relayout', '_header_actions'):
+        assert internal not in legend_text
+
+    for claim in ('已验证通过', '已通过手动验收', '手动验收已通过', '验收通过',
+                  '已完成验收', 'confirmed working', 'verified in-game'):
+        for text in (new, close, resolution):
+            assert claim not in text
+
+    assert '1.0.0' in readme and '尚未发布' in readme
+    assert 'v0.2.6.3' in readme                 # 最后一个真实发布资产，保持不动
+    assert 'releases/tag/v1.0.0' not in readme  # 不得指向尚未发布的 1.0.0
+
+
+# --- Task 8 复审回归：紧凑档位只收紧间距，按钮标签单行；只有页脚标签换行 ---
+
+def _sentences(text):
+    """按中文/英文句读切句；每句单独判定，避免跨句借用否定词。"""
+    return [part for part in re.split(r'[。；！?！\n]', text) if part.strip()]
+
+
+_NEGATED_WRAP = re.compile(r'(不|绝不|没有|不会|不能|禁止|无)[^，。；：]{0,10}换行')
+
+
+def _compact_button_wrap_claims(text):
+    """Return sentences that claim a compact wrap without saying who wraps.
+
+    真实 ``ttk.Button`` 没有 ``-wraplength``：compact 只缩间距，并用 ``-width``
+    请求逐字标签所需的字符格宽，按钮标签永不换行。只有页脚那个真实
+    ``ttk.Label`` 才带 ``wraplength``。因此：
+
+    - 「按钮」换行且没有否定 → 违规；
+    - 讲了换行但既没提按钮也没提页脚（范围含糊）→ 也违规，避免再写
+      「允许标签换行」这类无处落地的说法；
+    - 明确写「页脚」换行的句子是真实行为，允许。
+    """
+    claims = []
+    for sentence in _sentences(text):
+        if '换行' not in sentence:
+            continue
+        if _NEGATED_WRAP.search(sentence):     # 不换行 / 绝不换行 / 没有换行选项
+            continue
+        if '按钮' in sentence:
+            claims.append(sentence.strip())    # 按钮换行：与实现相反
+        elif '页脚' not in sentence:
+            claims.append(sentence.strip())    # 未限定主体的换行宣称
+    return claims
+
+
+_BANNED_WRAP_PHRASES = ('按钮内换行', '允许标签换行', '文字仍逐字完整',
+                        '窄窗口只让标签在按钮内换行', '按钮文字会在按钮内换行')
+
+
+def test_docs_never_claim_compact_button_labels_wrap():
+    """README、CHANGELOG 新增段与教程都只能写按钮标签单行；不得再写按钮内换行。"""
+    readme = (REPO_ROOT / 'README.md').read_text(encoding='utf-8')
+    changelog = (REPO_ROOT / 'CHANGELOG.md').read_text(encoding='utf-8')
+    tutorial = (REPO_ROOT / 'docs' / 'tutorial.md').read_text(encoding='utf-8')
+    new = _section(changelog, '## 1.0.0（尚未发布）')
+    close = _section(tutorial, '## 关闭与返回')
+
+    # 1) 负断言：任何「按钮/按钮内标签会换行」的肯定宣称都不允许。
+    #    逐字短语只在 README 与 CHANGELOG 新增段全禁；教程允许写明「不在按钮内
+    #    换行」这类否定句，故对教程只用能识别否定的句级判定。
+    for text in (readme, new):
+        for phrase in _BANNED_WRAP_PHRASES:
+            assert phrase not in text
+    for text in (readme, new, close):
+        assert _compact_button_wrap_claims(text) == []
+
+    # 2) 正断言：三份文档都要写清「单行、不换行、不截断」与「只有页脚换行」。
+    for text in (readme, new, close):
+        assert '单行' in text
+        assert '不换行' in text
+        assert '不截断' in text
+        assert '只有页脚' in text
+    assert '宽度' in readme and '宽度' in new       # 靠 -width 请求足够宽度
+    assert '间距' in readme and '间距' in new
+
+    # 3) 负断言不能空转：旧文案必须被真正判出。
+    assert _compact_button_wrap_claims('窄窗口只让标签在按钮内换行。')
+    assert _compact_button_wrap_claims('紧凑宽度只缩小间距并允许标签换行。')
+    assert '按钮内换行' in '窄窗口只让标签在按钮内换行。'
+    assert _compact_button_wrap_claims('只有页脚那一行提示文字会换行。') == []
+
+
+def test_changelog_footer_text_does_not_deny_route_status():
+    """页脚左侧是路线名或「未选择路线」提示；只约束版本来源，不否认状态文字。"""
+    changelog = (REPO_ROOT / 'CHANGELOG.md').read_text(encoding='utf-8')
+    new = _section(changelog, '## 1.0.0（尚未发布）')
+
+    assert '页脚只显示产品版本' not in new          # 复审指出的过窄说法
+    assert '路线名' in new
+    assert '未选择路线' in new
+    for forbidden in ('构建号、短哈希或错误日志格式版本` 之外', '页脚只有版本'):
+        assert forbidden not in new
+    # 版本唯一来源与三类不该出现的版本仍要写明。
+    assert '唯一' in new
+    for absent in ('构建号', '短哈希', '错误日志格式版本'):
+        assert absent in new

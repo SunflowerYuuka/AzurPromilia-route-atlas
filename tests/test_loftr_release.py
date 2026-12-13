@@ -13,7 +13,7 @@ from tools import build_windows as release
 from tracking_diagnostics import DIAGNOSTIC_VERSION
 
 
-LOCAL_VERSION = '0.2.6.3'
+LOCAL_VERSION = '1.0.0'
 V025_THEMES = tuple(f'assets/themes/{key}.webp' for key in 'abcd')
 V025_MODULES = (
     'app', 'capture_target', 'dense_verify', 'error_log', 'experimental_minimap', 'exploration',
@@ -22,6 +22,7 @@ V025_MODULES = (
     'calibration_ui', 'exploration_transfer', 'rare_kibo_calibration',
     'settings_ui', 'sift_candidates', 'susu_data', 'susu_tracker', 'susu_ui', 'theme',
     'tracking_diagnostics', 'tracking_report', 'vision', 'window_capture', 'window_picker',
+    'launch_hub', 'layout_metrics',
 )
 
 WGC_WHEEL = 'windows_capture-2.0.1-cp39-abi3-win_amd64.whl'
