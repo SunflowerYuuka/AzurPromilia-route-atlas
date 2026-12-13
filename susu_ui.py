@@ -10,7 +10,7 @@ from PIL import Image, ImageTk
 
 from capture_target import (FIXED, FOREGROUND_COMPAT, CaptureState,
                             capture_button_text)
-from layout_metrics import (dpi_scale, geometry_for, metrics_for_screen,
+from layout_metrics import (breakpoint_for, dpi_scale, geometry_for, metrics_for_screen,
                             resolve_saved_geometry)
 from marker_style import MarkerRenderer
 from routes import MODE_LABELS, ROUTE_FOLLOWING, TARGET_NAVIGATION
@@ -19,6 +19,28 @@ from theme import HomeGlass, theme_manager
 
 SITE = 'https://lsxy.susudesu.com/'
 ASSETS = Path(__file__).resolve().parent / 'assets'
+
+#: Action buttons per toolbar row: compact folds the six controls into two rows
+#: of three, regular/wide keep the single agreed row. Column 0 is the heading, so
+#: a folded row still starts at column 1.
+TOOLBAR_COLUMNS = {'compact': 3, 'regular': 6, 'wide': 6}
+#: Logical sidebar width per breakpoint. The lower bound is 240, the cap 420.
+SIDEBAR = {'compact': 315, 'regular': 315, 'wide': 420}
+SIDEBAR_MIN = 240
+SIDEBAR_MAX = 420
+#: The footer label is the only picker widget allowed to wrap.
+FOOTER_WRAPLENGTH = {'compact': 420, 'regular': 0, 'wide': 0}
+MAP_CANVAS = {'compact': (240, 180), 'regular': (240, 180), 'wide': (320, 240)}
+REFLOW_DEBOUNCE_MS = 120
+
+
+def clamp_sidebar(width) -> int:
+    """Clamp a logical sidebar width into ``[SIDEBAR_MIN, SIDEBAR_MAX]``."""
+    try:
+        width = int(width)
+    except (TypeError, ValueError):
+        return SIDEBAR['regular']
+    return max(SIDEBAR_MIN, min(SIDEBAR_MAX, width))
 
 
 def planner_surface(glass, parent, kind='match', **options):
@@ -172,9 +194,11 @@ class _Picker(tk.Toplevel):
         panel.pack(fill='both', expand=True)
         panel.columnconfigure(0, weight=1)
         panel.rowconfigure(1, weight=1)
+        self._panel = panel
         toolbar = planner_surface(glass, panel, padding=8)
         toolbar.grid(row=0, column=0, columnspan=2, sticky='ew', pady=(0, 10))
         toolbar.columnconfigure(0, weight=1)
+        self.toolbar_frame = toolbar
         label(toolbar, text='素素地图', font=('Microsoft YaHei UI', 16, 'bold')).grid(row=0, column=0, sticky='w')
         self.on_export = on_export
         # Exploration progress is shared separately from route ZIPs: both
@@ -191,15 +215,24 @@ class _Picker(tk.Toplevel):
                     on_export_exploration is not None),
                    ('原规划器', on_legacy or self.destroy, 'legacy_button', True),
                    ('设置', on_settings, None, on_settings is not None)]
+        # ``_toolbar_controls`` 记录每列的位置：compact 折行只改 grid 行列，
+        # 控件本身、其父容器与 ``invoke()`` 语义都不变（折行不是隐藏或菜单）。
+        self._toolbar_controls = [None] * (len(actions) + 1)
         for column, (title, callback, attr, available) in enumerate(actions, 1):
             options = {} if available else {'state': 'disabled'}
             control = button(toolbar, kind='toolbar_button', text=title, command=callback, **options)
             control.grid(row=0, column=column, sticky='e', padx=3, pady=1)
+            self._toolbar_controls[column] = control
             if attr:
                 setattr(self, attr, control)
+        self._breakpoint = self.metrics.breakpoint
+        # `add='+'` 追加而不是替换：theme.py:679 给每个受管控件用 `add='+'` 挂了
+        # 重绘调度，tkinter 的 `bind` 在 `add` 为假时会整条替换该序列。
+        self.bind('<Configure>', self._on_configure, add='+')
 
         map_panel = planner_surface(glass, panel, padding=10)
         map_panel.grid(row=1, column=0, sticky='nsew', padx=(0, 10))
+        self._map_panel = map_panel
         top = planner_surface(glass, map_panel)
         top.pack(fill='x', pady=(0, 8))
         label(top, text='区域地图', font=('Microsoft YaHei UI', 13, 'bold')).pack(side='left')
@@ -237,6 +270,9 @@ class _Picker(tk.Toplevel):
         side.columnconfigure(0, weight=1)
         side.rowconfigure(0, weight=1)
         side.rowconfigure(2, weight=1)
+        # 右侧栏与底部栏两个位置在构造期就建好；重排只把它们
+        # ``grid_configure`` 到不同行列，控件、Notebook 与数据都不重建。
+        self._side_panel = side
         self.modes = ttk.Notebook(side, style=manager.home_notebook_style())
         glass.add(self.modes, 'notebook')
         self.modes.grid(row=0, column=0, sticky='nsew')
@@ -331,9 +367,14 @@ class _Picker(tk.Toplevel):
 
         footer = planner_surface(glass, panel, padding=8)
         footer.grid(row=2, column=0, columnspan=2, sticky='ew', pady=(6, 0))
-        label(footer, text='素素地图 · 站点原创内容 CC BY-NC 4.0 · 游戏素材归原权利人',
-              style='Muted.TLabel').pack(side='left')
-        button(footer, text='访问原站 ↗', command=lambda: webbrowser.open(SITE)).pack(side='right')
+        self.footer_frame = footer
+        footer.columnconfigure(0, weight=1)
+        self.footer_label = label(footer, text='素素地图 · 站点原创内容 CC BY-NC 4.0 · 游戏素材归原权利人',
+                                  style='Muted.TLabel', wraplength=FOOTER_WRAPLENGTH['regular'])
+        self.footer_label.grid(row=0, column=0, sticky='w')
+        self.notice_button = button(footer, text='访问原站 ↗',
+                                    command=lambda: webbrowser.open(SITE))
+        self.notice_button.grid(row=0, column=1, sticky='e')
         self.canvas.bind('<Configure>', self._draw)
         self.canvas.bind('<ButtonPress-1>', self._left_start)
         self.canvas.bind('<B1-Motion>', self._left_move)
@@ -347,9 +388,148 @@ class _Picker(tk.Toplevel):
         self.canvas.bind('<B3-Motion>', self._pan)
         self.area_menu.current(0)
         self._switch()
+        # 控件树建好后按初始档位排一次：否则 1024×768（compact）的侧栏仍停在
+        # 地图右侧，而第一次真实 `<Configure>` 判定 compact 与 `_breakpoint`
+        # 相同会直接 return，整个会话都不会重排。wide 同理，构造期就该拿到
+        # 320×240 的地图画布。
+        self._relayout(self._breakpoint)
         # A locked picker must be disabled from construction, not only after the
         # first external refresh.
         self.refresh_capture()
+
+    def _apply_toolbar_layout(self, level=None):
+        """Re-grid the six toolbar controls; compact folds them into two rows.
+
+        The buttons keep their identity, their parent and their ``invoke()``
+        semantics: only ``row``/``column``/``padx``/``pady``/``sticky`` change,
+        and nothing is hidden, re-parented, re-ordered or rebuilt. The heading
+        stays in column 0 of the first row. Every column a wider level could
+        have used is written on each pass, so shrinking to compact clears the
+        weights the single row left behind instead of stretching the folded
+        rows to the old six-column width.
+        """
+        controls = getattr(self, '_toolbar_controls', None) or []
+        frame = getattr(self, 'toolbar_frame', None)
+        if frame is None:
+            return
+        level = level or self._breakpoint_for_window()
+        per_row = TOOLBAR_COLUMNS[level]
+        for column, control in enumerate(controls[1:], 1):
+            index = column - 1
+            row, slot = divmod(index, per_row)
+            control.grid_configure(row=row, column=slot + 1, sticky='e',
+                                   padx=3, pady=(0, 4) if row == 0 else 1)
+        for slot in range(1, max(TOOLBAR_COLUMNS.values()) + 1):
+            frame.columnconfigure(slot, weight=1 if slot <= per_row else 0)
+
+    def _breakpoint_for_window(self, width=None):
+        """Classify the picker's own logical client width.
+
+        ``winfo_width()`` reports 1 before the window is mapped, so a
+        non-positive reading keeps the metrics verdict from construction.
+        """
+        metrics = getattr(self, 'metrics', None)
+        if width is None:
+            try:
+                width = self.winfo_width()
+            except Exception:          # an unmapped/unavailable window
+                width = 0
+        try:
+            width = int(width)
+        except (TypeError, ValueError):
+            width = 0
+        if width > 1:
+            return breakpoint_for(width, getattr(metrics, 'scale', 1.0))
+        return getattr(metrics, 'breakpoint', 'regular')
+
+    def _relayout(self, breakpoint):
+        """Re-grid the picker for one breakpoint without touching its state.
+
+        Only geometry is written: the toolbar folds or unfolds, the map column
+        and the side panel swap places in compact, the sidebar is clamped into
+        ``[240, 420]`` and the two wrap-capable labels get their own budget.
+        ``chosen``, ``route_name``, ``search_text``, ``explored_ids``, the
+        zoom/pan values and the ``Notebook`` itself are never rebuilt, so the
+        current tab is neither re-selected nor destroyed.
+        """
+        level = breakpoint if breakpoint in TOOLBAR_COLUMNS else 'regular'
+        self._breakpoint = level
+        self._apply_toolbar_layout(level)
+        panel = getattr(self, '_panel', None)
+        map_panel = getattr(self, '_map_panel', None)
+        side = getattr(self, '_side_panel', None)
+        footer = getattr(self, 'footer_frame', None)
+        narrow = level == 'compact'
+        if map_panel is not None:
+            map_panel.grid_configure(row=1, column=0, columnspan=2 if narrow else 1,
+                                     sticky='nsew', padx=0 if narrow else (0, 10),
+                                     pady=(0, 8) if narrow else 0)
+        if side is not None:
+            # compact 把侧栏放到地图下方（地图优先）；regular/wide 回到右侧栏。
+            side.grid_configure(row=2 if narrow else 1, column=0 if narrow else 1,
+                                columnspan=2 if narrow else 1,
+                                sticky='ew' if narrow else 'nsew')
+        if footer is not None:
+            footer.grid_configure(row=3 if narrow else 2)
+        if panel is not None:
+            # 侧栏宽度是列 minsize，不是 padding：三档都必须写到同一列上，
+            # compact 归零让地图独占整行，regular 315、wide 420（夹紧上限）。
+            panel.rowconfigure(1, weight=1)
+            panel.columnconfigure(1, minsize=0 if narrow else clamp_sidebar(SIDEBAR[level]))
+        label_ = getattr(self, 'footer_label', None)
+        if label_ is not None:
+            label_.configure(wraplength=FOOTER_WRAPLENGTH[level])
+        # 画布尺寸与页脚 wraplength 一样，是同档位内也要更新的专属几何项：
+        # compact/regular 共用 240×180，wide 才扩到 320×240，不能只在 compact 写。
+        canvas = getattr(self, 'canvas', None)
+        if canvas is not None:
+            width, height = MAP_CANVAS[level]
+            canvas.configure(width=width, height=height)
+
+    def _on_configure(self, event):
+        """Debounced ``<Configure>``: reflow once, for the latest breakpoint.
+
+        Tk's bindtags put the toplevel's path on every descendant, so the
+        toplevel binding also receives child ``<Configure>`` events whose width
+        belongs to a child widget. Only events from this window itself classify
+        a breakpoint. Several events crossing into the same new level coalesce
+        into one pending job; a later event that classifies a different level
+        replaces that job, so the destination is always the latest width.
+
+        An event that classifies back to the *current* level (A→B→A) cancels
+        the pending job: the window never left A, so the queued move to B would
+        otherwise fire 120 ms later and lay the window out for a level it is no
+        longer at.
+        """
+        if getattr(event, 'widget', self) is not self:
+            return
+        level = self._breakpoint_for_window(getattr(event, 'width', 0))
+        if level == getattr(self, '_breakpoint', None):
+            self._drop_pending_reflow()
+            return
+        if level == getattr(self, '_reflow_level', None):
+            return                      # 已在为同一目标档位排队，保持一次
+        job = getattr(self, '_reflow_job', None)
+        if job is not None:
+            # 目标档位变了：取消旧任务，改为排最新宽度对应的档位。
+            self.after_cancel(job)
+        self._reflow_level = level
+        self._reflow_job = self.after(
+            REFLOW_DEBOUNCE_MS, lambda: self._reflow_now(level))
+
+    def _drop_pending_reflow(self):
+        """Cancel a queued reflow whose target is no longer the live level."""
+        job = getattr(self, '_reflow_job', None)
+        if job is not None:
+            self.after_cancel(job)
+        self._reflow_job = None
+        self._reflow_level = None
+
+    def _reflow_now(self, level):
+        """Run the pending debounced reflow exactly once."""
+        self._reflow_job = None
+        self._reflow_level = None
+        self._relayout(level)
 
     def _capture_state_now(self):
         """Read the injected capture callback, falling back to the fixed mode.

@@ -16,14 +16,26 @@ def _forbidden_create(*args, **kwargs):
     raise AssertionError('these tests must never start a Tk interpreter')
 
 
-def setUpModule():
+def block_tk():
+    """Install the hard ``_tkinter.create`` blocker. Idempotent.
+
+    Called by ``setUpModule`` and also at test-module import time, so a module
+    that imports its own Tk-using collaborators afterwards is still guarded
+    before those imports run.
+    """
     global _ORIGINAL_CREATE
-    _ORIGINAL_CREATE = _tkinter.create
+    if _ORIGINAL_CREATE is None:
+        _ORIGINAL_CREATE = _tkinter.create
     _tkinter.create = _forbidden_create
 
 
+def setUpModule():
+    block_tk()
+
+
 def tearDownModule():
-    _tkinter.create = _ORIGINAL_CREATE
+    if _ORIGINAL_CREATE is not None:
+        _tkinter.create = _ORIGINAL_CREATE
 
 
 class Widget(Mock):
@@ -173,11 +185,21 @@ class HubCase(HeadlessCase):
 
         `planner_height_guard` 只写进注入的 metrics 字段，用来证明面板**不**读它；
         `button_base` 换成自定义按钮替身（例如让 `width` 抛 `TclError`）。
+
+        `compact=True` 必须给出**真正**的 compact 面板：LaunchHub 现在按自己的
+        放置宽度判定档位，只改注入的 planner `metrics.breakpoint` 不再能造出
+        compact（1920x1080 上面板放到 1056 宽 → regular）。因此这里把屏幕宽度
+        换成 1280，面板放置宽度 980 < 1000 → 真实 compact；屏幕高度保持不变，
+        `height_guard` 仍由各自的用例按屏幕高度控制。
         """
         self.state['has_route'] = has_route
         if route_name is not None:
             self.state['route_name'] = route_name
         self.failing = set(failing)
+        if compact:
+            # 980 逻辑宽 = compact 的真档位；planner 判定（1920 屏 → regular）
+            # 与面板自己的判定不再混为一谈。
+            screen = (1280, screen[1])
         if height_guard is not None:
             logical = (self.GUARDED_SCREEN_HEIGHT if height_guard
                        else self.UNGUARDED_SCREEN_HEIGHT)
@@ -342,6 +364,82 @@ class AppCase(HeadlessCase):
         self.stack.enter_context(
             patch.dict('sys.modules', {'launch_hub': Mock(LaunchHub=factory)}))
         return factory
+
+
+class LegacyCase(HeadlessCase):
+    """`test_planner_reflow.py` 的原规划器工厂：属性替身与真实 `App.build()`。
+
+    `legacy()` 只给属性，**不执行** `build()`；`build_planner()` 跑真实
+    `App.build()`，只替换控件构造器与外部协作者，因此不会创建 Tk 解释器。
+    """
+
+    def legacy(self):
+        """纯属性替身：只提供重排读写的属性，不建控件、不读磁盘。
+
+        `metrics` 用可变替身而不是 `LayoutMetrics`：夹紧用例要改 `sidebar`，
+        frozen dataclass 会 `FrozenInstanceError`。
+        """
+        import app
+
+        planner = app.App.__new__(app.App)
+        planner.main = Mock()
+        planner.header_actions_frame = Mock()
+        planner._header_actions = [Mock() for _ in range(4)]
+        planner.status_label = Mock()
+        planner.route = {'id': 'route-1', 'progress': [], 'points': []}
+        planner.mode = 'browse'
+        planner.zoom = 1.0
+        planner.pan = [0, 0]
+        planner.metrics = Mock(window=(1160, 750), minimum=(860, 580), sidebar=315,
+                               breakpoint='regular', scale=1.0, hub_columns=4,
+                               content_max=1120, height_guard=False)
+        return planner
+
+    def build_planner(self, *, metrics=None, width=1160):
+        """跑真实 `App.build()`：只替换控件构造器与外部协作者。
+
+        `width` 是 `root.winfo_width()` 的读数：`build()` 必须用它判定初始档位
+        并重排一次，窗口第一次跨档位拖动之前就已按当前宽度排好。
+
+        被替换的协作者（与 `build()` 的实现一一对应）：
+
+        - `app.tk`：`Frame Label Canvas Listbox` → `Widget` 型厂；`StringVar`/
+          `BooleanVar` → `FakeVar`（真实存取，不是 Mock 自证）。
+        - `app.ttk`：`Frame Label Combobox Panedwindow Button Checkbutton` → `Widget` 型厂。
+        - `app.RouteModeControl` 与 `susu_ui.RouteModeControl` → `Mock`。
+        - `app.HomeGlass` → `self.glass`；`app.theme_manager` → `self.manager`。
+        - `app.planner_surface` → `Mock`：`build()` 里的 `surface = partial(planner_surface,
+          glass)` 在执行期才读模块级名字，所以补丁生效；`surface(parent)` 返回 `Mock`，
+          两个建行 helper 的 `pack`/`grid` 只记录在 Mock 上，不会画真实玻璃面板。
+        - `app.Image` → `Mock`：不读磁盘底图（`App.build()` 不得 `Image.open`）。
+
+        `build()` 内新增的控件种类必须补进上面的工厂清单，否则会落到真实 `tkinter`。
+        """
+        import app
+
+        self.factories(app.tk, 'Frame Label Canvas Listbox')
+        self.factories(app.ttk, 'Frame Label Combobox Panedwindow Button Checkbutton')
+        self.stack.enter_context(patch.object(app.tk, 'StringVar', FakeVar))
+        self.stack.enter_context(patch.object(app.tk, 'BooleanVar', FakeVar))
+        self.stack.enter_context(patch.object(app, 'RouteModeControl'))
+        self.stack.enter_context(patch.object(susu_ui, 'RouteModeControl'))
+        self.stack.enter_context(patch.object(app, 'HomeGlass', return_value=self.glass))
+        self.stack.enter_context(patch.object(app, 'theme_manager', return_value=self.manager))
+        self.stack.enter_context(patch.object(app, 'planner_surface'))
+        self.stack.enter_context(patch.object(app, 'Image'))
+        planner = app.App.__new__(app.App)
+        planner.root = Mock()
+        planner.root.winfo_width.return_value = width
+        planner.root.after.return_value = 'reflow-job'
+        planner.filter = FakeVar('全部点位')
+        planner.subtitle = FakeVar('')
+        planner.status = FakeVar('')
+        planner.navigate = Mock()
+        planner.settings = {'capture_mode': 'fixed', 'rare_kibo_enabled': False}
+        planner.metrics = (metrics if metrics is not None
+                           else metrics_for_screen(1920, 1080))
+        planner.build()
+        return planner
 
 
 class PickerCase(HeadlessCase):

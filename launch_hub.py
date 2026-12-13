@@ -11,6 +11,11 @@ All spacing below is written in logical (96-DPI) pixels and multiplied by
 ``metrics.scale`` with the shared half-up rounding, so the same visual rhythm
 survives 125%/150%/200% displays. Compact mode only tightens those same
 four-column rows; it never re-groups, re-orders or re-labels a button.
+
+The breakpoint is derived from the panel's *own* placed width and refreshed
+from the window's ``<Configure>`` events, exactly like both planners: the hub
+opens a 980x560 preset, so the planner ``metrics.breakpoint`` it is handed
+describes a window this panel never draws.
 """
 from dataclasses import dataclass, replace
 import tkinter as tk
@@ -19,8 +24,8 @@ import unicodedata
 import webbrowser
 
 import error_log
-from layout_metrics import (geometry_for, height_guard_for, resolve_saved_geometry,
-                            round_half_up)
+from layout_metrics import (breakpoint_for, geometry_for, height_guard_for,
+                            resolve_saved_geometry, round_half_up)
 from susu_ui import ASSETS, planner_surface
 from theme import HomeGlass, theme_manager
 
@@ -45,6 +50,8 @@ FOOTER_PADDING = (14, 8)
 BUTTONS_INSET = (18, 12)          # outer padx and top pady of the button block
 ROW_GAP = 8                      # between both rows and before the footer
 VERSION_PAD = (8, 8)
+#: Same debounce the two planners use for their own ``<Configure>`` reflow.
+REFLOW_DEBOUNCE_MS = 120
 
 
 @dataclass(frozen=True)
@@ -129,18 +136,33 @@ class LaunchHub(tk.Toplevel):
         self.footer_text = ''
         self._rows = hub_rows(HUB_ACTIONS)
         self._route_name = ''
-        self._breakpoint = metrics.breakpoint if metrics.breakpoint in PADDING else 'regular'
         self.metrics = self._place(metrics)
         # ``_place`` replaces ``height_guard`` with the shared helper's verdict
         # for the hub's own placed height; the panel then only reads the field.
         self.height_guard = self.metrics.height_guard
         self.subtitle_visible = not self.height_guard
+        # The initial breakpoint comes from the width this panel really places,
+        # not from the planner ``metrics.breakpoint`` it is handed: that verdict
+        # describes the planners' 1160x750 window, which the hub never opens.
+        self._breakpoint = self._breakpoint_for_window(self.metrics.window[0])
+        self._reflow_job = None
+        self._reflow_level = None
         self.footer_wraplength = self._footer_wraplength()
         self.title(TITLE)
         self.protocol('WM_DELETE_WINDOW', self._close)
         self.bind('<Escape>', self._escape)
         self.glass = HomeGlass(self, ASSETS)
+        # ``_build`` spends ``self._breakpoint`` on every spacing option it
+        # writes (inset, row gap, button padding/width, footer wrap), so laying
+        # the panel out once for the breakpoint derived above *is* the initial
+        # reflow: a compact hub opens tight instead of waiting for the first
+        # cross-breakpoint drag (that `<Configure>` classifies the same level
+        # and returns without reflowing).
         self._build()
+        # `add='+'` appends instead of replacing: theme.py:679 hangs the
+        # HomeGlass repaint on the same `<Configure>`, and tkinter's `bind`
+        # drops the whole sequence when `add` is false.
+        self.bind('<Configure>', self._on_configure, add='+')
         # Repaint on every theme change, immediately and from now on.
         theme_manager(self).bind(self, self.refresh_theme)
         self.refresh()
@@ -181,6 +203,73 @@ class LaunchHub(tk.Toplevel):
     def _button_width(self, label: str) -> int:
         """Compact asks for the label's own cell width; regular/wide stay natural."""
         return label_cells(label) if self._breakpoint == 'compact' else 0
+
+    def _breakpoint_for_window(self, width=None) -> str:
+        """Classify the panel's own logical client width into its breakpoint.
+
+        The live width is read from this Toplevel (``winfo_width``); before the
+        window is mapped that reports 1, so a non-positive or non-numeric
+        reading keeps the width the panel was actually placed with instead of
+        falling back to the planner metrics.
+        """
+        if width is None:
+            try:
+                width = self.winfo_width()
+            except Exception:          # an unmapped/unavailable window
+                width = 0
+        try:
+            width = int(width)
+        except (TypeError, ValueError):
+            width = 0
+        if width > 1:
+            return breakpoint_for(width, self.metrics.scale)
+        placed = getattr(self.metrics, 'window', (0, 0))[0]
+        return breakpoint_for(placed, self.metrics.scale)
+
+    def _on_configure(self, event) -> None:
+        """Debounced ``<Configure>``: reflow once, for the latest breakpoint.
+
+        Tk's bindtags put this Toplevel's path on every descendant, so the
+        binding also receives child ``<Configure>`` events whose ``width`` is a
+        child widget's width. Only events from this window itself classify a
+        breakpoint. Several events crossing into the same new level coalesce
+        into one pending job; a later event that classifies a different level
+        replaces that job, so the destination is always the latest width.
+
+        An event that classifies back to the *current* level (A→B→A) cancels
+        the pending job: the window never left A, so the queued move to B would
+        otherwise fire 120 ms later and lay the panel out for a level it is no
+        longer at.
+        """
+        if getattr(event, 'widget', self) is not self:
+            return
+        level = self._breakpoint_for_window(getattr(event, 'width', 0))
+        if level == getattr(self, '_breakpoint', None):
+            self._drop_pending_reflow()
+            return
+        if level == getattr(self, '_reflow_level', None):
+            return                      # already queued for the same target level
+        job = getattr(self, '_reflow_job', None)
+        if job is not None:
+            # Target level changed: cancel the old job, queue the latest one.
+            self.after_cancel(job)
+        self._reflow_level = level
+        self._reflow_job = self.after(
+            REFLOW_DEBOUNCE_MS, lambda: self._reflow_now(level))
+
+    def _drop_pending_reflow(self) -> None:
+        """Cancel a queued reflow whose target is no longer the live level."""
+        job = getattr(self, '_reflow_job', None)
+        if job is not None:
+            self.after_cancel(job)
+        self._reflow_job = None
+        self._reflow_level = None
+
+    def _reflow_now(self, level: str) -> None:
+        """Fire the debounced reflow for ``level`` exactly once."""
+        self._reflow_job = None
+        self._reflow_level = None
+        self._relayout(level)
 
     def _build(self):
         header = planner_surface(self.glass, self, padding=self._px(HEADER_PADDING))
@@ -292,14 +381,26 @@ class LaunchHub(tk.Toplevel):
         Only the scaled padding, the button width request and the footer wrap
         budget change. Buttons keep their ``row``/``column``, their labels stay
         verbatim and unwrapped, and the two row containers are never merged,
-        split or reordered.
+        split or reordered. Row/column weights are written on ``buttons_frame``
+        and on the two row containers only — never on the ``Toplevel`` itself.
         """
         self._breakpoint = breakpoint if breakpoint in PADDING else 'regular'
         pad = self._px(PADDING[self._breakpoint])
         self.footer_wraplength = self._footer_wraplength()
-        for row_name in HUB_ROWS:
+        # 间距只落在容器的 grid 选项上；Toplevel 自身的行列配置永不触碰。
+        self.buttons_frame.grid_configure(padx=self._px(BUTTONS_INSET[0]),
+                                          pady=(self._px(BUTTONS_INSET[1]), 0))
+        self.buttons_frame.columnconfigure(0, weight=1)
+        for row_index, row_name in enumerate(HUB_ROWS):
+            container = getattr(self, row_name)
+            container.grid_configure(row=row_index, column=0, sticky='ew',
+                                     pady=(0, 0) if row_index == 0 else (self._px(ROW_GAP), 0))
+            container.rowconfigure(0, weight=1)
+            for column in range(4):
+                container.columnconfigure(column, weight=1, uniform='hub')
             for action in self._rows[row_name]:
                 button = self.buttons[action.id]
+                # 只改间距与宽度请求：按钮自己的 row/column 一个档位都不动。
                 button.grid_configure(padx=(pad, pad), pady=(pad, pad))
                 _apply_button_spacing(button,
                                       padding=self._px(BUTTON_PADDING[self._breakpoint]),

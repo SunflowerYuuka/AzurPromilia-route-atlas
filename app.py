@@ -22,7 +22,8 @@ try:
     from PIL import Image, ImageTk
     from capture_target import (FIXED, FOREGROUND_COMPAT, ObserverFailed, TargetLost,
                                 capture_button_text, capture_state)
-    from layout_metrics import dpi_scale, metrics_for_screen, resolve_saved_geometry
+    from layout_metrics import (breakpoint_for, dpi_scale, metrics_for_screen,
+                                resolve_saved_geometry)
     from routes import Library, MODE_LABELS, ROUTE_FOLLOWING
     from susu_ui import RouteModeControl, planner_surface
     from point_editor import edit_point, preview
@@ -37,6 +38,23 @@ BASE = Path(__file__).resolve().parent
 ASSETS = BASE / 'assets'
 DIAGNOSTICS_DIR = diagnostics_root(__file__, frozen=getattr(sys, 'frozen', False), executable=sys.executable)
 KEYS = dict(done='F6', skip='F7', undo='F8', interact='F9', view='F10', hide='F11', close='Ctrl+Shift+Q')
+
+#: The one ``header_actions_frame`` placement per breakpoint. Every level writes
+#: the container's own row/column/columnspan/sticky, so widening the window
+#: restores the action row to the first line instead of leaving it below the title.
+HEADER_ACTIONS_GRID = {
+    'compact': dict(row=1, column=0, columnspan=2, sticky='ew'),
+    'regular': dict(row=0, column=1, columnspan=1, sticky='w'),
+    'wide': dict(row=0, column=1, columnspan=1, sticky='w'),
+}
+#: Logical toolbar cells per row: compact folds the five controls into two rows.
+TOOLBAR_COLUMNS = {'compact': 3, 'regular': 5, 'wide': 5}
+#: The status label is the only widget that may wrap; it keeps its own budget.
+STATUS_WRAPLENGTH = {'compact': 620, 'regular': 790, 'wide': 900}
+MAP_CANVAS = {'compact': (480, 360), 'regular': (540, 420), 'wide': (720, 520)}
+#: Wide screens may not steal more than this much from the map.
+SIDEBAR_MAX = 420
+REFLOW_DEBOUNCE_MS = 120
 
 
 def point(name, kind, xy, note='', images=()):
@@ -143,16 +161,34 @@ class App:
         backdrop.pack(fill='both', expand=True)
         header = planner_surface(glass, backdrop, padding=10)
         header.pack(fill='x', pady=(0, 8))
-        label(header, text='星原  /  探索导航', font=('Microsoft YaHei UI', 16, 'bold')).pack(side='left', padx=5)
-        for title, action in [('设置', self.configure), ('导出 ZIP', self.export), ('导入 ZIP', self.import_route),
-                              ('素素地图 · 查找资源', self.search_catalog)]:
-            button(header, kind='toolbar_button', needs_route=action == self.export,
-                   text=title, command=action).pack(side='right', padx=3)
+        # 标题区列 0、动作区列 1：只有这个容器在 compact 时整体下移一行，
+        # 四个按钮在容器内始终保持各自的行列（不逐个 grid_configure）。
+        header.columnconfigure(0, weight=1)
+        label(header, text='星原  /  探索导航', font=('Microsoft YaHei UI', 16, 'bold')).grid(
+            row=0, column=0, sticky='w', padx=5)
+        # 单一 ttk.Frame 容器：compact 时整块下移一行，四个按钮在容器内行列不变。
+        # 容器本身登记到 glass，按钮的父控件仍是已上色的 match 表面。
+        self.header_actions_frame = ttk.Frame(header)
+        glass.add(self.header_actions_frame, 'match')
+        self.header_actions_frame.grid(**HEADER_ACTIONS_GRID['regular'])
+        self._header_actions = []
+        actions = [('设置', self.configure), ('导出 ZIP', self.export), ('导入 ZIP', self.import_route),
+                   ('素素地图 · 查找资源', self.search_catalog)]
+        for index, (title, action) in enumerate(actions):
+            control = button(self.header_actions_frame, kind='toolbar_button',
+                             needs_route=action == self.export, text=title, command=action)
+            # 原顶栏是 `pack(side='right')`：设置在最右、查找资源在最左。容器内
+            # 用递增列号，所以列号要反过来写，创建顺序（_header_actions）不变。
+            control.grid(row=0, column=len(actions) - 1 - index, padx=3, sticky='e')
+            self._header_actions.append(control)
 
         status = planner_surface(glass, backdrop, padding=(10, 5))
         status.pack(side='bottom', fill='x', pady=(6, 0))
-        label(status, textvariable=self.status, wraplength=790).pack(anchor='w')
+        self.status_label = label(status, textvariable=self.status,
+                                  wraplength=STATUS_WRAPLENGTH['regular'])
+        self.status_label.pack(anchor='w')
         main = ttk.Panedwindow(backdrop, orient='horizontal')
+        self.main = main
         # Paint the full-height native sash track with window-aligned artwork.
         # Clam already draws only a short centered grip on top; its native drag
         # target still spans the whole height, independent of those grip pixels.
@@ -167,10 +203,17 @@ class App:
         main.add(side, weight=1)
         tools = planner_surface(glass, left, padding=8)
         tools.pack(fill='x', pady=(0, 6))
+        # 五个控件在 compact 折成两行：先实例化并保留引用，重排只改 grid 行列，
+        # 因此 invoke() 语义不变（折行不是隐藏、不是换父容器、不是菜单）。
+        self.toolbar_frame = tools
+        self._toolbar_controls = []
         for title, mode in [('浏览 / 拖动', 'browse'), ('添加资源', 'resource'), ('段上插点', 'waypoint'), ('设起点', 'start')]:
-            button(tools, kind='toolbar_button', needs_route=mode != 'browse', text=title,
-                   command=lambda m=mode: self.set_mode(m)).pack(side='left', padx=1)
-        button(tools, kind='toolbar_button', text='全图', width=5, command=self.fit).pack(side='right')
+            self._toolbar_controls.append(
+                button(tools, kind='toolbar_button', needs_route=mode != 'browse', text=title,
+                       command=lambda m=mode: self.set_mode(m)))
+        self.fit_button = button(tools, kind='toolbar_button', text='全图', width=5, command=self.fit)
+        self._toolbar_controls.append(self.fit_button)
+        self._apply_toolbar_layout(self._breakpoint_for_window())
 
         foot = planner_surface(glass, left, padding=8)
         foot.pack(side='bottom', fill='x', pady=(6, 0))
@@ -240,6 +283,137 @@ class App:
         self._refresh_capture_button()
         self._exploration_action_row(actions, surface, button, before=nav_row)
         self._home_action_row(actions, surface, button, after=nav_row)
+        # 窗口按当前宽度先排好一次，再绑定后续跨档位拖动：否则窗口打开到第一次
+        # 跨档位事件之前都停在 `HEADER_ACTIONS_GRID['regular']` 的单行排布上。
+        self._relayout(self._breakpoint_for_window())
+        # `add='+'` 追加而不是替换：theme.py:575 把 HomeGlass 重绘调度挂在同一个
+        # 根 `<Configure>` 上，tkinter 的 `bind` 在 `add` 为假时会整条替换序列。
+        self.root.bind('<Configure>', self._on_configure, add='+')
+
+    def _breakpoint_for_window(self, width=None):
+        """Classify the planner's own client width; fall back to ``metrics``.
+
+        The live width is read from the shell (``winfo_width``); before the
+        window is mapped that reports 1, so a non-positive reading keeps the
+        metrics verdict that ``App.__init__`` already computed.
+        """
+        metrics = getattr(self, 'metrics', None)
+        if width is None:
+            root = getattr(self, 'root', None)
+            width = root.winfo_width() if root is not None else 0
+        try:
+            width = int(width)
+        except (TypeError, ValueError):
+            width = 0
+        if width > 1:
+            return breakpoint_for(width, getattr(metrics, 'scale', 1.0))
+        return getattr(metrics, 'breakpoint', 'regular')
+
+    def _apply_toolbar_layout(self, level=None):
+        """Fold the five map-tool controls into two rows when space is tight.
+
+        The controls are never hidden, re-parented or rebuilt: compact moves
+        ``全图`` from the right end of the first row to the second row, and the
+        other four stay adjacent in reading order. ``invoke()`` is unaffected.
+        Column weights are written for every column a wider level could have
+        used, so shrinking to compact clears the weights the regular row left
+        behind instead of stretching the folded rows to the old width.
+        """
+        controls = getattr(self, '_toolbar_controls', None)
+        frame = getattr(self, 'toolbar_frame', None)
+        if not controls or frame is None:
+            return
+        level = level or self._breakpoint_for_window()
+        columns = TOOLBAR_COLUMNS.get(level, 3)
+        for index, control in enumerate(controls):
+            row, column = divmod(index, columns)
+            control.grid_configure(row=row, column=column, padx=1,
+                                   pady=(0, 2) if row else 0,
+                                   sticky='w' if row else 'ew')
+        for column in range(max(TOOLBAR_COLUMNS.values())):
+            frame.columnconfigure(column, weight=1 if column < columns else 0)
+
+    def _relayout(self, breakpoint):
+        """Re-grid the planner for one breakpoint without touching its state.
+
+        Only geometry is written: the header action container moves as a unit,
+        the ``Panedwindow`` keeps its horizontal orientation and gets its sash
+        clamped, the toolbar folds or unfolds, and the status label (the one
+        widget that may wrap) gets its own budget. Route selection, mode,
+        zoom/pan, ``route['progress']`` and the map bitmap are never re-read,
+        so no ``Image.open`` happens here.
+        """
+        level = breakpoint if breakpoint in HEADER_ACTIONS_GRID else 'regular'
+        self._breakpoint = level
+        frame = getattr(self, 'header_actions_frame', None)
+        if frame is not None:
+            # 三档都写死容器自己的行列：拉宽窗口后按钮区回到首行首列。
+            frame.grid_configure(**HEADER_ACTIONS_GRID[level])
+        self._apply_toolbar_layout(level)
+        main = getattr(self, 'main', None)
+        if main is not None:
+            # 分栏方向固定：任何档位都不调用 configure(orient=...)。
+            metrics = getattr(self, 'metrics', None)
+            side = min(int(getattr(metrics, 'sidebar', 315)), SIDEBAR_MAX)
+            try:
+                main.sash_place(0, side, 0)
+            except tk.TclError:
+                # ``ttk::panedwindow`` 的 Tk 子命令只有 ``sashpos``/``identify``，
+                # 没有 ``sash place``（`sash_place` 是从经典 `PanedWindow` 继承来的）。
+                # 真实窗口上抛 TclError，此时用 ``sashpos`` 落地同一个夹紧值。
+                main.sashpos(0, side)
+        label_ = getattr(self, 'status_label', None)
+        if label_ is not None:
+            label_.configure(wraplength=STATUS_WRAPLENGTH[level])
+        canvas = getattr(self, 'canvas', None)
+        if canvas is not None:
+            width, height = MAP_CANVAS[level]
+            canvas.configure(width=width, height=height)
+
+    def _on_configure(self, event):
+        """Debounced ``<Configure>``: reflow once, for the latest breakpoint.
+
+        Tk's bindtags put the root's path on every descendant, so the root
+        binding also receives child ``<Configure>`` events whose ``width`` is a
+        child widget's width. Only events from the root itself classify a
+        breakpoint. Several events crossing into the same new level coalesce
+        into one pending job; a later event that classifies a different level
+        replaces that job, so the destination is always the latest width.
+
+        An event that classifies back to the *current* level (A→B→A) cancels
+        the pending job: the window never left A, so the queued move to B would
+        otherwise fire 120 ms later and lay the window out for a level it is no
+        longer at.
+        """
+        if getattr(event, 'widget', self.root) is not self.root:
+            return
+        level = self._breakpoint_for_window(getattr(event, 'width', 0))
+        if level == getattr(self, '_breakpoint', None):
+            self._drop_pending_reflow()
+            return
+        if level == getattr(self, '_reflow_level', None):
+            return                      # 已在为同一目标档位排队，保持一次
+        job = getattr(self, '_reflow_job', None)
+        if job is not None:
+            # 目标档位变了：取消旧任务，改为排最新宽度对应的档位。
+            self.root.after_cancel(job)
+        self._reflow_level = level
+        self._reflow_job = self.root.after(
+            REFLOW_DEBOUNCE_MS, partial(self._reflow_now, level))
+
+    def _drop_pending_reflow(self):
+        """Cancel a queued reflow whose target is no longer the live level."""
+        job = getattr(self, '_reflow_job', None)
+        if job is not None:
+            self.root.after_cancel(job)
+        self._reflow_job = None
+        self._reflow_level = None
+
+    def _reflow_now(self, level):
+        """Fire the debounced reflow for ``level`` once."""
+        self._reflow_job = None
+        self._reflow_level = None
+        self._relayout(level)
 
     def _home_action_row(self, parent, surface, button, *, after):
         row = surface(parent)
