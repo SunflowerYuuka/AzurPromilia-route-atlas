@@ -5,6 +5,7 @@ Everything here runs headless: the shared ``headless_fixtures`` module replaces
 ``tk.Tk()``/``tk.Tcl()`` fails the whole module instead of opening a window.
 """
 import unittest
+from pathlib import Path
 from unittest.mock import Mock, patch
 
 from headless_fixtures import (HubCase, LegacyCase, PickerCase,
@@ -12,23 +13,116 @@ from headless_fixtures import (HubCase, LegacyCase, PickerCase,
 
 import app
 import launch_hub
+import susu_ui
+import theme
 
 
 class _ReflowCases(PickerCase, LegacyCase, HubCase):
+    # ------------------------------------------------------------------
+    # Task 9, Legacy (Image 2). Replacement for the rejected
+    # `pack_propagate` assumption: the defect is the render policy, not Tk
+    # propagation. `home_backdrop` contains (contain plus cloned one-pixel
+    # edge strips), so a non-matching source leaves flat swatch bands at the
+    # client's far edges; the original planner opts into `stretch`.
+    # ------------------------------------------------------------------
+    def test_legacy_backdrop_stretches_the_art_to_every_client_edge(self):
+        """Image 2: horizontal *and* vertical resize must keep real art at the edges.
+
+        32x64 source, wide/tall clients. Expected pixels are PIL's own resize
+        result at several positions, so this cannot be passed by a stretched
+        one-pixel swatch; the default contain fit is asserted to differ.
+        """
+        from PIL import Image
+        source = Image.new('RGB', (32, 64))
+        source.putdata([(x * 8, y * 4, (11 * x + 7 * y) % 256)
+                        for y in range(64) for x in range(32)])
+        for size in ((1058, 626), (960, 648), (1680, 1050), (860, 900)):
+            with self.subTest(size=size):
+                w, h = size
+                stretched = theme.home_backdrop(source, size, stretch=True)
+                self.assertEqual(stretched.size, size)
+                expected = source.resize(size, Image.Resampling.LANCZOS)
+                for point in ((0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1), (w // 2, h // 2)):
+                    self.assertEqual(stretched.getpixel(point), expected.getpixel(point), point)
+                # The default contain fit fills both side bands from one column.
+                contained = theme.home_backdrop(source, size)
+                self.assertNotEqual(stretched.tobytes(), contained.tobytes())
+                self.assertNotEqual(stretched.getpixel((w - 1, 0)),
+                                    stretched.getpixel((w - 1, h - 1)))
+                self.assertNotEqual(stretched.getpixel((0, 0)),
+                                    stretched.getpixel((w - 1, 0)))
+
+    def test_legacy_build_requests_the_stretch_policy(self):
+        """`App.build()` itself opts in; the default stays contain."""
+        self.build_planner()                     # real App.build(), fake widgets
+        kwargs = self.glass_constructor.call_args.kwargs
+        self.assertTrue(kwargs.get('stretch', False),
+                        'App.build() must request the stretch paint policy')
+
+    def test_hub_and_susu_build_with_the_default_contain_policy(self):
+        """Hub/Susu framing was approved as-is; neither may opt in."""
+        self.build_picker()
+        self.assertFalse(self.glass_constructor.call_args.kwargs.get('stretch', False))
+        self.build_hub()
+        self.assertFalse(self.glass_constructor.call_args.kwargs.get('stretch', False))
+
+    # ------------------------------------------------------------------
+    # Task 9, SuSu (Image 1): the map column is chrome over the window art.
+    # Layout, toolbar order and the height guard keep their existing cases.
+    # ------------------------------------------------------------------
+    def test_susu_map_column_and_its_two_legend_rows_are_scoped_chrome(self):
+        """Only the map column uses the dedicated kind; ``match`` stays global.
+
+        The toolbar row is ordinary chrome: its title is a ``label`` badge and
+        its six controls are ``toolbar_button``. None of them may pick up the
+        scoped kind, so the toolbar keeps the surfaces it had before.
+        """
+        picker = self.build_picker()
+        chrome = (picker._map_panel, picker._map_heading,
+                  picker.legend_frame, picker.legend_hint, picker.legend_high)
+        for widget in chrome:
+            self.assertEqual(self.paints[widget], susu_ui.MAP_CHROME_KIND, widget)
+        self.assertEqual(susu_ui.MAP_CHROME_KIND, 'map_chrome')
+        self.assertEqual(picker._map_panel.options.get('padding'), 0)
+        toolbar_kinds = {self.paints[widget] for widget in self.widgets
+                         if widget in self.paints and widget.master is picker.toolbar_frame}
+        self.assertEqual(toolbar_kinds, {'label', 'toolbar_button'})
+        self.assertNotIn(susu_ui.MAP_CHROME_KIND, toolbar_kinds)
+        self.assertEqual(self.paints[picker.toolbar_frame], 'match')
+
+    def test_susu_other_kinds_keep_their_own_fills(self):
+        """Only the map column changed; every other surface keeps its kind."""
+        picker = self.build_picker()
+        self.assertEqual(self.paints[picker.footer_label], 'label')
+        self.assertEqual(self.paints[picker.area_menu.master], 'field')
+        self.assertEqual(self.paints[picker.toolbar_frame], 'match')
+        self.assertEqual(self.paints[picker.navigate_button], 'button')
+        self.assertEqual(self.paints[picker.hide_button], 'checkbutton')
+        self.assertNotIn('transparent', {kind for kind in self.paints.values()})
+
     def test_compact_moves_only_the_legacy_header_actions_container(self):
-        planner = self.legacy()
+        # 真实 build()：只有真控件才有 `.master`，`legacy()` 的 Mock 没有。
+        planner = self.build_planner()
         planner._relayout('compact')
         kwargs = planner.header_actions_frame.grid_configure.call_args.kwargs
         assert (kwargs['row'], kwargs['column'], kwargs['columnspan']) == (1, 0, 2)
         assert kwargs['sticky'] == 'ew'
-        for button in planner._header_actions:       # 按钮自身不被逐个移动
-            button.grid_configure.assert_not_called()
+        # 6 项落在 3 列：前 3 项仍在 row 0，后 3 项折到 row 1（既有按钮重排，不是换父控件）。
+        rows = [button.grid_configure.call_args.kwargs['row']
+                for button in planner._header_actions]
+        assert rows == [0, 0, 0, 1, 1, 1]
+        columns = [button.grid_configure.call_args.kwargs['column']
+                   for button in planner._header_actions]
+        assert len(columns) == len(set(columns))     # 同列互斥，折行不重叠
+        for button in planner._header_actions:       # 折行不是隐藏、也不是换父控件
+            assert button.master is planner.header_actions_frame
+            button.grid_remove.assert_not_called()
 
-    def test_build_puts_the_four_header_buttons_inside_one_container(self):
+    def test_build_puts_the_six_header_buttons_inside_one_container(self):
         """真实 App.build()：只替换控件构造器与外部协作者，不创建 Tk。"""
         planner = self.build_planner()
         frame = planner.header_actions_frame
-        assert len(planner._header_actions) == 4
+        assert len(planner._header_actions) == 6
         assert all(button.master is frame for button in planner._header_actions)
         assert (frame.grid.call_args.kwargs['row'],
                 frame.grid.call_args.kwargs['column']) == (0, 1)
@@ -49,8 +143,10 @@ class _ReflowCases(PickerCase, LegacyCase, HubCase):
         planner._relayout('wide')
         wide = frame.grid_configure.call_args.kwargs
         assert (wide['row'], wide['column']) == (0, 1)
-        for button in planner._header_actions:       # 四个按钮始终不被单独重排
-            button.grid_configure.assert_not_called()
+        # 重排重建了位置：六个按钮回到单行，但都还是同一个容器里的同一批控件。
+        assert [button.grid_configure.call_args.kwargs['row']
+                for button in planner._header_actions] == [0] * 6
+        assert all(button.master is frame for button in planner._header_actions)
 
     def test_reflow_never_switches_the_paned_orientation(self):
         planner = self.legacy()
@@ -278,8 +374,8 @@ class _ReflowCases(PickerCase, LegacyCase, HubCase):
         planner = self.build_planner()
         columns = {button.options['text']: button.grid.call_args.kwargs['column']
                    for button in planner._header_actions}
-        assert columns == {'设置': 3, '导出 ZIP': 2, '导入 ZIP': 1,
-                           '素素地图 · 查找资源': 0}
+        assert columns == {'设置': 5, '导出探索进度': 4, '导入探索进度': 3,
+                           '导出 ZIP': 2, '导入 ZIP': 1, '素素地图 · 查找资源': 0}
         assert [button.options['text'] for button in planner._header_actions][0] == '设置'
 
     def test_wide_picker_canvas_gets_its_own_size(self):
@@ -582,4 +678,156 @@ class _ReflowCases(PickerCase, LegacyCase, HubCase):
 
 
 class PlannerReflow(_ReflowCases, unittest.TestCase):
+    pass
+
+
+class _PlannerHeaderExplorationCases(LegacyCase):
+    """Image 3: 导入/导出探索进度 in the legacy header row.
+
+    Order authority: the picker toolbar puts ``导入探索进度`` before
+    ``导出探索进度``; the header must match that pairing while keeping every
+    other header control in its current left-to-right sequence.
+    """
+
+    #: Visual order, re-derived from the existing grid contract (column =
+    #: ``len(actions) - 1 - index``): exploration import/export go between the
+    #: ZIP export and the rightmost 设置 button, and the rightmost stays at the
+    #: highest column so its position is unchanged.
+    ORDER = ('素素地图 · 查找资源', '导入 ZIP', '导出 ZIP',
+             '导入探索进度', '导出探索进度', '设置')
+    #: name → (header label, header attribute, sidebar attribute)
+    CONTROL = {
+        'import_exploration': ('导入探索进度', 'import_exploration_header_button',
+                               'import_exploration_button'),
+        'export_exploration': ('导出探索进度', 'export_exploration_header_button',
+                               'export_exploration_button'),
+    }
+
+    def header_columns(self, planner):
+        return {button.options['text']: button.grid.call_args.kwargs['column']
+                for button in planner._header_actions}
+
+    def header_control(self, planner, title):
+        found = [button for button in planner._header_actions
+                 if button.options['text'] == title]
+        self.assertEqual(len(found), 1, title)
+        return found[0]
+
+    def test_header_holds_six_actions_with_exploration_between_zip_and_settings(self):
+        planner = self.build_planner()
+        frame = planner.header_actions_frame
+        self.assertEqual(len(planner._header_actions), 6)
+        self.assertTrue(all(button.master is frame for button in planner._header_actions))
+        columns = self.header_columns(planner)
+        self.assertEqual(sorted(columns, key=columns.get), list(self.ORDER))
+        # 右侧设置按钮位置不变：仍是容器内最高列。
+        self.assertEqual(columns['设置'], max(columns.values()))
+        # 与 Picker 工具栏一致：导入探索进度 在 导出探索进度 之前。
+        self.assertLess(columns['导入探索进度'], columns['导出探索进度'])
+        # 顶栏仍只用一个容器，且 compact 时整块下移。
+        self.assertEqual((frame.grid.call_args.kwargs['row'],
+                          frame.grid.call_args.kwargs['column']), (0, 1))
+
+    def test_header_exploration_buttons_bind_the_app_methods_with_window_ownership(self):
+        import functools
+
+        planner = self.build_planner()
+        for action_id, (label, attribute, _sidebar) in self.CONTROL.items():
+            with self.subTest(action=action_id):
+                button = self.header_control(planner, label)
+                self.assertIs(getattr(planner, attribute), button)   # 独立的顶栏引用
+                # 对话框归属本窗口：绑的是以 root 为 parent 的 partial，而不是裸方法
+                # （裸方法会回落到 _dialog_parent）。不比较 Mock 的身份。
+                command = button.options['command']
+                self.assertIsInstance(command, functools.partial)
+                # 绑定方法每次取值都是新对象：按相等性比较，不按同一性。
+                self.assertEqual(command.func, getattr(planner, action_id))
+                self.assertEqual(command.args, ())
+                self.assertEqual(command.keywords, {'parent': planner.root})
+
+    def test_sidebar_equivalents_are_preserved_and_share_the_same_handlers(self):
+        planner = self.build_planner()
+        # 侧栏行保留原属性名，且仍直接绑 App 的同一方法（绑定方法比较相等性）。
+        self.assertEqual(planner.import_exploration_button.options['command'],
+                         planner.import_exploration)
+        self.assertEqual(planner.export_exploration_button.options['command'],
+                         planner.export_exploration)
+        # 顶栏使用独立引用：不覆盖侧栏属性，侧栏按钮也没有被搬进顶栏容器。
+        for _action_id, (label, attribute, sidebar) in self.CONTROL.items():
+            header = getattr(planner, attribute)
+            self.assertIsNot(header, getattr(planner, sidebar))
+            self.assertIs(header.master, planner.header_actions_frame)
+            self.assertIsNot(getattr(planner, sidebar).master,
+                             planner.header_actions_frame)
+        # 创建顺序（_header_actions）仍是「设置」在前，视觉列号由列号反写决定。
+        self.assertEqual([button.options['text'] for button in planner._header_actions],
+                         ['设置', '导出探索进度', '导入探索进度', '导出 ZIP', '导入 ZIP',
+                          '素素地图 · 查找资源'])
+
+    def test_compact_wraps_six_header_actions_without_clipping_or_overlap(self):
+        from headless_fixtures import CELL_PX, requested_cells
+
+        planner = self.build_planner(width=960)                  # 真实 build() → compact
+        self.assertEqual(planner._breakpoint, 'compact')
+        frame = planner.header_actions_frame
+        # 不被截断：标签逐字、不换行；紧凑档不得把标签的 -width 改小（改小 = 截断）。
+        widths = []
+        for button in planner._header_actions:
+            with self.subTest(label=button.options['text']):
+                self.assertNotIn('\n', button.options['text'])
+                shrunken = [call.kwargs['width'] for call in button.configure.call_args_list
+                            if 'width' in call.kwargs and call.kwargs['width'] < 0]
+                self.assertEqual(shrunken, [], 'compact must not shrink a header label')
+                widths.append(requested_cells(button) * CELL_PX)
+        # 折行判据：六项自然宽度之和超过 compact 一行可用宽度（窗口 960 逻辑宽，
+        # 扣掉侧栏与每项内边距），所以六项不可能同处一行而不被截断。
+        budget = 960 - susu_ui.SIDEBAR['compact'] - len(widths) * 2 * CELL_PX
+        self.assertGreater(sum(widths), budget,
+                           'six verbatim labels cannot share one compact row')
+        # 紧凑 3x2：前 3 项（index 0..2，即设置/导出探索/导入探索）留在首行，
+        # 后 3 项折到第二行；六项列号彼此唯一，因此不会重叠。
+        rows = [button.grid_configure.call_args.kwargs['row']
+                for button in planner._header_actions]
+        self.assertEqual(rows, [0, 0, 0, 1, 1, 1])
+        columns = [button.grid_configure.call_args.kwargs['column']
+                   for button in planner._header_actions]
+        self.assertEqual(len(columns), len(set(columns)))
+        self.assertEqual(frame.grid_configure.call_args.kwargs['sticky'], 'ew')
+        self.assertEqual(frame.grid_configure.call_args.kwargs['columnspan'], 2)
+        # 六项仍在一个容器里，折行不是隐藏、也不是换父控件。
+        for button in planner._header_actions:
+            self.assertIs(button.master, frame)
+            button.grid_remove.assert_not_called()
+
+    def test_regular_and_wide_keep_the_header_on_one_row_without_rebuilding(self):
+        for width, level in ((1160, 'regular'), (1680, 'wide')):
+            with self.subTest(width=width):
+                planner = self.build_planner(width=width)
+                self.assertEqual(planner._breakpoint, level)
+                frame = planner.header_actions_frame
+                before = tuple(planner._header_actions)
+                # regular/wide：重排后仍是单行，列号与构造期一致。
+                for level_ in ('compact', 'regular', 'wide'):
+                    planner._relayout(level_)
+                self.assertEqual(tuple(planner._header_actions), before)   # 不重建
+                self.assertEqual(frame.grid_configure.call_args.kwargs['row'], 0)
+                self.assertEqual(frame.grid_configure.call_args.kwargs['column'], 1)
+                self.assertEqual([button.grid_configure.call_args.kwargs['row']
+                                  for button in planner._header_actions], [0] * 6)
+                self.assertEqual([button.grid.call_args.kwargs['column']
+                                  for button in planner._header_actions],
+                                 [5, 4, 3, 2, 1, 0])                       # 位置不变
+
+    def test_header_exploration_buttons_sit_in_the_header_only(self):
+        planner = self.build_planner()
+        self.assertNotIn(planner.import_exploration_header_button, planner.route_buttons)
+        self.assertNotIn(planner.export_exploration_header_button, planner.route_buttons)
+        for button in (planner.import_exploration_header_button,
+                       planner.export_exploration_header_button):
+            self.assertIs(button.master, planner.header_actions_frame)
+            self.assertNotIn(button, planner._toolbar_controls)     # 不在 map 工具栏里
+        self.assertEqual(len(planner.route_buttons), len(set(planner.route_buttons)))
+
+
+class PlannerHeaderExploration(_PlannerHeaderExplorationCases, unittest.TestCase):
     pass

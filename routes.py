@@ -261,13 +261,24 @@ class Library:
         manifest = _encoded({'version': 2, 'route': shared})
         _require(total + len(manifest) <= MAX_TOTAL, '分享包解压后总大小超限')
         path = Path(path)
-        with tempfile.TemporaryDirectory(dir=path.parent) as stage:
-            temp = Path(stage) / 'package'
+        # Create the temporary package directly in the target folder so it inherits that
+        # folder's access rules; a nested staging directory keeps its own private ones.
+        handle, name = tempfile.mkstemp(dir=path.parent, prefix='.route-', suffix='.zip')
+        os.close(handle)
+        temp = Path(name)
+        try:
             with zipfile.ZipFile(temp, 'w') as archive:
                 archive.writestr('manifest.json', manifest, compress_type=zipfile.ZIP_DEFLATED)
                 for name, data in files.items():
                     archive.writestr(name, data)
+            # The archive is closed above, so Windows can replace the target in one step.
             os.replace(temp, path)
+        except BaseException:
+            try:
+                os.unlink(temp)
+            except OSError:
+                pass
+            raise
 
     def _inspect(self, path):
         with Path(path).open('rb') as stream:

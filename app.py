@@ -49,6 +49,9 @@ HEADER_ACTIONS_GRID = {
 }
 #: Logical toolbar cells per row: compact folds the five controls into two rows.
 TOOLBAR_COLUMNS = {'compact': 3, 'regular': 5, 'wide': 5}
+#: Header actions per row: compact folds the six header controls into a 3x2
+#: block; regular and wide keep them on the single first line.
+HEADER_ACTION_COLUMNS = {'compact': 3, 'regular': 6, 'wide': 6}
 #: The status label is the only widget that may wrap; it keeps its own budget.
 STATUS_WRAPLENGTH = {'compact': 620, 'regular': 790, 'wide': 900}
 MAP_CANVAS = {'compact': (480, 360), 'regular': (540, 420), 'wide': (720, 520)}
@@ -141,7 +144,10 @@ class App:
 
     def build(self):
         manager = theme_manager(self.root)
-        glass = HomeGlass(self.root, ASSETS)
+        # The original planner stretches its artwork to the full client so a
+        # horizontal or vertical resize never leaves a bare strip; Hub and SuSu
+        # keep the default contain framing.
+        glass = HomeGlass(self.root, ASSETS, stretch=True)
         surface = partial(planner_surface, glass)   # 等价于 lambda parent: planner_surface(glass, parent)
         self.route_buttons = []
 
@@ -161,25 +167,40 @@ class App:
         backdrop.pack(fill='both', expand=True)
         header = planner_surface(glass, backdrop, padding=10)
         header.pack(fill='x', pady=(0, 8))
-        # 标题区列 0、动作区列 1：只有这个容器在 compact 时整体下移一行，
-        # 四个按钮在容器内始终保持各自的行列（不逐个 grid_configure）。
+        # 标题区列 0、动作区列 1：compact 时整块下移一行，六个按钮在容器内
+        # 由 `_apply_header_action_layout` 重排成 3x2（不重建、不换父控件）。
         header.columnconfigure(0, weight=1)
         label(header, text='星原  /  探索导航', font=('Microsoft YaHei UI', 16, 'bold')).grid(
             row=0, column=0, sticky='w', padx=5)
-        # 单一 ttk.Frame 容器：compact 时整块下移一行，四个按钮在容器内行列不变。
+        # 单一 ttk.Frame 容器：compact 时整块下移一行并在容器内折行。
         # 容器本身登记到 glass，按钮的父控件仍是已上色的 match 表面。
         self.header_actions_frame = ttk.Frame(header)
         glass.add(self.header_actions_frame, 'match')
         self.header_actions_frame.grid(**HEADER_ACTIONS_GRID['regular'])
         self._header_actions = []
-        actions = [('设置', self.configure), ('导出 ZIP', self.export), ('导入 ZIP', self.import_route),
-                   ('素素地图 · 查找资源', self.search_catalog)]
-        for index, (title, action) in enumerate(actions):
+        # 视觉顺序（列号 = len(actions) - 1 - index 反写）：
+        #   查找资源 → 导入 ZIP → 导出 ZIP → 导入探索进度 → 导出探索进度 → 设置
+        # 探索两项与 Picker 工具栏同序；「设置」仍是最高列，位置不变。
+        # 顶栏回调显式带 parent=self.root，不依赖 _dialog_parent() 的回落；
+        # 侧栏的 export_exploration_button / import_exploration_button 保持原样，
+        # 顶栏用独立引用，两个表面共享同一 App handler，不产生状态分叉。
+        actions = [('设置', self.configure, None),
+                   ('导出探索进度',
+                    partial(self.export_exploration, parent=self.root),
+                    'export_exploration_header_button'),
+                   ('导入探索进度',
+                    partial(self.import_exploration, parent=self.root),
+                    'import_exploration_header_button'),
+                   ('导出 ZIP', self.export, None), ('导入 ZIP', self.import_route, None),
+                   ('素素地图 · 查找资源', self.search_catalog, None)]
+        for index, (title, action, header_ref) in enumerate(actions):
             control = button(self.header_actions_frame, kind='toolbar_button',
                              needs_route=action == self.export, text=title, command=action)
             # 原顶栏是 `pack(side='right')`：设置在最右、查找资源在最左。容器内
             # 用递增列号，所以列号要反过来写，创建顺序（_header_actions）不变。
             control.grid(row=0, column=len(actions) - 1 - index, padx=3, sticky='e')
+            if header_ref is not None:
+                setattr(self, header_ref, control)
             self._header_actions.append(control)
 
         status = planner_surface(glass, backdrop, padding=(10, 5))
@@ -349,6 +370,7 @@ class App:
         if frame is not None:
             # 三档都写死容器自己的行列：拉宽窗口后按钮区回到首行首列。
             frame.grid_configure(**HEADER_ACTIONS_GRID[level])
+            self._apply_header_action_layout(level)
         self._apply_toolbar_layout(level)
         main = getattr(self, 'main', None)
         if main is not None:
@@ -414,6 +436,25 @@ class App:
         self._reflow_job = None
         self._reflow_level = None
         self._relayout(level)
+
+    def _apply_header_action_layout(self, level=None):
+        """Fold the six header actions into a 3x2 block when space is tight.
+
+        The controls are never hidden, re-created or re-parented: compact only
+        re-grids the buttons that already exist, three per row, while regular
+        and wide put the same buttons back on the single first line with the
+        columns they were built with. Every button therefore keeps its text,
+        its command and its container at every breakpoint.
+        """
+        level = level if level in HEADER_ACTION_COLUMNS else 'regular'
+        columns = HEADER_ACTION_COLUMNS[level]
+        actions = getattr(self, '_header_actions', None)
+        if not actions:
+            return
+        for index, control in enumerate(actions):
+            control.grid_configure(row=index // columns,
+                                   column=len(actions) - 1 - index,
+                                   padx=3, sticky='e')
 
     def _home_action_row(self, parent, surface, button, *, after):
         row = surface(parent)

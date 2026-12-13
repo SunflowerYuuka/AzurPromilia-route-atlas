@@ -272,7 +272,22 @@ class LaunchHub(tk.Toplevel):
         self._relayout(level)
 
     def _build(self):
-        header = planner_surface(self.glass, self, padding=self._px(HEADER_PADDING))
+        # The window itself must stay paintable edge to edge: one registered
+        # container packs over the whole client area and the three blocks are
+        # gridded onto it. Growth in either direction then lands on that
+        # container's own pixels instead of exposing bare palette paper, and no
+        # individual control is stretched to absorb the spare space.
+        self.shell = planner_surface(self.glass, self, 'backdrop')
+        self.shell.pack(fill='both', expand=True)
+        # Horizontal weight belongs to the single layout column here, not to the
+        # Toplevel: the column keeps its own min/max and the blocks below stay
+        # left-aligned against it instead of being re-margined per breakpoint.
+        self.shell.columnconfigure(0, weight=1)
+        for row in range(3):
+            self.shell.rowconfigure(row, weight=0)     # spare height stays painted
+
+        header = planner_surface(self.glass, self.shell,
+                                 padding=self._px(HEADER_PADDING))
         header.grid(row=0, column=0, sticky='ew')
         header.columnconfigure(0, weight=1)
         title = ttk.Label(header, text=TITLE, font=('Microsoft YaHei UI', 16, 'bold'))
@@ -283,7 +298,7 @@ class LaunchHub(tk.Toplevel):
             self.subtitle.grid(row=1, column=0, sticky='w')
         self.glass.add(self.subtitle, 'label')
 
-        self.buttons_frame = ttk.Frame(self)
+        self.buttons_frame = ttk.Frame(self.shell)
         self.buttons_frame.grid(row=1, column=0, sticky='ew',
                                 padx=self._px(BUTTONS_INSET[0]),
                                 pady=(self._px(BUTTONS_INSET[1]), 0))
@@ -309,7 +324,8 @@ class LaunchHub(tk.Toplevel):
                 self.buttons[action.id] = button
                 self.glass.add(button, 'button')
 
-        footer = planner_surface(self.glass, self, padding=self._px(FOOTER_PADDING))
+        footer = planner_surface(self.glass, self.shell,
+                                 padding=self._px(FOOTER_PADDING))
         footer.grid(row=2, column=0, sticky='ew', pady=(self._px(ROW_GAP), 0))
         footer.columnconfigure(0, weight=1)
         self.footer_status = ttk.Label(footer, text='', style='Muted.TLabel',

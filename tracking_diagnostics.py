@@ -12,7 +12,7 @@ import threading
 import time
 import uuid
 
-DIAGNOSTIC_VERSION = '1.0.0'
+DIAGNOSTIC_VERSION = '1.0.1'
 CAPTURE_MODES = frozenset({'fixed', 'foreground_compat'})
 EXPERIMENT_KEYS = ('experimental_coarse', 'experimental_recovery')
 SESSION_FOLDER_PREFIX = 'diagnostics/session-'

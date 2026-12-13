@@ -1,5 +1,6 @@
 """Headless fixture base and widget factories. Never creates a Tk interpreter."""
 import _tkinter
+import unicodedata
 from contextlib import ExitStack
 from dataclasses import replace
 from unittest.mock import Mock, patch
@@ -62,12 +63,47 @@ class Widget(Mock):
         return Mock(**kwargs)
 
 
+#: Device pixels per character cell. A CJK glyph occupies two cells, so a
+#: ten-character CJK label is twenty cells. Tests derive expectations from
+#: `requested_cells` and this constant, so the numbers are written once.
+CELL_PX = 10
+
+
+def _glyph_cells(text) -> int:
+    """Cells the given text needs when drawn with a CJK-capable UI font."""
+    return sum(2 if unicodedata.east_asian_width(char) in ('W', 'F', 'A') else 1
+               for char in str(text))
+
+
+def requested_cells(widget) -> int:
+    """Cells a native text widget would ask for, from its current options.
+
+    Mirrors Tk: ``-width`` is expressed in font cells and ``0`` means "ask for
+    exactly the natural text width". ``-text`` wins over ``-textvariable``.
+    """
+    text = widget.options.get('text')
+    if text is None:
+        text = str(widget.options.get('textvariable') or '')
+    declared = widget.options.get('width')
+    natural = _glyph_cells(text)
+    return int(declared) if declared else natural
+
+
+def requested_width(widget) -> int:
+    """Natural *or* declared label width in real pixels, for clipping checks."""
+    return requested_cells(widget) * CELL_PX
+
+
 class RecordingWidget(Widget):
     """Widget whose `configure` keeps `options` current instead of going stale.
 
     按钮与标签的文本会随状态/主题变化；用 `options` 快照而不是 Mock 调用记录，
     才能断言「下排第 2 项仍然是逐字标签」「页脚仍然是注入版本」。其余几何方法
     `grid`/`grid_configure`/`state`/`focus_set` 仍是 Mock，可断言调用。
+
+    ``winfo_reqwidth`` 是**确定值**而不是 Mock：它按当前 ``text``/``width`` 算出
+    一个可测量的请求宽度，字形宽度来自 `_glyph_cells`，因此数字断言不会与
+    被测控件自证。
     """
 
     def __init__(self, kind=None, parent=None, **options):
@@ -78,6 +114,12 @@ class RecordingWidget(Widget):
         self.options.update(options)
         self.configure_calls.append(options)
         return None
+
+    def cget(self, key):
+        return self.options.get(key)
+
+    def winfo_reqwidth(self):
+        return requested_width(self)
 
 
 class FakeVar:
@@ -133,6 +175,18 @@ class HeadlessCase:
             if bound is widget:
                 return callback
         raise AssertionError('no theme callback bound to %r' % (widget,))
+
+    def glass_factory(self, module):
+        """Replace ``module.HomeGlass`` and record how it was constructed.
+
+        Returns the constructor mock: production modules must never carry a
+        test-only registry, so the recorder lives here. Every call still
+        returns ``self.glass``, exactly like ``return_value=self.glass``.
+        """
+        self.glass_constructor = Mock(return_value=self.glass)
+        self.stack.enter_context(
+            patch.object(module, 'HomeGlass', self.glass_constructor))
+        return self.glass_constructor
 
     def factories(self, module, names, *, base=Widget):
         widgets = self.widgets
@@ -220,7 +274,7 @@ class HubCase(HeadlessCase):
             patch.object(launch_hub.tk.Toplevel, 'winfo_screenheight', return_value=screen[1]))
         self.stack.enter_context(
             patch.object(launch_hub.tk.Toplevel, 'winfo_fpixels', return_value=96))
-        self.stack.enter_context(patch.object(launch_hub, 'HomeGlass', return_value=self.glass))
+        self.glass_factory(launch_hub)
         self.stack.enter_context(
             patch.object(launch_hub, 'theme_manager', return_value=self.manager))
         metrics = metrics_for_screen(*screen, scale=scale)
@@ -423,7 +477,7 @@ class LegacyCase(HeadlessCase):
         self.stack.enter_context(patch.object(app.tk, 'BooleanVar', FakeVar))
         self.stack.enter_context(patch.object(app, 'RouteModeControl'))
         self.stack.enter_context(patch.object(susu_ui, 'RouteModeControl'))
-        self.stack.enter_context(patch.object(app, 'HomeGlass', return_value=self.glass))
+        self.glass_factory(app)
         self.stack.enter_context(patch.object(app, 'theme_manager', return_value=self.manager))
         self.stack.enter_context(patch.object(app, 'planner_surface'))
         self.stack.enter_context(patch.object(app, 'Image'))
@@ -466,7 +520,7 @@ class PickerCase(HeadlessCase):
         self.stack.enter_context(patch.object(susu_ui, 'RouteModeControl'))
         self.stack.enter_context(patch.object(susu_ui, 'MarkerRenderer'))
         self.stack.enter_context(patch.object(susu_ui._Picker, '_switch'))
-        self.stack.enter_context(patch.object(susu_ui, 'HomeGlass', return_value=self.glass))
+        self.glass_factory(susu_ui)
         self.stack.enter_context(
             patch.object(susu_ui, 'theme_manager', return_value=self.manager))
         area = {'id': 'area-1', 'name': '区域一', 'version': '1', 'width': 100,

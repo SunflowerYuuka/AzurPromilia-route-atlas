@@ -40,8 +40,17 @@ def root_manager(root):
 
 
 def pixels(glass, slot, state=('normal',)):
+    """PPM pixels of one surface slot; `slot` is absolute for this glass.
+
+    Several glasses in one test share the stubbed Tk root, so their
+    `AzurHome0` prefixes collide. A registry entry is therefore only accepted
+    when it belongs to this glass' own slot order.
+    """
     registry = glass.root._root()._azur_glass_images
-    photo = registry[f'{glass.prefix}_{slot}'][state]
+    key = f'{glass.prefix}_{slot}'
+    if key not in registry:
+        raise AssertionError(f'glass {glass.prefix!r} has no surface slot {slot}')
+    photo = registry[key][state]
     with Image.open(BytesIO(photo.configure.call_args.kwargs['data'])) as im:
         return im.copy()
 
@@ -54,6 +63,8 @@ class RoundSurfaceTests(unittest.TestCase):
 
     def owner(self, asset_root):
         root = widget(None, 'Tk', 100, 200, 150, 100)
+        # Several glasses in one test must not share one stubbed Tcl root's
+        # `AzurHome0` slot registry, or `pixels()` would read a sibling's images.
         root._root.return_value = SimpleNamespace()
         return theme.HomeGlass(root, asset_root), root
 
@@ -228,6 +239,111 @@ class RoundSurfaceTests(unittest.TestCase):
                 for pixel in (badge.getpixel((15, 12)), badge.getpixel((44, 12))):
                     assert contrast(pixel, text) >= 4.5
 
+    def test_window_art_under_a_native_frame_keeps_panel_corners_on_the_native_fill(self):
+        """Only ``map_chrome`` samples the art; every other kind keeps its fill.
+
+        The map column is an unregistered native ``Frame``. The dedicated
+        ``map_chrome`` kind looks through it to the window artwork, while a
+        panel keeps its rounded corner on the native ancestor's fill and its
+        centre on the panel tint, and an ordinary ``match`` frame still answers
+        that native fill. A blanket "translucent means raw art" branch would
+        stamp artwork over the corner too, so the corner is the discriminator.
+        """
+        glass, root = self.owner(Path('missing-art-directory'))
+        art = Image.new('RGB', (150, 100))
+        art.putdata([(x, y, (7*x + 11*y) % 256) for y in range(100) for x in range(150)])
+        glass.art, glass.art_id = art, 'a'
+        native = widget(root, 'Frame', 100, 200, 150, 100, background='#fbfbfb')
+        panel = widget(native, 'TFrame', 110, 210, 60, 50)
+        chrome = widget(native, 'TFrame', 110, 210, 30, 16)
+        plain = widget(native, 'TFrame', 110, 230, 30, 16)
+        glass.add(panel, 'panel')
+        glass.add(chrome, 'map_chrome')
+        glass.add(plain, 'match')
+        glass.paint()
+        face = pixels(glass, 0)
+        self.assertEqual(face.getpixel((0, 0)), ImageColor.getrgb('#fbfbfb'),
+                         'panel corner keeps the native fill, not the art')
+        self.assertNotEqual(face.getpixel((0, 0)), art.getpixel((10, 10)))
+        self.assertNotEqual(face.getpixel((30, 25)), face.getpixel((0, 0)),
+                            'panel centre keeps its own tint')
+        self.assertEqual(pixels(glass, 1).getpixel((0, 0)), art.getpixel((10, 10)),
+                         'map_chrome shows the artwork through the native column')
+        self.assertEqual(pixels(glass, 2).getpixel((0, 0)), ImageColor.getrgb('#fbfbfb'),
+                         'plain match keeps the native fill and never shows the art')
+
+    def test_map_chrome_label_paints_raw_art_and_takes_ink_measured_on_that_tile(self):
+        """A ``map_chrome`` ``TLabel`` keeps the background and gets readable ink.
+
+        The dedicated kind must (a) paint the raw artwork under the text with no
+        badge and no inset — the background pixels are the art, unchanged — and
+        (b) update its ``foreground`` from the tile actually rendered, not from
+        the 85%-tinted badge estimate.
+        """
+        glass, root = self.owner(Path('missing-art-directory'))
+        art = Image.new('RGB', (150, 100))
+        art.putdata([(x, y, (7*x + 11*y) % 256) for y in range(100) for x in range(150)])
+        glass.art, glass.art_id = art, 'a'
+        label = widget(root, 'TLabel', 110, 210, 60, 24, style='Muted.TLabel')
+        glass.add(label, 'map_chrome')
+        glass.paint()
+        face = pixels(glass, 0)
+        self.assertEqual(face.getpixel((0, 0)), art.getpixel((10, 10)))
+        self.assertEqual(face.getpixel((59, 23)), art.getpixel((69, 33)))
+        self.assertEqual(face.tobytes(), art.crop((10, 10, 70, 34)).tobytes(),
+                         'background pixels are the raw art, not a tint')
+        surface = glass.surfaces[0]
+        self.assertIsNotNone(surface.ink, 'the exact tile must publish its ink')
+        updates = [call.kwargs['foreground'] for call in glass.style.configure.call_args_list
+                   if call.args and call.args[0] == surface.style]
+        self.assertEqual(updates[-1], surface.ink)
+        self.assertEqual(glass.style.configure.call_args_list[-1].kwargs.get('padding'), 0)
+        for pixel in (face.getpixel((15, 12)), face.getpixel((44, 12))):
+            self.assertGreaterEqual(contrast(pixel, surface.ink), 4.5)
+
+    def test_map_chrome_ink_matches_the_tile_it_is_measured_on(self):
+        """Each tile gets readable ink, and opposite tiles do not share one.
+
+        A fresh glass per subTest: the backdrop cache is keyed by
+        ``(theme, size)``, so reusing one glass while swapping ``art`` under an
+        unchanged key would repaint the first tile only. No palette value is
+        hardcoded: the assertion is that the ink the renderer published clears
+        4.5:1 on the face it actually painted, and that a black and a white
+        tile cannot both land on the same ink.
+        """
+        chosen = {}
+        for ground in ('black', 'white', '#435a8c'):
+            with self.subTest(ground=ground):
+                glass, root = self.owner(Path('missing-art-directory'))
+                art = Image.new('RGB', (150, 100), ImageColor.getrgb(ground))
+                glass.art, glass.art_id = art, 'a'
+                label = widget(root, 'TLabel', 110, 210, 60, 24)
+                glass.add(label, 'map_chrome')
+                glass.paint()
+                surface = glass.surfaces[0]
+                face = pixels(glass, 0)
+                # Background pixels are the untouched art of this very tile.
+                self.assertEqual(face.tobytes(), art.crop((10, 10, 70, 34)).tobytes())
+                self.assertIsNotNone(surface.ink, 'the exact tile must publish its ink')
+                for point in ((0, 0), (30, 12), (59, 23)):
+                    self.assertGreaterEqual(contrast(face.getpixel(point), surface.ink), 4.5, point)
+                published = [call.kwargs['foreground'] for call in glass.style.configure.call_args_list
+                             if call.args and call.args[0] == surface.style]
+                self.assertEqual(published[-1], surface.ink)
+                chosen[ground] = surface.ink
+        self.assertNotEqual(chosen['black'], chosen['white'],
+                            'opposite tiles must not share one ink')
+
+    def test_map_chrome_falls_back_to_paper_without_art(self):
+        """``asset_root=None`` windows paint paper under chrome, never stray art."""
+        glass, root = self.owner(None)
+        label = widget(root, 'TLabel', 110, 210, 60, 24, style='Muted.TLabel')
+        glass.add(label, 'map_chrome')
+        glass.paint()
+        face = pixels(glass, 0)
+        self.assertEqual(face.getpixel((0, 0)), ImageColor.getrgb(theme.theme_for('a').paper))
+        self.assertEqual(face.getpixel((59, 23)), ImageColor.getrgb(theme.theme_for('a').paper))
+
     def test_glass_card_corners_over_native_pane_show_paper(self):
         glass, root = self.owner(Path('missing-art-directory'))
         backdrop = widget(root, 'TFrame', 100, 200, 150, 100)
@@ -236,7 +352,7 @@ class RoundSurfaceTests(unittest.TestCase):
         glass.add(backdrop, 'backdrop')
         glass.add(card, 'card')
         glass.paint()
-        assert pixels(glass, 1).getpixel((0, 0)) == (237, 244, 253)
+        assert pixels(glass, 1).getpixel((0, 0)) == ImageColor.getrgb(theme.theme_for('a').paper)
 
 
     def test_native_button_faces_use_transparent_round_arcs_and_inset_focus(self):

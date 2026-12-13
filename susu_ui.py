@@ -32,6 +32,11 @@ SIDEBAR_MAX = 420
 FOOTER_WRAPLENGTH = {'compact': 420, 'regular': 0, 'wide': 0}
 MAP_CANVAS = {'compact': (240, 180), 'regular': (240, 180), 'wide': (320, 240)}
 REFLOW_DEBOUNCE_MS = 120
+#: Dedicated surface kind for the map column's non-interactive chrome: the
+#: heading, the two instruction/legend rows and the frames that group them.
+#: It shows the raw window artwork under bare text with no badge and no
+#: inset; every other surface (including ``match``) keeps its existing fill.
+MAP_CHROME_KIND = 'map_chrome'
 
 
 def clamp_sidebar(width) -> int:
@@ -190,6 +195,16 @@ class _Picker(tk.Toplevel):
             glass.add(control, 'label')
             return control
 
+        def chrome_label(parent, **options):
+            """Non-interactive text that sits on the artwork, not on a badge.
+
+            Only the map column's heading, instructions and legend use this;
+            every other label keeps the planner glass recipe (``label``).
+            """
+            control = ttk.Label(parent, **options)
+            glass.add(control, MAP_CHROME_KIND)
+            return control
+
         panel = planner_surface(glass, self, 'backdrop', padding=(14, 10))
         panel.pack(fill='both', expand=True)
         panel.columnconfigure(0, weight=1)
@@ -213,7 +228,7 @@ class _Picker(tk.Toplevel):
                     on_import_exploration is not None),
                    ('导出探索进度', self._export_exploration, 'export_exploration_button',
                     on_export_exploration is not None),
-                   ('原规划器', on_legacy or self.destroy, 'legacy_button', True),
+                   ('自定义地图规划器', on_legacy or self.destroy, 'legacy_button', True),
                    ('设置', on_settings, None, on_settings is not None)]
         # ``_toolbar_controls`` 记录每列的位置：compact 折行只改 grid 行列，
         # 控件本身、其父容器与 ``invoke()`` 语义都不变（折行不是隐藏或菜单）。
@@ -230,12 +245,18 @@ class _Picker(tk.Toplevel):
         # 重绘调度，tkinter 的 `bind` 在 `add` 为假时会整条替换该序列。
         self.bind('<Configure>', self._on_configure, add='+')
 
-        map_panel = planner_surface(glass, panel, padding=10)
+        # The map column is chrome over the window artwork: it must not stack
+        # another panel fill on top of it. Its own frame is a pass-through
+        # surface with no inset padding, so the art reaches the canvas edge and
+        # only the widgets the user operates (combobox, route controls, map)
+        # carry a surface. The heading below keeps the words, not a badge.
+        map_panel = planner_surface(glass, panel, MAP_CHROME_KIND, padding=0)
         map_panel.grid(row=1, column=0, sticky='nsew', padx=(0, 10))
         self._map_panel = map_panel
-        top = planner_surface(glass, map_panel)
+        top = planner_surface(glass, map_panel, MAP_CHROME_KIND)
         top.pack(fill='x', pady=(0, 8))
-        label(top, text='区域地图', font=('Microsoft YaHei UI', 13, 'bold')).pack(side='left')
+        self._map_heading = chrome_label(top, text='区域地图', font=('Microsoft YaHei UI', 13, 'bold'))
+        self._map_heading.pack(side='left')
         area_field = planner_surface(glass, top, 'field', padding=4)
         area_field.pack(side='right')
         self.area_menu = ttk.Combobox(area_field, style='Home.TCombobox', state='readonly', width=20,
@@ -244,17 +265,19 @@ class _Picker(tk.Toplevel):
         self.area_menu.bind('<<ComboboxSelected>>', self._switch)
         # 图例容器只用 pack（与 map_panel 的布局管理器一致），两行图例在容器内
         # 用 grid：这样 height_guard 可以用 grid_remove() 隐藏它们。
-        self.legend_frame = ttk.Frame(map_panel)
+        self.legend_frame = planner_surface(glass, map_panel, MAP_CHROME_KIND, padding=0)
         self.legend_frame.pack(fill='x', pady=(0, 4))
-        self.legend_hint = label(self.legend_frame, style='Muted.TLabel',
-                                 text='单击添加点　·　左 / 右键拖动　·　滚轮缩放')
+        self.legend_hint = chrome_label(self.legend_frame, style='Muted.TLabel',
+                                        text='单击添加点　·　左 / 右键拖动　·　滚轮缩放')
         self.legend_hint.grid(row=0, column=0, sticky='w')
-        self.legend_high = label(self.legend_frame, text='↑ 高处　 ↓ 低处　 ✓ 已探索　 ① 路线顺序')
+        self.legend_high = chrome_label(self.legend_frame, text='↑ 高处　 ↓ 低处　 ✓ 已探索　 ① 路线顺序')
         self.legend_high.grid(row=1, column=0, sticky='w', pady=(4, 0))
         if self.height_guard:
             self.legend_hint.grid_remove()
             self.legend_high.grid_remove()
-        self.canvas = tk.Canvas(map_panel, width=240, height=180, highlightthickness=0)
+        map_frame = planner_surface(glass, map_panel, padding=8)
+        map_frame.pack(fill='both', expand=True)
+        self.canvas = tk.Canvas(map_frame, width=240, height=180, highlightthickness=0)
         self.canvas.pack(fill='both', expand=True)
 
         def paint_map_surround(t):

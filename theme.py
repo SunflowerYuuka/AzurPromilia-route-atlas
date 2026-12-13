@@ -422,11 +422,19 @@ def cover_path(theme_id, asset_root):
     return Path(asset_root) / 'themes' / filename
 
 
-def home_backdrop(source, size):
-    """Keep all artwork; fill side gaps with matching edge colors."""
+def home_backdrop(source, size, *, stretch=False):
+    """Fit the artwork to ``size``.
+
+    The default keeps the whole image (contain) and fills the side gaps with
+    matching edge colors. ``stretch`` resizes the artwork itself to the full
+    client instead, so a non-matching source keeps real two-dimensional detail
+    at every edge; the planner window opts in, Hub and SuSu keep the default.
+    """
+    width, height = size
+    if stretch and min(width, height) > 0:
+        return source.convert('RGB').resize((width, height), Image.Resampling.LANCZOS)
     x, y, w, h = cover_fit(source.size, size)
     art = source.convert('RGB').resize((w, h), Image.Resampling.LANCZOS)
-    width, height = size
     result = Image.new('RGB', size)
     result.paste(art, (x, y))
     for left, top, right, bottom, edge in (
@@ -481,6 +489,36 @@ def _contrast_ink(text, fallback, fill, alpha):
 @lru_cache(maxsize=32)
 def _glass_label_ink(t, muted):
     return _contrast_ink(t.muted if muted else t.ink, t.ink, _glass_tint(t), _PLANNER_GLASS_ALPHA)
+
+
+def _artwork_ink(tile, t, muted):
+    """Pick text ink for bare artwork, measured on the tile actually shown.
+
+    Unlike ``_glass_label_ink`` this does not assume an 85%-tinted badge: the
+    pixels are the raw art. Each candidate is scored by the number of sampled
+    pixels that clear 4.5:1, then by the worst sampled contrast, so a mostly
+    flat or one-sided artwork gets its palette ink and a high-contrast mosaic
+    still gets the best available single color. No single solid color can
+    clear 4.5:1 over arbitrarily mixed art; this maximizes it per tile.
+    """
+    small = tile.convert('RGB').resize((8, 4), Image.Resampling.BOX)
+    samples = list(small.getdata()) or [(0, 0, 0)]
+    candidates = (t.ink, t.muted if muted else t.ink, t.accent_text,
+                  '#000000', '#ffffff')
+    best, best_score = None, None
+    for color in dict.fromkeys(candidates):
+        ratios = [_contrast_ratio(pixel, color) for pixel in samples]
+        score = (sum(ratio >= 4.5 for ratio in ratios), min(ratios))
+        if best_score is None or score > best_score:
+            best, best_score = color, score
+    return best
+
+
+def _contrast_ratio(rgb, color):
+    a = _luminance(rgb)
+    b = _luminance(ImageColor.getrgb(color))
+    lo, hi = min(a, b), max(a, b)
+    return (hi + .05) / (lo + .05)
 
 
 @lru_cache(maxsize=128)
@@ -545,6 +583,7 @@ class _HomeSurface:
     identity: tuple | None = None
     pixels: Image.Image | None = None
     clip: Image.Image | None = None
+    ink: str | None = None
 
 
 class HomeGlass:
@@ -553,11 +592,15 @@ class HomeGlass:
     Pass ``asset_root=None`` for solid palette surfaces. Use ``match`` for
     layout-only frames and ``checkbutton`` for native checks. Inset rectangular
     native children inside round cards, panels and fields; Tk itself does not
-    clip child windows to a curve.
+    clip child windows to a curve. Use ``map_chrome`` for non-interactive
+    chrome that must leave the theme art uncovered — a map heading,
+    instructions or legend on the artwork: it paints the raw art with no badge
+    and no inset, and its bare label text takes ink measured on that very tile.
     """
-    def __init__(self, root, asset_root):
+    def __init__(self, root, asset_root, *, stretch=False):
         self.root, self.asset_root, self.style = root, asset_root, ttk.Style(root)
         self.translucent = asset_root is not None
+        self.stretch = stretch
         self.surfaces = []
         self.pending = None
         self.closed = False
@@ -628,6 +671,11 @@ class HomeGlass:
             ink = (_glass_label_ink(t, surface.muted) if self.translucent
                    else t.muted if surface.muted else t.ink)
             self.style.configure(surface.style, foreground=ink, padding=(7, 3) if self.translucent else 0)
+        elif surface.kind == 'map_chrome':
+            # Bare text on raw artwork: no badge, no extra inset. The ink is
+            # chosen from the tile actually rendered under this label.
+            self.style.configure(surface.style, padding=0,
+                                 foreground=surface.ink or self.palette.ink)
 
     def schedule(self, *_):
         if not self.closed and self.pending is None:
@@ -713,6 +761,11 @@ class HomeGlass:
             parent = parent.master
         return None, None
 
+    #: Chrome that sits directly on the window artwork: it keeps the art even
+    #: when an unregistered native frame sits between it and the backdrop.
+    #: Every other kind keeps its own fill (panel, card, field, label, button).
+    CHROME_KINDS = ('map_chrome',)
+
     def paint(self):
         self.pending = None
         root, t = self.root, self.palette
@@ -728,7 +781,7 @@ class HomeGlass:
                 except (OSError, ValueError):
                     self.art = None
                 self.art_id = t.id
-            self.backdrop = (home_backdrop(self.art, size) if self.art else
+            self.backdrop = (home_backdrop(self.art, size, stretch=self.stretch) if self.art else
                              Image.new('RGB', size, t.cover if self.translucent else t.paper))
             blurred = self.backdrop.filter(ImageFilter.GaussianBlur(3)) if self.translucent else self.backdrop
             self.frost = Image.blend(blurred, Image.new('RGB', size, t.surface), .83 if self.translucent else 1)
@@ -751,6 +804,12 @@ class HomeGlass:
                 continue
             box = x, y, x+w, y+h
             parent, color = (None, None) if kind == 'backdrop' else self._parent_surface(widget, rendered)
+            chrome = kind in self.CHROME_KINDS and self.translucent
+            if chrome and color is not None:
+                # Artwork chrome keeps the window art even though an
+                # unregistered native ancestor answered a solid fill. Panels,
+                # cards and fields keep that fill (and their rounded corner).
+                parent, color = None, None
             identity = key, box, color, parent.identity if parent else None
             if identity != surface.identity:
                 clip = None
@@ -760,10 +819,10 @@ class HomeGlass:
                     tile = parent.pixels.crop(region)
                     if parent.clip is not None:
                         clip = parent.clip.crop(region)
-                elif color is not None:
-                    tile = Image.new('RGB', (w, h), color)
-                else:
+                elif color is None:
                     tile = self.backdrop.crop(box)
+                else:
+                    tile = Image.new('RGB', (w, h), color)
 
                 if kind in ('button', 'toolbar_button'):
                     for spec, photo in surface.images.items():
@@ -793,6 +852,12 @@ class HomeGlass:
                 # only this widget, without resetting its command or state.
                 widget.configure(style=surface.style)
                 surface.identity, surface.pixels, surface.clip = identity, tile, clip
+                if kind == 'map_chrome' and surface.widget.winfo_class() == 'TLabel':
+                    # Bare text over the art: ink measured on this exact tile.
+                    ink = _artwork_ink(tile, t, surface.muted)
+                    if ink != surface.ink:
+                        surface.ink = ink
+                        self._apply_ink(surface)
             rendered[widget] = surface
 
 

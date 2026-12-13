@@ -64,7 +64,7 @@ class HomeActions(unittest.TestCase):
 
     def test_toolbar_exports_current_area_mixed_order_without_selecting_or_saving(self):
         actions = [self.button(name) for name in ('导入ZIP', '导出ZIP', '导入探索进度',
-                                                 '导出探索进度', '原规划器', '设置')]
+                                                 '导出探索进度', '自定义地图规划器', '设置')]
         for button in actions:
             self.assertTrue(button.winfo_viewable())
             self.assertLess(button.winfo_rooty(), self.w.canvas.winfo_rooty())

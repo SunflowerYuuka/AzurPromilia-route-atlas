@@ -102,7 +102,8 @@ class _HubModelCases(HubCase):
         hub, _ = self.build_hub()
         rows = launch_hub.hub_rows(launch_hub.hub_actions(has_route=True))
         assert len(hub.buttons) == 8
-        assert hub.buttons_frame.master is hub
+        # 两块内容都挂在铺满客户区的 backing 上；容器本身不再是 Toplevel 的直接子控件。
+        assert hub.buttons_frame.master is hub.shell
         for row_name in launch_hub.HUB_ROWS:
             container = getattr(hub, row_name)
             assert container.master is hub.buttons_frame
@@ -286,6 +287,113 @@ class _HubModelCases(HubCase):
         assert guarded.subtitle_visible is False
         plain, _ = self.build_hub(height_guard=False)
         assert plain.subtitle_visible is True
+
+
+class _HubBackingCases(HubCase):
+    """Image 1: the hub window itself is paintable, and only it grows.
+
+    The defect is on ``LaunchHub`` (a ``Toplevel``), not on the original
+    planner: ``_build`` grids header, buttons and footer straight onto it, but
+    nothing makes the window a paintable full-client surface and nobody gives
+    the layout column horizontal weight. Enlarging the window therefore shows
+    more palette paper instead of more artwork.
+    """
+
+    #: Artwork container placed first, gated on its pixel size. ``'backdrop'``
+    #: is the kind the original planner uses for its own window artwork.
+    BACKING_KINDS = ('backdrop', 'panel')
+
+    def backing(self, hub):
+        """Return the full-client artwork container, if the hub registers one.
+
+        Minimal contract: one registered surface whose master is the Toplevel
+        itself. No extra heuristic — a hub that grids its blocks straight onto
+        the window simply has no such child.
+        """
+        matches = [widget for widget in self.widgets
+                   if widget.master is hub and self.paints.get(widget) in self.BACKING_KINDS]
+        self.assertLessEqual(len(matches), 1, 'the hub must paint exactly one backing')
+        return matches[0] if matches else None
+
+    def grid_cells(self, container):
+        return [(call.kwargs.get('row'), call.kwargs.get('column'), call.kwargs.get('columnspan'))
+                for call in container.grid.call_args_list
+                if call.kwargs.get('row') is not None]
+
+    def test_hub_has_one_painted_full_client_backing_container(self):
+        hub, _ = self.build_hub(screen=(1920, 1080))
+        shell = self.backing(hub)
+        self.assertIsNotNone(shell, 'the hub never creates a full-client artwork container')
+        self.assertIs(shell.master, hub)                 # 覆盖整个客户区，不是内层容器
+        # 铺满客户区靠 pack(fill='both', expand=True)，不是 grid 占位。
+        self.assertEqual(shell.pack.call_args.kwargs, {'fill': 'both', 'expand': True})
+        self.assertEqual(shell.grid.call_count, 0)
+        # 横向权重在 backing 的布局列上；纵向富余留给它自己的像素，不拉长控件。
+        weighted = {call.args[0]: call.kwargs.get('weight')
+                    for call in shell.columnconfigure.call_args_list}
+        self.assertTrue(weighted, 'the backing layout column has no horizontal weight')
+        self.assertTrue(all(weight > 0 for weight in weighted.values()), weighted)
+        self.assertTrue(all(call.kwargs.get('weight') == 0
+                            for call in shell.rowconfigure.call_args_list))
+        # 三块内容都挂在 backing 上，并各自在自己的容器里 grid。
+        self.assertIs(hub.buttons_frame.master, shell)
+        for name in ('primary_row', 'transfer_row'):
+            self.assertIs(getattr(hub, name).master, hub.buttons_frame)
+
+    def test_hub_backing_is_the_shared_home_glass_not_a_private_texture(self):
+        """The backing reuses ``HomeGlass``; it must not load its own artwork."""
+        hub, _ = self.build_hub(screen=(1920, 1080))
+        self.assertIsNotNone(self.backing(hub))
+        self.assertEqual(self.glass_constructor.call_count, 1)   # 同一个玻璃层
+        self.assertEqual(self.glass_constructor.call_args.args[0], hub)
+        self.assertEqual(self.glass_constructor.call_args.args[1], launch_hub.ASSETS)
+        # 仍是默认 contain 取景：Spec 只要求「铺满客户区」，没有要求拉伸裁切。
+        self.assertFalse(self.glass_constructor.call_args.kwargs.get('stretch', False))
+        self.assertFalse(any(widget.kind == 'Canvas' for widget in self.widgets))
+
+    def test_enlarging_the_hub_height_paints_instead_of_elongating_controls(self):
+        """Growth belongs to the backing row; controls keep their own height."""
+        hub, _ = self.build_hub(screen=(1920, 1080))
+        self.assertIsNotNone(self.backing(hub))
+        before = {action.id: self.grid_cells(hub.buttons[action.id])
+                  for action in launch_hub.HUB_ACTIONS}
+        hub._relayout('wide')
+        self.assertEqual({action.id: self.grid_cells(hub.buttons[action.id])
+                          for action in launch_hub.HUB_ACTIONS}, before)
+        for button in hub.buttons.values():
+            for call in button.grid_configure.call_args_list:
+                self.assertNotIn('row', call.kwargs)
+                self.assertNotIn('column', call.kwargs)
+            # 按钮不占多余行：纵向富余只能由 backing 吸收，不能把单个控件拉长。
+            self.assertEqual(button.grid.call_args.kwargs.get('rowspan', 1), 1)
+            self.assertEqual(button.grid.call_args.kwargs.get('sticky'), 'ew')
+
+    def test_hub_never_configures_the_toplevel_itself(self):
+        """Weights and repaints live on the backing, never on the Toplevel."""
+        self.build_hub(screen=(1920, 1080))
+        launch_hub.tk.Toplevel.rowconfigure.assert_not_called()
+        launch_hub.tk.Toplevel.columnconfigure.assert_not_called()
+        launch_hub.tk.Toplevel.grid_rowconfigure.assert_not_called()
+        launch_hub.tk.Toplevel.grid_columnconfigure.assert_not_called()
+
+    def test_initial_layout_and_resize_path_share_the_same_backing(self):
+        """No rebuild on resize: the container and the buttons keep identity."""
+        hub, _ = self.build_hub(screen=(1920, 1080))
+        shell = self.backing(hub)
+        buttons = tuple(hub.buttons.values())
+        glass_calls = self.glass.add.call_count
+        hub._relayout('compact')
+        hub._relayout('wide')
+        self.assertIs(self.backing(hub), shell)          # 同一个图形容器
+        self.assertEqual(tuple(hub.buttons.values()), buttons)
+        self.assertEqual(self.glass.add.call_count, glass_calls)
+        self.assertEqual(len(buttons), 8)
+        for action in launch_hub.HUB_ACTIONS:
+            self.assertEqual(hub.buttons[action.id].options['text'], action.label)
+
+
+class HubBacking(_HubBackingCases, unittest.TestCase):
+    pass
 
 
 class _WidthRejectingButton(RecordingWidget):

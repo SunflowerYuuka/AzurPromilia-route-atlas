@@ -149,8 +149,8 @@ def test_build_whitelist_and_version_boundaries():
 
     assert {'launch_hub', 'layout_metrics'} <= set(build.MODULES)
     assert 'capture_target' in build.MODULES
-    assert build.VERSION == '1.0.0'
-    assert tracking_diagnostics.DIAGNOSTIC_VERSION == '1.0.0'
+    assert build.VERSION == '1.0.1'
+    assert tracking_diagnostics.DIAGNOSTIC_VERSION == '1.0.1'
     # 数据/日志格式版本不是产品版本，必须保持原样。
     assert error_log.VERSION == '0.2.6'
     assert error_log._FILENAME == 'errors-v026.json'

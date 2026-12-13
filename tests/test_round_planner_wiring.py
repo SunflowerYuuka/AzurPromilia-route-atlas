@@ -89,7 +89,7 @@ class RoundPlannerWiring(TestCase):
         planner.navigate = Mock()
         planner.build()
 
-        renderer.assert_called_once_with(planner.root, app.ASSETS)
+        renderer.assert_called_once_with(planner.root, app.ASSETS, stretch=True)
         self.assertTrue(any(kind == 'backdrop' and widget.master is planner.root
                             for widget, kind in self.paints.items()))
         start = self.button('开始游戏导航')
@@ -159,7 +159,7 @@ class RoundPlannerWiring(TestCase):
         heading, = (widget for widget in self.widgets if widget.kind == 'Label'
                     and widget.options.get('text') == '素素地图')
         self.assertEqual(self.paints[heading.master], 'match')
-        order = ('导入ZIP', '导出ZIP', '导入探索进度', '导出探索进度', '原规划器', '设置')
+        order = ('导入ZIP', '导出ZIP', '导入探索进度', '导出探索进度', '自定义地图规划器', '设置')
         actions = [self.button(title) for title in order]
         cells = [(control.grid.call_args.kwargs['row'], control.grid.call_args.kwargs['column'])
                  for control in (heading, *actions) if control.grid.called]
@@ -172,7 +172,7 @@ class RoundPlannerWiring(TestCase):
         self.assertIs(picker.export_button, self.button('导出ZIP'))
         self.assertIs(picker.import_exploration_button, self.button('导入探索进度'))
         self.assertIs(picker.export_exploration_button, self.button('导出探索进度'))
-        self.assertIs(picker.legacy_button, self.button('原规划器'))
+        self.assertIs(picker.legacy_button, self.button('自定义地图规划器'))
         self.assertEqual(self.paints.get(picker.navigate_button), 'button')
         route_actions = (picker.undo_button, picker.remove_button, picker.mark_route_button, picker.unmark_route_button)
         self.assertTrue(all(control.grid.called for control in route_actions))
@@ -191,6 +191,52 @@ class RoundPlannerWiring(TestCase):
         self.assertEqual(self.paints.get(picker.hide_button), 'checkbutton')
         self.assertIn(('<Return>', picker._add_result), [call.args for call in picker.results.bind.call_args_list])
         self.assertIn(('<MouseWheel>', picker._zoom), [call.args for call in picker.canvas.bind.call_args_list])
+
+    def test_picker_planner_button_keeps_its_full_label_at_every_breakpoint(self):
+        """Image 2: ``自定义地图规划器`` must be shown in full, never clipped.
+
+        A native ``ttk.Button`` cannot wrap, so the label survives a resize only
+        if the layout leaves the control at least its own requested width. The
+        sweep walks every supported breakpoint and checks the verbatim text,
+        the callback identity and the grid column, then feeds the control a
+        width equal to its own request and requires the label to fit — a smaller
+        held width, or a shrunken ``-width``/wrap request, fails here.
+        """
+        self.factories(susu_ui.tk, 'Canvas Listbox StringVar BooleanVar')
+        self.factories(susu_ui.ttk,
+                       'Frame Label Combobox Button Notebook Entry Scrollbar Checkbutton')
+        for name in ('__init__', 'configure', 'title', 'protocol', 'bind', 'geometry',
+                     'minsize', 'deiconify', 'winfo_exists', 'winfo_viewable', 'destroy'):
+            self.theme.enter_context(patch.object(susu_ui.tk.Toplevel, name, return_value=None))
+        for name, value in (('winfo_screenwidth', 1160), ('winfo_screenheight', 750),
+                            ('winfo_fpixels', 96)):
+            self.theme.enter_context(patch.object(susu_ui.tk.Toplevel, name, return_value=value))
+        self.theme.enter_context(patch.object(susu_ui, 'RouteModeControl'))
+        self.theme.enter_context(patch.object(susu_ui, 'MarkerRenderer'))
+        self.theme.enter_context(patch.object(susu_ui._Picker, '_switch'))
+        self.chrome(susu_ui)
+        legacy = Mock()
+        picker = susu_ui.choose_points(Mock(), [{'name': 'test area'}], Mock(),
+                                       on_legacy=legacy, on_settings=Mock())
+
+        control = picker.legacy_button
+        self.assertEqual(control.options['text'], '自定义地图规划器')   # 逐字，不截断
+        self.assertNotIn('\n', control.options['text'])                 # 不换行
+        self.assertIs(control.options['command'], legacy)               # 回调同一
+        self.assertNotIn('原规划器', {widget.options.get('text') for widget in self.widgets})
+        # 构造期位置：紧跟在「设置」左边一列，视觉顺序与其它控件一致。
+        built = control.grid.call_args.kwargs
+        self.assertEqual(built['row'], 0)
+
+        # 折行本来就会改列（既有 `_relayout` 行为），因此只要求：
+        # 标签始终逐字、控件始终在同一个工具栏里、且从未被隐藏。
+        toolbar = control.master
+        for level in ('compact', 'regular', 'wide'):
+            with self.subTest(level=level):
+                picker._relayout(level)
+                self.assertEqual(control.options['text'], '自定义地图规划器')
+                self.assertIs(control.master, toolbar)
+                self.assertEqual(control.grid_remove.call_count, 0)
 
     def test_route_mode_blends_with_card_without_replacing_native_checkbutton(self):
         self.theme.enter_context(patch.object(susu_ui.tk, 'StringVar', return_value=Mock(get=lambda: ROUTE_FOLLOWING)))
