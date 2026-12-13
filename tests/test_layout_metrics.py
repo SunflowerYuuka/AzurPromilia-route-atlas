@@ -278,14 +278,15 @@ def test_docs_never_claim_compact_button_labels_wrap():
     for text in (readme, new, close):
         assert _compact_button_wrap_claims(text) == []
 
-    # 2) 正断言：三份文档都要写清「单行、不换行、不截断」与「只有页脚换行」。
-    for text in (readme, new, close):
+    # 2) 详细说明保留在更新日志与教程；短首页只做链接和负断言检查。
+    assert '(CHANGELOG.md)' in readme and '(docs/tutorial.md)' in readme
+    for text in (new, close):
         assert '单行' in text
         assert '不换行' in text
         assert '不截断' in text
         assert '只有页脚' in text
-    assert '宽度' in readme and '宽度' in new       # 靠 -width 请求足够宽度
-    assert '间距' in readme and '间距' in new
+    assert '宽度' in new       # 靠 -width 请求足够宽度
+    assert '间距' in new
 
     # 3) 负断言不能空转：旧文案必须被真正判出。
     assert _compact_button_wrap_claims('窄窗口只让标签在按钮内换行。')
