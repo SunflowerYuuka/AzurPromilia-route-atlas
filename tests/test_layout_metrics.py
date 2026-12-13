@@ -165,20 +165,28 @@ def _section(text, heading):
 
 
 def test_docs_mark_1_0_0_unreleased_and_keep_the_last_download_link():
-    """文档写 1.0.0，但不得声称已发布；README 下载入口仍是 v0.2.6.3。"""
+    """1.0.1 已公开发布，1.0.0 仍为未发布；README 下载入口指向 v1.0.1。"""
     changelog = (REPO_ROOT / 'CHANGELOG.md').read_text(encoding='utf-8')
     tutorial = (REPO_ROOT / 'docs' / 'tutorial.md').read_text(encoding='utf-8')
     readme = (REPO_ROOT / 'README.md').read_text(encoding='utf-8')
 
+    # 1.0.0 仍是历史未发布段：标题保留，且不得在该段内宣称已发布或可下载。
     heading = '## 1.0.0（尚未发布）'
     assert changelog.count(heading) == 1
-    new = _section(changelog, heading)          # 只看新增段，历史段落不参与
+    old = _section(changelog, heading)          # 只看该段，历史段落不参与
     for phrase in ('启动面板', '导入探索进度', '导出探索进度', '取景', '关闭'):
-        assert phrase in new
-    assert '尚未发布' in new
+        assert phrase in old
+    assert '尚未发布' in old
     # 只禁明确肯定宣称；`Release` 是流程词（如「不建 Release」），不作负断言。
-    for claim in ('已发布', '可下载', '已上传', '下载 v1.0.0'):
-        assert claim not in new
+    for claim in ('已发布', '可下载', '已上传'):
+        assert claim not in old
+
+    # 1.0.1 已公告为 GitHub 正式稳定版：允许写已发布，但不得冒充验收结论。
+    published = _section(changelog, '## 1.0.1 · 正式稳定版 · 2026-12-13')
+    assert '已作为 GitHub 正式稳定版发布' in published
+    assert 'fb290b0a9232da6727f1754159cbfae4814912c3' in published
+    assert 'AzurPromilia-Route-Atlas-1.0.1-Stable.zip' in published
+    assert 'AzurPromilia-Route-Atlas-1.0.1-Stable-SHA256SUMS.txt' in published
 
     assert tutorial.count('## 关闭与返回') == 1
     assert tutorial.count('## 分辨率与显示') == 1
@@ -192,7 +200,7 @@ def test_docs_mark_1_0_0_unreleased_and_keep_the_last_download_link():
         assert fact in resolution
     assert 'compact' in resolution and 'wide' in resolution
 
-    legend_text = new + close
+    legend_text = published + close
     assert '图例' in legend_text and '有意' in legend_text
     assert '顺序' in legend_text and '提示' in legend_text and '高处' in legend_text
     for internal in ('legend_frame', 'grid', 'grid_configure', 'pack', 'row=0', 'row=1',
@@ -201,12 +209,17 @@ def test_docs_mark_1_0_0_unreleased_and_keep_the_last_download_link():
 
     for claim in ('已验证通过', '已通过手动验收', '手动验收已通过', '验收通过',
                   '已完成验收', 'confirmed working', 'verified in-game'):
-        for text in (new, close, resolution):
+        for text in (published, close, resolution):
             assert claim not in text
 
-    assert '1.0.0' in readme and '尚未发布' in readme
-    assert 'v0.2.6.3' in readme                 # 最后一个真实发布资产，保持不动
-    assert 'releases/tag/v1.0.0' not in readme  # 不得指向尚未发布的 1.0.0
+    # README 首屏入口指向已发布的 v1.0.1，历史版本只作里程碑链接保留。
+    assert '1.0.1' in readme and '1.0.0' in readme and '尚未发布' in readme
+    assert 'releases/download/v1.0.1/AzurPromilia-Route-Atlas-1.0.1-Stable.zip' in readme
+    assert 'AzurPromilia-Route-Atlas-1.0.1-Stable-SHA256SUMS.txt' in readme
+    assert 'releases/tag/v1.0.1' in readme
+    assert 'v0.2.6.3' in readme                 # 历史发布资产仍可追溯
+    assert 'releases/tag/v1.0.0' not in readme  # 1.0.0 从未发布
+    assert 'releases/download/v1.0.0' not in readme
 
 
 # --- Task 8 复审回归：紧凑档位只收紧间距，按钮标签单行；只有页脚标签换行 ---
@@ -249,11 +262,11 @@ _BANNED_WRAP_PHRASES = ('按钮内换行', '允许标签换行', '文字仍逐�
 
 
 def test_docs_never_claim_compact_button_labels_wrap():
-    """README、CHANGELOG 新增段与教程都只能写按钮标签单行；不得再写按钮内换行。"""
+    """README、CHANGELOG 1.0.1 段与教程都只能写按钮标签单行；不得再写按钮内换行。"""
     readme = (REPO_ROOT / 'README.md').read_text(encoding='utf-8')
     changelog = (REPO_ROOT / 'CHANGELOG.md').read_text(encoding='utf-8')
     tutorial = (REPO_ROOT / 'docs' / 'tutorial.md').read_text(encoding='utf-8')
-    new = _section(changelog, '## 1.0.0（尚未发布）')
+    new = _section(changelog, '## 1.0.1 · 正式稳定版 · 2026-12-13')
     close = _section(tutorial, '## 关闭与返回')
 
     # 1) 负断言：任何「按钮/按钮内标签会换行」的肯定宣称都不允许。
